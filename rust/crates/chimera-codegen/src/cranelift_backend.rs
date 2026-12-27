@@ -12,7 +12,7 @@ use crate::cranelift_rt::{
 use chimera_ir::{Atom, ConstValue, Effect, Key, Program, Terminator, Ty};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    types, AbiParam, Block as ClBlock, InstBuilder, MemFlags, StackSlot, StackSlotData,
+    types, AbiParam, Block as ClBlock, BlockArg, InstBuilder, MemFlags, StackSlot, StackSlotData,
     StackSlotKind, Value as ClValue,
 };
 use cranelift_codegen::settings::{self, Configurable};
@@ -80,6 +80,8 @@ struct RtFuncs {
     vshuffle: FuncId,
     vf64_cmp: FuncId,
     vf32_cmp: FuncId,
+    vlegacy: FuncId,
+    vscalar: FuncId,
     syscall: FuncId,
 }
 
@@ -167,6 +169,8 @@ fn declare_rt_funcs(module: &mut ObjectModule) -> Result<RtFuncs, String> {
         )?,
         vf64_cmp: decl("chimera_rt_vf64_cmp", &[i64t, i64t], Some(i64t))?,
         vf32_cmp: decl("chimera_rt_vf32_cmp", &[i64t, i64t], Some(i64t))?,
+        vlegacy: decl("chimera_rt_vlegacy", &[i64t, i64t, i64t, i32t, i32t], None)?,
+        vscalar: decl("chimera_rt_vscalar", &[i64t, i32t, i32t], Some(i64t))?,
         syscall: decl(
             "chimera_rt_syscall",
             &[i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t],
@@ -212,7 +216,21 @@ fn syscall_id(service: &str) -> Option<u64> {
         "mmap_anon" => Some(3),
         "arch_prctl" => Some(4),
         "set_tid_address" | "getpid" => Some(5),
-        "munmap" | "close" | "rt_sigaction" | "rt_sigprocmask" | "fadvise_nop" => Some(6),
+        "munmap" | "rt_sigaction" | "rt_sigprocmask" | "fadvise_nop" => Some(6),
+        "writev_stdio" => Some(7),
+        "readv" => Some(8),
+        "ioctl_nontty" => Some(9),
+        "lseek" => Some(10),
+        "poll_stdio" => Some(11),
+        "sched_getaffinity" => Some(12),
+        "futex_wait_private" | "futex_wake_private" => Some(13),
+        "open_denied" => Some(14),
+        "open" => Some(15),
+        "openat" => Some(16),
+        "close" => Some(17),
+        "fstat" => Some(18),
+        "brk" => Some(19),
+        "clock_gettime" => Some(20),
         _ => None,
     }
 }
@@ -278,11 +296,11 @@ pub fn compile_aarch64_object(
     flag_builder
         .set("opt_level", cfg.opt_level)
         .map_err(|e| format!("opt_level: {e}"))?;
-    if cfg.android {
-        flag_builder
-            .set("is_pic", "true")
-            .map_err(|e| format!("is_pic: {e}"))?;
-    }
+    // Always emit PIC AArch64 relocations (supported for both static Linux ELF and Android PIE,
+    // and avoids cranelift-object's unimplemented non-PIC Aarch64AdrPrelPgHi21 relocation).
+    flag_builder
+        .set("is_pic", "true")
+        .map_err(|e| format!("is_pic: {e}"))?;
     let isa_builder = cranelift_codegen::isa::lookup(triple)
         .map_err(|e| format!("AArch64 ISA unavailable in Cranelift: {e}"))?;
     let isa = isa_builder
@@ -375,6 +393,8 @@ pub fn compile_aarch64_object(
         let fn_vshuffle = module.declare_func_in_func(rt.vshuffle, b.func);
         let fn_vf64_cmp = module.declare_func_in_func(rt.vf64_cmp, b.func);
         let fn_vf32_cmp = module.declare_func_in_func(rt.vf32_cmp, b.func);
+        let fn_vlegacy = module.declare_func_in_func(rt.vlegacy, b.func);
+        let fn_vscalar = module.declare_func_in_func(rt.vscalar, b.func);
         let fn_syscall = module.declare_func_in_func(rt.syscall, b.func);
 
         // Shared scratch stack slot (32 bytes, 16-byte aligned) for small out-params (cpuid/cmpxchg/etc.).
@@ -385,6 +405,11 @@ pub fn compile_aarch64_object(
         b.switch_to_block(entry_cl);
         let vm_ptr = b.block_params(entry_cl)[0];
         b.ins().jump(target_entry, &[]);
+
+        // Shared O(log N) binary-search PC dispatch block used by DynamicRet / IndirectCall / IndirectJump.
+        let shared_dispatch_blk = b.create_block();
+        b.append_block_param(shared_dispatch_blk, types::I64);
+        b.append_block_param(shared_dispatch_blk, types::I64);
 
         // Emit fault helper closure.
         let emit_fault = |b: &mut FunctionBuilder<'_>, code: i64, pc: u64| {
@@ -1474,6 +1499,148 @@ pub fn compile_aarch64_object(
                         };
                         temps.insert(out.id, iv);
                     }
+                    Effect::VUnpackLo8 { out, lhs, rhs }
+                    | Effect::VUnpackLo16 { out, lhs, rhs }
+                    | Effect::VUnpackLo32 { out, lhs, rhs }
+                    | Effect::VUnpackLo64 { out, lhs, rhs }
+                    | Effect::VPminUB { out, lhs, rhs }
+                    | Effect::VPminSW { out, lhs, rhs }
+                    | Effect::VMulUDQ { out, lhs, rhs }
+                    | Effect::VCmpGt32 { out, lhs, rhs } => {
+                        let kind = match eff {
+                            Effect::VUnpackLo8 { .. } => 0,
+                            Effect::VUnpackLo16 { .. } => 1,
+                            Effect::VUnpackLo32 { .. } => 2,
+                            Effect::VUnpackLo64 { .. } => 3,
+                            Effect::VPminUB { .. } => 4,
+                            Effect::VPminSW { .. } => 5,
+                            Effect::VMulUDQ { .. } => 8,
+                            _ => 9,
+                        };
+                        let lp = get_vslot_addr(&mut b, &vtemps, lhs.id)?;
+                        let rp = get_vslot_addr(&mut b, &vtemps, rhs.id)?;
+                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
+                        let dp = b.ins().stack_addr(types::I64, slot, 0);
+                        let kc = b.ins().iconst(types::I32, kind);
+                        let ic = b.ins().iconst(types::I32, 0);
+                        b.ins().call(fn_vlegacy, &[dp, lp, rp, kc, ic]);
+                    }
+                    Effect::VShuffleLo16 { out, src, imm8 }
+                    | Effect::VShuffle32 { out, src, imm8 } => {
+                        let kind = if matches!(eff, Effect::VShuffleLo16 { .. }) {
+                            6
+                        } else {
+                            7
+                        };
+                        let sp = get_vslot_addr(&mut b, &vtemps, src.id)?;
+                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
+                        let dp = b.ins().stack_addr(types::I64, slot, 0);
+                        let kc = b.ins().iconst(types::I32, kind);
+                        let ic = b.ins().iconst(types::I32, i64::from(*imm8));
+                        b.ins().call(fn_vlegacy, &[dp, sp, sp, kc, ic]);
+                    }
+                    Effect::VPsllDImm { out, src, imm8 }
+                    | Effect::VPsraDImm { out, src, imm8 }
+                    | Effect::VPsrlDImm { out, src, imm8 } => {
+                        let sc = match eff {
+                            Effect::VPsllDImm { .. } => 0,
+                            Effect::VPsrlDImm { .. } => 1,
+                            _ => 2,
+                        };
+                        let sp = get_vslot_addr(&mut b, &vtemps, src.id)?;
+                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
+                        let dp = b.ins().stack_addr(types::I64, slot, 0);
+                        let cnt = b.ins().iconst(types::I64, i64::from(*imm8));
+                        let sc_v = b.ins().iconst(types::I32, sc);
+                        let eb_c = b.ins().iconst(types::I32, 32);
+                        let w_c = b.ins().iconst(types::I32, 128);
+                        b.ins().call(fn_vint_shift, &[dp, sp, cnt, sc_v, eb_c, w_c]);
+                    }
+                    Effect::VF64CmpMask {
+                        out,
+                        dst,
+                        src,
+                        imm8,
+                    } => {
+                        let ap = get_vslot_addr(&mut b, &vtemps, dst.id)?;
+                        let bp = get_vslot_addr(&mut b, &vtemps, src.id)?;
+                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
+                        let dp = b.ins().stack_addr(types::I64, slot, 0);
+                        let kc = b.ins().iconst(types::I32, 10);
+                        let ic = b.ins().iconst(types::I32, i64::from(*imm8));
+                        b.ins().call(fn_vlegacy, &[dp, ap, bp, kc, ic]);
+                    }
+                    Effect::VF64Sqrt { out, dst, src }
+                    | Effect::VF32Sqrt { out, dst, src }
+                    | Effect::VF64ToF32 { out, dst, src }
+                    | Effect::VF32ToF64 { out, dst, src } => {
+                        let kind = match eff {
+                            Effect::VF64Sqrt { .. } => 11,
+                            Effect::VF32Sqrt { .. } => 12,
+                            Effect::VF64ToF32 { .. } => 13,
+                            _ => 14,
+                        };
+                        let ap = get_vslot_addr(&mut b, &vtemps, dst.id)?;
+                        let bp = get_vslot_addr(&mut b, &vtemps, src.id)?;
+                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
+                        let dp = b.ins().stack_addr(types::I64, slot, 0);
+                        let kc = b.ins().iconst(types::I32, kind);
+                        let ic = b.ins().iconst(types::I32, 0);
+                        b.ins().call(fn_vlegacy, &[dp, ap, bp, kc, ic]);
+                    }
+                    Effect::VF64Round {
+                        out,
+                        dst,
+                        src,
+                        mode,
+                    } => {
+                        let ap = get_vslot_addr(&mut b, &vtemps, dst.id)?;
+                        let bp = get_vslot_addr(&mut b, &vtemps, src.id)?;
+                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
+                        let dp = b.ins().stack_addr(types::I64, slot, 0);
+                        let kc = b.ins().iconst(types::I32, 15);
+                        let ic = b.ins().iconst(types::I32, i64::from(*mode));
+                        b.ins().call(fn_vlegacy, &[dp, ap, bp, kc, ic]);
+                    }
+                    Effect::VF32FromInt { out, dst, src } => {
+                        let ap = get_vslot_addr(&mut b, &vtemps, dst.id)?;
+                        let sv = resolve_atom(&mut b, &temps, src)?;
+                        let sw = ty_width(src.ty())?;
+                        let sval = if sw == 32 {
+                            let s32 = b.ins().ireduce(types::I32, sv);
+                            b.ins().sextend(types::I64, s32)
+                        } else {
+                            sv
+                        };
+                        let f32v = b.ins().fcvt_from_sint(types::F32, sval);
+                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
+                        let dp = b.ins().stack_addr(types::I64, slot, 0);
+                        copy32(&mut b, dp, ap);
+                        b.ins().store(MemFlags::trusted(), f32v, dp, 0);
+                    }
+                    Effect::VPextrW { out, src, imm8 } => {
+                        let sp = get_vslot_addr(&mut b, &vtemps, src.id)?;
+                        let kc = b.ins().iconst(types::I32, 0);
+                        let ic = b.ins().iconst(types::I32, i64::from(*imm8));
+                        let call = b.ins().call(fn_vscalar, &[sp, kc, ic]);
+                        temps.insert(out.id, b.inst_results(call)[0]);
+                    }
+                    Effect::VPmovmskb { out, src } => {
+                        let sp = get_vslot_addr(&mut b, &vtemps, src.id)?;
+                        let kc = b.ins().iconst(types::I32, 1);
+                        let ic = b.ins().iconst(types::I32, 0);
+                        let call = b.ins().call(fn_vscalar, &[sp, kc, ic]);
+                        temps.insert(out.id, b.inst_results(call)[0]);
+                    }
+                    Effect::VF32ToInt { out, src, trunc } => {
+                        let sp = get_vslot_addr(&mut b, &vtemps, src.id)?;
+                        let w = ty_width(out.ty)?;
+                        let flags = i64::from(*trunc) | if w == 64 { 2 } else { 0 };
+                        let kc = b.ins().iconst(types::I32, 2);
+                        let ic = b.ins().iconst(types::I32, flags);
+                        let call = b.ins().call(fn_vscalar, &[sp, kc, ic]);
+                        temps.insert(out.id, b.inst_results(call)[0]);
+                    }
                     other => {
                         return Err(format!(
                             "Cranelift backend does not yet lower effect {:?} at pc=0x{pc:x}",
@@ -1587,11 +1754,11 @@ pub fn compile_aarch64_object(
                     let c125 = b.ins().iconst(types::I64, 125);
                     b.ins().return_(&[c125]);
                     b.switch_to_block(dispatch_blk);
-                    let targets: Vec<(u64, ClBlock)> = allowed
-                        .iter()
-                        .filter_map(|k| block_map.get(k).map(|&cb| (k.pc, cb)))
-                        .collect();
-                    emit_pc_dispatch(&mut b, popped_pc, &targets, pc, fn_fault);
+                    let _ = allowed;
+                    b.ins().jump(
+                        shared_dispatch_blk,
+                        &[BlockArg::Value(popped_pc), BlockArg::Value(pcv)],
+                    );
                 }
                 Terminator::IndirectCall {
                     target,
@@ -1612,27 +1779,39 @@ pub fn compile_aarch64_object(
                         .ins()
                         .load(types::I64, MemFlags::trusted(), vm_ptr, sp_off);
                     b.ins().call(fn_shadow_push, &[vm_ptr, cpc, cur_sp, pcv]);
-                    let targets: Vec<(u64, ClBlock)> = if allowed.is_empty() {
-                        pc_dispatch_list.clone()
+                    let pcv_d = b.ins().iconst(types::I64, pc as i64);
+                    if allowed.is_empty() {
+                        b.ins().jump(
+                            shared_dispatch_blk,
+                            &[BlockArg::Value(tpc), BlockArg::Value(pcv_d)],
+                        );
                     } else {
-                        allowed
+                        let mut targets: Vec<(u64, ClBlock)> = allowed
                             .iter()
                             .filter_map(|k| block_map.get(k).map(|&cb| (k.pc, cb)))
-                            .collect()
-                    };
-                    emit_pc_dispatch(&mut b, tpc, &targets, pc, fn_fault);
+                            .collect();
+                        targets.sort_by_key(|(p, _)| *p);
+                        targets.dedup_by_key(|(p, _)| *p);
+                        emit_pc_bsearch(&mut b, tpc, &targets, pcv_d, fn_fault);
+                    }
                 }
                 Terminator::IndirectJump { target, allowed } => {
                     let tpc = resolve_atom(&mut b, &temps, target)?;
-                    let targets: Vec<(u64, ClBlock)> = if allowed.is_empty() {
-                        pc_dispatch_list.clone()
+                    let pcv_d = b.ins().iconst(types::I64, pc as i64);
+                    if allowed.is_empty() {
+                        b.ins().jump(
+                            shared_dispatch_blk,
+                            &[BlockArg::Value(tpc), BlockArg::Value(pcv_d)],
+                        );
                     } else {
-                        allowed
+                        let mut targets: Vec<(u64, ClBlock)> = allowed
                             .iter()
                             .filter_map(|k| block_map.get(k).map(|&cb| (k.pc, cb)))
-                            .collect()
-                    };
-                    emit_pc_dispatch(&mut b, tpc, &targets, pc, fn_fault);
+                            .collect();
+                        targets.sort_by_key(|(p, _)| *p);
+                        targets.dedup_by_key(|(p, _)| *p);
+                        emit_pc_bsearch(&mut b, tpc, &targets, pcv_d, fn_fault);
+                    }
                 }
                 Terminator::Syscall {
                     service,
@@ -1726,6 +1905,18 @@ pub fn compile_aarch64_object(
                 }
             }
         }
+        // Populate shared O(log N) binary-search PC dispatch tree once for the function.
+        b.switch_to_block(shared_dispatch_blk);
+        let disp_target = b.block_params(shared_dispatch_blk)[0];
+        let disp_fault_pc = b.block_params(shared_dispatch_blk)[1];
+        emit_pc_bsearch(
+            &mut b,
+            disp_target,
+            &pc_dispatch_list,
+            disp_fault_pc,
+            fn_fault,
+        );
+
         b.seal_all_blocks();
         b.finalize();
     }
@@ -1808,24 +1999,52 @@ fn emit_alu_flag(
     Ok(b.ins().uextend(types::I64, cond))
 }
 
-fn emit_pc_dispatch(
+fn emit_pc_bsearch(
     b: &mut FunctionBuilder<'_>,
     target_pc: ClValue,
     targets: &[(u64, ClBlock)],
-    pc: u64,
+    fault_pc: ClValue,
     fn_fault: cranelift_codegen::ir::FuncRef,
 ) {
-    for &(cand_pc, cand_blk) in targets {
-        let eq = b.ins().icmp_imm(IntCC::Equal, target_pc, cand_pc as i64);
-        let next_chk = b.create_block();
-        b.ins().brif(eq, cand_blk, &[], next_chk, &[]);
-        b.switch_to_block(next_chk);
+    if targets.is_empty() {
+        let c125 = b.ins().iconst(types::I64, 125);
+        let null = b.ins().iconst(types::I64, 0);
+        b.ins().call(fn_fault, &[c125, fault_pc, null]);
+        b.ins().return_(&[c125]);
+        return;
     }
-    let c125 = b.ins().iconst(types::I64, 125);
-    let pcv = b.ins().iconst(types::I64, pc as i64);
-    let null = b.ins().iconst(types::I64, 0);
-    b.ins().call(fn_fault, &[c125, pcv, null]);
-    b.ins().return_(&[c125]);
+    if targets.len() <= 4 {
+        for &(cand_pc, cand_blk) in targets {
+            let eq = b.ins().icmp_imm(IntCC::Equal, target_pc, cand_pc as i64);
+            let next_chk = b.create_block();
+            b.ins().brif(eq, cand_blk, &[], next_chk, &[]);
+            b.switch_to_block(next_chk);
+        }
+        let c125 = b.ins().iconst(types::I64, 125);
+        let null = b.ins().iconst(types::I64, 0);
+        b.ins().call(fn_fault, &[c125, fault_pc, null]);
+        b.ins().return_(&[c125]);
+        return;
+    }
+    let mid = targets.len() / 2;
+    let (mid_pc, mid_blk) = targets[mid];
+    let lt = b
+        .ins()
+        .icmp_imm(IntCC::UnsignedLessThan, target_pc, mid_pc as i64);
+    let lo_blk = b.create_block();
+    let ge_blk = b.create_block();
+    b.ins().brif(lt, lo_blk, &[], ge_blk, &[]);
+
+    b.switch_to_block(lo_blk);
+    emit_pc_bsearch(b, target_pc, &targets[..mid], fault_pc, fn_fault);
+
+    b.switch_to_block(ge_blk);
+    let eq = b.ins().icmp_imm(IntCC::Equal, target_pc, mid_pc as i64);
+    let hi_blk = b.create_block();
+    b.ins().brif(eq, mid_blk, &[], hi_blk, &[]);
+
+    b.switch_to_block(hi_blk);
+    emit_pc_bsearch(b, target_pc, &targets[mid + 1..], fault_pc, fn_fault);
 }
 
 /// Link a `CraneliftArtifact` into a runnable native AArch64 executable

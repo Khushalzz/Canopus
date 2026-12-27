@@ -63,6 +63,7 @@ fn run() -> Result<(), String> {
     let mut emit_obj_only = false;
     let mut assembly_only = false;
     let mut enable_opt = true;
+    let mut allow_dirs: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--output" => output = Some(PathBuf::from(args.next().ok_or("missing output")?)),
@@ -82,6 +83,7 @@ fn run() -> Result<(), String> {
             "--emit-obj" => emit_obj_only = true,
             "--emit-asm" => assembly_only = true,
             "--no-opt" => enable_opt = false,
+            "--allow-dir" => allow_dirs.push(args.next().ok_or("missing --allow-dir")?),
             _ => return Err(format!("unknown option {arg}")),
         }
     }
@@ -94,8 +96,11 @@ fn run() -> Result<(), String> {
         "aarch64-linux-android" => true,
         _ => return Err(format!("unsupported native target {target}")),
     };
-    let raw_p = Program::from_json(&fs::read_to_string(&input).map_err(|e| e.to_string())?)
+    let mut raw_p = Program::from_json(&fs::read_to_string(&input).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
+    if !allow_dirs.is_empty() {
+        raw_p.permitted_dirs.extend(allow_dirs);
+    }
     let (p, opt_stats) = if enable_opt {
         optimize_program(&raw_p)
     } else {

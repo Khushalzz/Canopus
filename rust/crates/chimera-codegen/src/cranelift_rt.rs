@@ -42,6 +42,11 @@ pub fn emit_runtime_c(program: &Program, reg_map: &HashMap<String, usize>) -> St
 #include <math.h>
 #include <unistd.h>
 #include <sys/uio.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <errno.h>
+#include <poll.h>
 
 #define CHIMERA_ARENA_BASE 0x0000600000000000ULL
 #define CHIMERA_ARENA_SIZE (16U * 1024U * 1024U)
@@ -62,6 +67,9 @@ typedef struct {
     uint64_t arena_used;
     uint8_t *arena_mem;
     uint64_t output_bytes;
+    uint64_t brk_base;
+    uint64_t brk_cur;
+    int      guest_fds[16];
 } ChimeraVm;
 
 typedef struct {
@@ -105,6 +113,20 @@ void chimera_rt_fault(int64_t code, uint64_t pc, const char *msg) {
         }
         c.push_str("\n};\n");
     }
+
+    // Emit permitted_dirs table for sandboxed read-only open/openat.
+    writeln!(
+        c,
+        "#define CHIMERA_PERMITTED_DIR_COUNT {}",
+        program.permitted_dirs.len()
+    )
+    .unwrap();
+    c.push_str("static const char *const chimera_permitted_dirs[] = {\n");
+    for d in &program.permitted_dirs {
+        let escaped = d.replace('\\', "\\\\").replace('"', "\\\"");
+        writeln!(c, "    \"{escaped}\", ").unwrap();
+    }
+    c.push_str("    NULL\n};\n");
 
     let seg_count = program.segments.len();
     writeln!(c, "#define CHIMERA_SEG_COUNT {seg_count}").unwrap();
@@ -209,6 +231,9 @@ void chimera_rt_shadow_push(ChimeraVm *vm, uint64_t cont_pc, uint64_t sp, uint64
 }
 
 uint64_t chimera_rt_shadow_pop(ChimeraVm *vm, uint64_t expected_sp, uint64_t pc) {
+    while (vm->shadow_len > 0 && vm->shadow_sp[vm->shadow_len - 1] < expected_sp) {
+        vm->shadow_len--; /* unwind skipped frames across setjmp/longjmp (e.g. Lua pcall) */
+    }
     if (vm->shadow_len == 0) chimera_rt_fault(125, pc, "shadow stack underflow");
     vm->shadow_len--;
     if (vm->shadow_sp[vm->shadow_len] != expected_sp) chimera_rt_fault(125, pc, "shadow stack SP mismatch");
@@ -494,6 +519,137 @@ void chimera_rt_vshuffle(uint8_t *dst, const uint8_t *lhs, const uint8_t *rhs, u
     }
 }
 
+void chimera_rt_vlegacy(uint8_t *dst, const uint8_t *a, const uint8_t *b, int32_t kind, int32_t imm) {
+    memset(dst, 0, 32);
+    switch (kind) {
+        case 0: /* VUnpackLo8 */
+            for (int i = 0; i < 8; i++) { dst[2*i] = a[i]; dst[2*i+1] = b[i]; }
+            break;
+        case 1: /* VUnpackLo16 */
+            for (int i = 0; i < 4; i++) { memcpy(dst + 4*i, a + 2*i, 2); memcpy(dst + 4*i + 2, b + 2*i, 2); }
+            break;
+        case 2: /* VUnpackLo32 */
+            for (int i = 0; i < 2; i++) { memcpy(dst + 8*i, a + 4*i, 4); memcpy(dst + 8*i + 4, b + 4*i, 4); }
+            break;
+        case 3: /* VUnpackLo64 */
+            memcpy(dst, a, 8); memcpy(dst + 8, b, 8);
+            break;
+        case 4: /* VPminUB */
+            for (int i = 0; i < 16; i++) dst[i] = a[i] < b[i] ? a[i] : b[i];
+            break;
+        case 5: /* VPminSW */
+            for (int i = 0; i < 8; i++) {
+                int16_t x, y; memcpy(&x, a + 2*i, 2); memcpy(&y, b + 2*i, 2);
+                int16_t r = x < y ? x : y; memcpy(dst + 2*i, &r, 2);
+            }
+            break;
+        case 6: /* VShuffleLo16 */
+            memcpy(dst + 8, a + 8, 8);
+            for (int i = 0; i < 4; i++) { int s = (imm >> (2*i)) & 3; memcpy(dst + 2*i, a + 2*s, 2); }
+            break;
+        case 7: /* VShuffle32 */
+            for (int i = 0; i < 4; i++) { int s = (imm >> (2*i)) & 3; memcpy(dst + 4*i, a + 4*s, 4); }
+            break;
+        case 8: /* VMulUDQ */
+            for (int i = 0; i < 2; i++) {
+                uint32_t x, y; memcpy(&x, a + 8*i, 4); memcpy(&y, b + 8*i, 4);
+                uint64_t r = (uint64_t)x * (uint64_t)y; memcpy(dst + 8*i, &r, 8);
+            }
+            break;
+        case 9: /* VCmpGt32 */
+            for (int i = 0; i < 4; i++) {
+                int32_t x, y; memcpy(&x, a + 4*i, 4); memcpy(&y, b + 4*i, 4);
+                uint32_t r = x > y ? 0xffffffffU : 0U; memcpy(dst + 4*i, &r, 4);
+            }
+            break;
+        case 10: { /* VF64CmpMask(dst=a, src=b, imm8) */
+            memcpy(dst, a, 16);
+            double x, y; memcpy(&x, a, 8); memcpy(&y, b, 8);
+            int un = isnan(x) || isnan(y);
+            int res = 0;
+            switch (imm & 7) {
+                case 0: res = !un && x == y; break;
+                case 1: res = !un && x < y; break;
+                case 2: res = !un && x <= y; break;
+                case 3: res = un; break;
+                case 4: res = un || x != y; break;
+                case 5: res = un || !(x < y); break;
+                case 6: res = un || !(x <= y); break;
+                case 7: res = !un; break;
+            }
+            uint64_t mask = res ? ~0ULL : 0ULL;
+            memcpy(dst, &mask, 8);
+            break;
+        }
+        case 11: { /* VF64Sqrt(dst=a, src=b) */
+            memcpy(dst, a, 16);
+            double y; memcpy(&y, b, 8);
+            double r = sqrt(y); memcpy(dst, &r, 8);
+            break;
+        }
+        case 12: { /* VF32Sqrt(dst=a, src=b) */
+            memcpy(dst, a, 16);
+            float y; memcpy(&y, b, 4);
+            float r = sqrtf(y); memcpy(dst, &r, 4);
+            break;
+        }
+        case 13: { /* VF64ToF32(dst=a, src=b) */
+            memcpy(dst, a, 16);
+            double y; memcpy(&y, b, 8);
+            float r = (float)y; memcpy(dst, &r, 4);
+            break;
+        }
+        case 14: { /* VF32ToF64(dst=a, src=b) */
+            memcpy(dst, a, 16);
+            float y; memcpy(&y, b, 4);
+            double r = (double)y; memcpy(dst, &r, 8);
+            break;
+        }
+        case 15: { /* VF64Round(dst=a, src=b, mode=imm) */
+            memcpy(dst, a, 16);
+            double y; memcpy(&y, b, 8);
+            double r = y;
+            switch (imm & 3) {
+                case 0: r = nearbyint(y); break;
+                case 1: r = floor(y); break;
+                case 2: r = ceil(y); break;
+                case 3: r = trunc(y); break;
+            }
+            memcpy(dst, &r, 8);
+            break;
+        }
+        default: break;
+    }
+}
+
+uint64_t chimera_rt_vscalar(const uint8_t *src, int32_t kind, int32_t imm) {
+    switch (kind) {
+        case 0: { /* VPextrW */
+            uint16_t v = 0; memcpy(&v, src + ((imm & 7) * 2), 2); return (uint64_t)v;
+        }
+        case 1: { /* VPmovmskb */
+            uint64_t m = 0;
+            for (int i = 0; i < 16; i++) if (src[i] & 0x80) m |= (1ULL << i);
+            return m;
+        }
+        case 2: { /* VF32ToInt (imm: bit0=trunc, bit1=64bit) */
+            float x; memcpy(&x, src, 4);
+            int is64 = (imm >> 1) & 1;
+            int tr = imm & 1;
+            if (isnan(x) || isinf(x)) return is64 ? 0x8000000000000000ULL : 0x0000000080000000ULL;
+            double v = tr ? trunc((double)x) : nearbyint((double)x);
+            if (is64) {
+                if (v < -9223372036854775808.0 || v >= 9223372036854775808.0) return 0x8000000000000000ULL;
+                return (uint64_t)(int64_t)v;
+            } else {
+                if (v < -2147483648.0 || v >= 2147483648.0) return 0x0000000080000000ULL;
+                return (uint64_t)(uint32_t)(int32_t)v;
+            }
+        }
+        default: return 0;
+    }
+}
+
 uint64_t chimera_rt_vf64_cmp(const uint8_t *lhs, const uint8_t *rhs) {
     double a, b;
     memcpy(&a, lhs, 8); memcpy(&b, rhs, 8);
@@ -512,8 +668,53 @@ uint64_t chimera_rt_vf32_cmp(const uint8_t *lhs, const uint8_t *rhs) {
     return 0ULL;
 }
 
+static int chimera_host_fd(ChimeraVm *vm, uint64_t gfd) {
+    if (gfd <= 2) return (int)gfd;
+    if (gfd >= 3 && gfd < 19) {
+        int h = vm->guest_fds[gfd - 3];
+        if (h > 0) return h;
+    }
+    return -1;
+}
+
+static int chimera_path_permitted(const char *path) {
+    if (!path || !path[0]) return 0;
+    if (strstr(path, "..") != NULL) return 0;
+    for (int i = 0; i < CHIMERA_PERMITTED_DIR_COUNT; i++) {
+        const char *dir = chimera_permitted_dirs[i];
+        size_t dlen = strlen(dir);
+        if (dlen > 0 && strncmp(path, dir, dlen) == 0 && (path[dlen] == '/' || path[dlen] == '\0')) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int64_t chimera_do_open(ChimeraVm *vm, uint64_t path_addr, uint64_t flags, uint64_t pc) {
+    char buf[1024];
+    size_t n = 0;
+    while (n + 1 < sizeof(buf)) {
+        uint8_t *ch = chimera_map_checked(vm, path_addr + n, 1, 0, pc);
+        buf[n] = (char)(*ch);
+        if (buf[n] == '\0') break;
+        n++;
+    }
+    buf[sizeof(buf) - 1] = '\0';
+    if ((flags & 3ULL) != 0) return -13; /* EACCES: read-only sandbox */
+    if (!chimera_path_permitted(buf)) return -13; /* EACCES */
+    int slot = -1;
+    for (int i = 0; i < 16; i++) {
+        if (vm->guest_fds[i] == 0) { slot = i; break; }
+    }
+    if (slot < 0) return -24; /* EMFILE */
+    int hfd = open(buf, O_RDONLY);
+    if (hfd < 0) return -(int64_t)errno;
+    vm->guest_fds[slot] = hfd;
+    return (int64_t)(slot + 3);
+}
+
 int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t pc) {
-    (void)a3; (void)a4; (void)a5;
+    (void)a4; (void)a5;
     switch (svc_id) {
         case 1: { /* write(fd, buf, len) */
             if (a0 != 1 && a0 != 2) return -9;
@@ -521,14 +722,17 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
             if (a2 > 0x400000ULL || vm->output_bytes + a2 > 0x400000ULL) return -12;
             uint8_t *p = chimera_map_checked(vm, a1, a2, 0, pc);
             ssize_t w = write((int)a0, p, (size_t)a2);
-            if (w > 0) vm->output_bytes += (uint64_t)w;
+            if (w < 0) return -(int64_t)errno;
+            vm->output_bytes += (uint64_t)w;
             return (int64_t)w;
         }
         case 2: { /* read(fd, buf, len) */
-            if (a0 != 0) return -9;
+            int hfd = chimera_host_fd(vm, a0);
+            if (hfd < 0 || hfd == 1 || hfd == 2) return -9;
             if (a2 == 0) return 0;
             uint8_t *p = chimera_map_checked(vm, a1, a2, 1, pc);
-            return (int64_t)read(0, p, (size_t)a2);
+            ssize_t r = read(hfd, p, (size_t)a2);
+            return r < 0 ? -(int64_t)errno : (int64_t)r;
         }
         case 3: { /* mmap_anon */
             if (a1 == 0 || a1 > CHIMERA_ARENA_SIZE) return -22;
@@ -545,7 +749,140 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
             return -22;
         }
         case 5: return 1; /* set_tid_address / getpid */
-        case 6: return 0; /* munmap / close / rt_sigaction / rt_sigprocmask */
+        case 6: return 0; /* munmap / rt_sigaction / rt_sigprocmask / fadvise_nop */
+        case 7: { /* writev_stdio(fd, iov, iovcnt) */
+            if (a0 != 1 && a0 != 2) return -9;
+            if (a2 > 64) return -22;
+            int64_t total = 0;
+            for (uint64_t i = 0; i < a2; i++) {
+                uint64_t base = chimera_rt_load(vm, a1 + i * 16, 8, pc);
+                uint64_t len  = chimera_rt_load(vm, a1 + i * 16 + 8, 8, pc);
+                if (len == 0) continue;
+                if (len > 0x400000ULL || vm->output_bytes + len > 0x400000ULL) return -12;
+                uint8_t *p = chimera_map_checked(vm, base, len, 0, pc);
+                ssize_t w = write((int)a0, p, (size_t)len);
+                if (w < 0) return -(int64_t)errno;
+                vm->output_bytes += (uint64_t)w;
+                total += (int64_t)w;
+            }
+            return total;
+        }
+        case 8: { /* readv(fd, iov, iovcnt) */
+            int hfd = chimera_host_fd(vm, a0);
+            if (hfd < 0 || hfd == 1 || hfd == 2) return -9;
+            if (a2 > 64) return -22;
+            int64_t total = 0;
+            for (uint64_t i = 0; i < a2; i++) {
+                uint64_t base = chimera_rt_load(vm, a1 + i * 16, 8, pc);
+                uint64_t len  = chimera_rt_load(vm, a1 + i * 16 + 8, 8, pc);
+                if (len == 0) continue;
+                uint8_t *p = chimera_map_checked(vm, base, len, 1, pc);
+                ssize_t r = read(hfd, p, (size_t)len);
+                if (r < 0) return total > 0 ? total : -(int64_t)errno;
+                total += (int64_t)r;
+                if ((uint64_t)r < len) break;
+            }
+            return total;
+        }
+        case 9: { /* ioctl_nontty(fd, req, arg) */
+            if (chimera_host_fd(vm, a0) < 0) return -9;
+            return -25; /* ENOTTY */
+        }
+        case 10: { /* lseek(fd, off, whence) */
+            int hfd = chimera_host_fd(vm, a0);
+            if (hfd < 0) return -9;
+            off_t res = lseek(hfd, (off_t)(int64_t)a1, (int)a2);
+            return res < 0 ? -(int64_t)errno : (int64_t)res;
+        }
+        case 11: { /* poll_stdio(fds, nfds, timeout) */
+            if (a1 == 0) return 0;
+            if (a1 > 16) return -22;
+            struct pollfd pfds[16];
+            for (uint64_t i = 0; i < a1; i++) {
+                int32_t gfd = (int32_t)chimera_rt_load(vm, a0 + i * 8, 4, pc);
+                int16_t ev  = (int16_t)chimera_rt_load(vm, a0 + i * 8 + 4, 2, pc);
+                pfds[i].fd = (gfd >= 0) ? chimera_host_fd(vm, (uint64_t)gfd) : -1;
+                pfds[i].events = ev;
+                pfds[i].revents = 0;
+            }
+            int rc = poll(pfds, (nfds_t)a1, (int)(int32_t)a2);
+            if (rc < 0) return -(int64_t)errno;
+            for (uint64_t i = 0; i < a1; i++) {
+                chimera_rt_store(vm, a0 + i * 8 + 6, 2, (uint64_t)(uint16_t)pfds[i].revents, pc);
+            }
+            return (int64_t)rc;
+        }
+        case 12: { /* sched_getaffinity(pid, cpusetsize, mask) */
+            if (a1 == 0) return -22;
+            uint8_t *p = chimera_map_checked(vm, a2, a1, 1, pc);
+            memset(p, 0, (size_t)a1);
+            p[0] = 1; /* 1 online CPU */
+            return (int64_t)(a1 < 8 ? a1 : 8);
+        }
+        case 13: return 0; /* futex_wait_private / futex_wake_private (single-threaded) */
+        case 14: { /* open_denied (or sandboxed read-only open when permitted_dirs configured) */
+            if (CHIMERA_PERMITTED_DIR_COUNT == 0) return -13;
+            if ((int64_t)a0 == -100) return chimera_do_open(vm, a1, a2, pc);
+            return chimera_do_open(vm, a0, a1, pc);
+        }
+        case 15: return chimera_do_open(vm, a0, a1, pc); /* open(path, flags, mode) */
+        case 16: { /* openat(dirfd, path, flags, mode) */
+            if ((int64_t)a0 != -100) return -13; /* AT_FDCWD only */
+            return chimera_do_open(vm, a1, a2, pc);
+        }
+        case 17: { /* close(fd) */
+            if (a0 <= 2) return 0;
+            if (a0 >= 3 && a0 < 19 && vm->guest_fds[a0 - 3] > 0) {
+                close(vm->guest_fds[a0 - 3]);
+                vm->guest_fds[a0 - 3] = 0;
+                return 0;
+            }
+            return -9;
+        }
+        case 18: { /* fstat(fd, statbuf) -> x86-64 struct stat (144 bytes) */
+            int hfd = chimera_host_fd(vm, a0);
+            if (hfd < 0) return -9;
+            struct stat st;
+            if (fstat(hfd, &st) < 0) return -(int64_t)errno;
+            uint8_t *out = chimera_map_checked(vm, a1, 144, 1, pc);
+            memset(out, 0, 144);
+            uint64_t dev = (uint64_t)st.st_dev, ino = (uint64_t)st.st_ino;
+            uint64_t nlink = (uint64_t)st.st_nlink;
+            uint32_t mode = (uint32_t)st.st_mode, uid = (uint32_t)st.st_uid, gid = (uint32_t)st.st_gid;
+            int64_t size = (int64_t)st.st_size, blksize = (int64_t)st.st_blksize, blocks = (int64_t)st.st_blocks;
+            memcpy(out + 0, &dev, 8);
+            memcpy(out + 8, &ino, 8);
+            memcpy(out + 16, &nlink, 8);
+            memcpy(out + 24, &mode, 4);
+            memcpy(out + 28, &uid, 4);
+            memcpy(out + 32, &gid, 4);
+            memcpy(out + 48, &size, 8);
+            memcpy(out + 56, &blksize, 8);
+            memcpy(out + 64, &blocks, 8);
+            return 0;
+        }
+        case 19: { /* brk(addr) */
+            if (vm->brk_base == 0) {
+                if (!vm->arena_mem) vm->arena_mem = (uint8_t *)calloc(1, CHIMERA_ARENA_SIZE);
+                /* Reserve 2 MiB slice from arena for brk heap */
+                uint64_t slice = 2U * 1024U * 1024U;
+                if (vm->arena_used + slice > CHIMERA_ARENA_SIZE) return 0;
+                vm->brk_base = CHIMERA_ARENA_BASE + vm->arena_used;
+                vm->brk_cur = vm->brk_base;
+                vm->arena_used += slice;
+            }
+            if (a0 >= vm->brk_base && a0 <= vm->brk_base + 2U * 1024U * 1024U) {
+                vm->brk_cur = a0;
+            }
+            return (int64_t)vm->brk_cur;
+        }
+        case 20: { /* clock_gettime(clk_id, tp) */
+            struct timespec ts;
+            if (clock_gettime((clockid_t)a0, &ts) < 0) return -(int64_t)errno;
+            chimera_rt_store(vm, a1, 8, (uint64_t)(int64_t)ts.tv_sec, pc);
+            chimera_rt_store(vm, a1 + 8, 8, (uint64_t)(int64_t)ts.tv_nsec, pc);
+            return 0;
+        }
         default:
             chimera_rt_fault(124, pc, "service");
             return -38;
@@ -622,6 +959,86 @@ int main(int argc, char **argv) {
                 }
             }
         }
+    }
+
+    if let (Some(pe), Some(stack), Some(&rsp_idx)) =
+        (&program.process_entry, &program.stack, reg_map.get("rsp"))
+    {
+        let mut aux: Vec<(u64, u64)> = vec![(6, 4096), (9, program.entry.pc)];
+        if let Some((addr, stride, count)) = pe.phdr {
+            aux.extend([(3, addr), (4, stride), (5, count)]);
+        }
+        writeln!(
+            c,
+            "    /* Build bounded Linux x86-64 guest entry stack (argc/argv/envp/auxv) */"
+        )
+        .unwrap();
+        writeln!(c, "    {{").unwrap();
+        writeln!(
+            c,
+            "        if (argc <= 0 || argc > 128) chimera_rt_fault(125, 0, \"argc\");"
+        )
+        .unwrap();
+        writeln!(c, "        uint64_t gargv[128];").unwrap();
+        writeln!(c, "        uint64_t off = CHIMERA_STACK_SIZE;").unwrap();
+        writeln!(c, "        for (int i = 0; i < argc; i++) {{").unwrap();
+        writeln!(c, "            size_t len = strlen(argv[i]) + 1;").unwrap();
+        writeln!(
+            c,
+            "            if (len > off || len > 16384) chimera_rt_fault(125, 0, \"argv\");"
+        )
+        .unwrap();
+        writeln!(c, "            off -= len;").unwrap();
+        writeln!(
+            c,
+            "            memcpy(chimera_stack_mem + off, argv[i], len);"
+        )
+        .unwrap();
+        writeln!(c, "            gargv[i] = CHIMERA_STACK_BASE + off;").unwrap();
+        writeln!(c, "        }}").unwrap();
+        writeln!(c, "        off -= 16;").unwrap();
+        writeln!(c, "        for (int i = 0; i < 16; i++) chimera_stack_mem[off + i] = (uint8_t)(0xA5 ^ (i * 17));").unwrap();
+        writeln!(c, "        uint64_t rand_ptr = CHIMERA_STACK_BASE + off;").unwrap();
+        let aux_pairs = aux.len() + 3; // + AT_RANDOM, AT_EXECFN, AT_NULL
+        writeln!(c, "        uint64_t frame_bytes = (3ULL + (uint64_t)argc + 2ULL * {aux_pairs}ULL) * 8ULL;").unwrap();
+        writeln!(c, "        off = (off - frame_bytes) & ~15ULL;").unwrap();
+        writeln!(c, "        uint64_t guest_rsp = CHIMERA_STACK_BASE + off;").unwrap();
+        writeln!(c, "        vm.regs[{rsp_idx}][0] = guest_rsp;").unwrap();
+        writeln!(c, "        vm.regs[{rsp_idx}][1] = ~0ULL;").unwrap();
+        writeln!(
+            c,
+            "        uint64_t *sp = (uint64_t *)(chimera_stack_mem + off);"
+        )
+        .unwrap();
+        writeln!(c, "        *sp++ = (uint64_t)argc;").unwrap();
+        writeln!(
+            c,
+            "        for (int i = 0; i < argc; i++) *sp++ = gargv[i];"
+        )
+        .unwrap();
+        writeln!(c, "        *sp++ = 0ULL; /* argv NULL */").unwrap();
+        writeln!(c, "        *sp++ = 0ULL; /* envp NULL */").unwrap();
+        for (tag, val) in aux {
+            writeln!(c, "        *sp++ = {tag}ULL; *sp++ = 0x{val:x}ULL;").unwrap();
+        }
+        writeln!(
+            c,
+            "        *sp++ = 25ULL; *sp++ = rand_ptr; /* AT_RANDOM */"
+        )
+        .unwrap();
+        writeln!(
+            c,
+            "        *sp++ = 31ULL; *sp++ = gargv[0]; /* AT_EXECFN */"
+        )
+        .unwrap();
+        writeln!(c, "        *sp++ = 0ULL;  *sp++ = 0ULL;     /* AT_NULL */").unwrap();
+        writeln!(
+            c,
+            "        memset(chimera_stack_def, 1, CHIMERA_STACK_SIZE);"
+        )
+        .unwrap();
+        writeln!(c, "    }}").unwrap();
+        let _ = stack;
     }
 
     c.push_str(

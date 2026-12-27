@@ -9,7 +9,7 @@
 //! (`chimera_guest_main(ChimeraVm *vm) -> int64_t`); no x86 bytes or interpreter
 //! loop exist in the compiled output.
 
-use chimera_ir::Program;
+use chimera_ir::{Program, StubAbi};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -48,9 +48,39 @@ pub fn emit_runtime_c(program: &Program, reg_map: &HashMap<String, usize>) -> St
 #include <errno.h>
 #include <poll.h>
 
-#define CHIMERA_ARENA_BASE 0x0000600000000000ULL
-#define CHIMERA_ARENA_SIZE (16U * 1024U * 1024U)
-#define CHIMERA_SHADOW_MAX 4096U
+#define CHIMERA_ARENA_BASE       0x0000600000000000ULL
+#define CHIMERA_ARENA_SIZE       (64U * 1024U * 1024U)
+#define CHIMERA_SHADOW_MAX       4096U
+#define CHIMERA_HOST_REGIONS_MAX 1024U
+#define CHIMERA_WIN32_STUB_BASE  0x0000000070000000ULL
+#define CHIMERA_WIN32_STUB_END   0x0000000070100000ULL
+#define CHIMERA_LINUX_STUB_BASE  0x0000000071000000ULL
+#define CHIMERA_LINUX_STUB_END   0x0000000071100000ULL
+#define CHIMERA_CALLBACK_RET_PC  0x000000007FFFFF00ULL
+#define CHIMERA_PF_X 1U
+#define CHIMERA_PF_W 2U
+#define CHIMERA_PF_R 4U
+#define CHIMERA_ABI_SYSV  0U
+#define CHIMERA_ABI_WIN64 1U
+
+typedef struct {
+    uint64_t base;
+    uint64_t len;
+    uint8_t  flags;
+    uint8_t  active;
+    uint16_t tag;
+    uint32_t _pad;
+} ChimeraHostRegion;
+
+typedef struct {
+    uint64_t stub_va;
+    uint8_t  abi;
+    uint8_t  arg_count;
+    uint8_t  fp_args;
+    uint8_t  has_fp_ret;
+    const char *library;
+    const char *symbol;
+} ChimeraExtStub;
 
 typedef struct {
     uint64_t regs[64][2];       /* offset 0:    [value, defined_mask] */
@@ -70,6 +100,16 @@ typedef struct {
     uint64_t brk_base;
     uint64_t brk_cur;
     int      guest_fds[16];
+    ChimeraHostRegion host_regions[CHIMERA_HOST_REGIONS_MAX];
+    uint32_t host_region_count;
+    uint32_t exit_requested;
+    int64_t  exit_code;
+    uint64_t stub_count;
+    const ChimeraExtStub *stubs;
+    void    *bridge_ctx;
+    uint64_t host_stdin_va;
+    uint64_t host_stdout_va;
+    uint64_t host_stderr_va;
 } ChimeraVm;
 
 typedef struct {
@@ -79,7 +119,21 @@ typedef struct {
     uint8_t *data;
 } ChimeraSeg;
 
-extern int64_t chimera_guest_main(ChimeraVm *vm);
+extern int64_t chimera_guest_enter(ChimeraVm *vm, uint64_t start_pc);
+int64_t chimera_guest_main(ChimeraVm *vm);
+void chimera_rt_push64(ChimeraVm *vm, uint64_t reg_idx, uint64_t val, uint64_t pc);
+void chimera_rt_shadow_push(ChimeraVm *vm, uint64_t cont_pc, uint64_t sp, uint64_t pc);
+
+__attribute__((weak))
+int chimera_host_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, uint64_t *next_pc_out) {
+    (void)vm; (void)stub; (void)pc; (void)next_pc_out;
+    return 0;
+}
+
+__attribute__((weak))
+void chimera_host_init_globals(ChimeraVm *vm) {
+    (void)vm;
+}
 
 void chimera_rt_fault(int64_t code, uint64_t pc, const char *msg) {
     if (code == 124 && msg) {
@@ -127,6 +181,31 @@ void chimera_rt_fault(int64_t code, uint64_t pc, const char *msg) {
         writeln!(c, "    \"{escaped}\", ").unwrap();
     }
     c.push_str("    NULL\n};\n");
+
+    // Emit external stub table metadata.
+    writeln!(c, "#define CHIMERA_EXT_STUB_COUNT {}", program.external_stubs.len()).unwrap();
+    if program.external_stubs.is_empty() {
+        c.push_str("static const ChimeraExtStub *const chimera_ext_stubs = NULL;\n");
+    } else {
+        c.push_str("static const ChimeraExtStub chimera_ext_stubs[] = {\n");
+        for s in &program.external_stubs {
+            let abi_id = match s.abi {
+                StubAbi::Sysv => 0u8,
+                StubAbi::Win64 => 1u8,
+            };
+            let lib = s.library.replace('\\', "\\\\").replace('"', "\\\"");
+            let sym = s.symbol.replace('\\', "\\\\").replace('"', "\\\"");
+            writeln!(
+                c,
+                "    {{ 0x{:016x}ULL, {abi_id}, {}, {}, {}, \"{lib}\", \"{sym}\" }},",
+                s.stub_va, s.arg_count, s.fp_args, u8::from(s.has_fp_ret)
+            )
+            .unwrap();
+        }
+        c.push_str("};\n");
+    }
+    writeln!(c, "#define CHIMERA_ENTRY_PC 0x{:016x}ULL", program.entry.pc).unwrap();
+    c.push_str("int64_t chimera_guest_main(ChimeraVm *vm) { return chimera_guest_enter(vm, CHIMERA_ENTRY_PC); }\n");
 
     let seg_count = program.segments.len();
     writeln!(c, "#define CHIMERA_SEG_COUNT {seg_count}").unwrap();
@@ -176,8 +255,160 @@ static uint8_t *chimera_map_checked(ChimeraVm *vm, uint64_t addr, uint64_t len, 
     if (vm->arena_mem && addr >= CHIMERA_ARENA_BASE && (addr - CHIMERA_ARENA_BASE) + len <= vm->arena_used) {
         return vm->arena_mem + (addr - CHIMERA_ARENA_BASE);
     }
+    for (uint32_t i = 0; i < vm->host_region_count; i++) {
+        const ChimeraHostRegion *r = &vm->host_regions[i];
+        if (!r->active) continue;
+        if (addr >= r->base && (addr - r->base) + len <= r->len) {
+            uint8_t need = write ? CHIMERA_PF_W : CHIMERA_PF_R;
+            if ((r->flags & need) == 0) {
+                chimera_rt_fault(125, pc, write ? "write to read-only bridge region" : "read from non-readable bridge region");
+            }
+            return (uint8_t *)(uintptr_t)addr;
+        }
+    }
     chimera_rt_fault(125, pc, "unmapped guest memory access");
     return NULL;
+}
+
+int chimera_rt_register_host_region(ChimeraVm *vm, uint64_t base, uint64_t len, uint8_t flags, uint16_t tag) {
+    if (!vm || base == 0 || len == 0 || base + len < base) return -1;
+    for (uint32_t i = 0; i < vm->host_region_count; i++) {
+        if (vm->host_regions[i].active && vm->host_regions[i].base == base) {
+            vm->host_regions[i].len = len;
+            vm->host_regions[i].flags = flags;
+            vm->host_regions[i].tag = tag;
+            return 0;
+        }
+    }
+    for (uint32_t i = 0; i < vm->host_region_count; i++) {
+        if (!vm->host_regions[i].active) {
+            vm->host_regions[i].base = base;
+            vm->host_regions[i].len = len;
+            vm->host_regions[i].flags = flags;
+            vm->host_regions[i].tag = tag;
+            vm->host_regions[i].active = 1;
+            return 0;
+        }
+    }
+    if (vm->host_region_count >= CHIMERA_HOST_REGIONS_MAX) return -1;
+    uint32_t idx = vm->host_region_count++;
+    vm->host_regions[idx].base = base;
+    vm->host_regions[idx].len = len;
+    vm->host_regions[idx].flags = flags;
+    vm->host_regions[idx].tag = tag;
+    vm->host_regions[idx].active = 1;
+    return 0;
+}
+
+void chimera_rt_unregister_host_region(ChimeraVm *vm, uint64_t base) {
+    if (!vm) return;
+    for (uint32_t i = 0; i < vm->host_region_count; i++) {
+        if (vm->host_regions[i].active && vm->host_regions[i].base == base) {
+            vm->host_regions[i].active = 0;
+            return;
+        }
+    }
+}
+
+uint8_t *chimera_rt_host_ptr(ChimeraVm *vm, uint64_t addr, uint64_t len, int write, uint64_t pc) {
+    return chimera_map_checked(vm, addr, len, write, pc);
+}
+
+uint64_t chimera_rt_alloc_arena(ChimeraVm *vm, uint64_t size, uint64_t align) {
+    if (align < 8) align = 8;
+    if (!vm->arena_mem) vm->arena_mem = (uint8_t *)calloc(1, CHIMERA_ARENA_SIZE);
+    if (!vm->arena_mem) return 0;
+    uint64_t cur = (vm->arena_used + (align - 1)) & ~(align - 1);
+    if (size == 0 || cur + size > CHIMERA_ARENA_SIZE || cur + size < cur) return 0;
+    uint64_t va = CHIMERA_ARENA_BASE + cur;
+    vm->arena_used = cur + size;
+    return va;
+}
+
+char *chimera_rt_copy_cstr(ChimeraVm *vm, uint64_t addr, char *dst, size_t max_len, uint64_t pc) {
+    if (!dst || max_len == 0) return NULL;
+    size_t i = 0;
+    while (i + 1 < max_len) {
+        uint8_t *ch = chimera_map_checked(vm, addr + i, 1, 0, pc);
+        dst[i] = (char)(*ch);
+        if (dst[i] == '\0') return dst;
+        i++;
+    }
+    dst[max_len - 1] = '\0';
+    return dst;
+}
+
+uint64_t chimera_rt_dispatch_stub(ChimeraVm *vm, uint64_t stub_va, uint64_t pc) {
+    for (uint64_t i = 0; i < vm->stub_count; i++) {
+        if (vm->stubs[i].stub_va == stub_va) {
+            uint64_t next_pc = 0;
+            if (chimera_host_thunk(vm, &vm->stubs[i], pc, &next_pc)) {
+                if (vm->exit_requested) {
+                    vm->regs[0][0] = (uint64_t)vm->exit_code;
+                    vm->regs[0][1] = ~0ULL;
+                    return CHIMERA_CALLBACK_RET_PC;
+                }
+                return next_pc;
+            }
+            fprintf(stderr, "CHIMERA: unimplemented bridge stub %s!%s at guest 0x%llx\n",
+                vm->stubs[i].library, vm->stubs[i].symbol, (unsigned long long)pc);
+            _exit(124);
+        }
+    }
+    chimera_rt_fault(124, pc, "unregistered external stub");
+    return CHIMERA_CALLBACK_RET_PC;
+}
+
+int64_t chimera_guest_call_sysv(ChimeraVm *vm, uint64_t fn_pc, int nargs, const uint64_t *args) {
+    static const int SYSV_ARG_REGS[6] = { 7, 6, 2, 1, 8, 9 }; /* rdi, rsi, rdx, rcx, r8, r9 */
+    uint64_t saved_regs[64][2];
+    uint8_t  saved_flags[6][2];
+    uint8_t  saved_vregs[32][32];
+    uint64_t saved_shadow_len = vm->shadow_len;
+    memcpy(saved_regs, vm->regs, sizeof(saved_regs));
+    memcpy(saved_flags, vm->flags, sizeof(saved_flags));
+    memcpy(saved_vregs, vm->vregs, sizeof(saved_vregs));
+    for (int i = 0; i < nargs && i < 6; i++) {
+        vm->regs[SYSV_ARG_REGS[i]][0] = args[i];
+        vm->regs[SYSV_ARG_REGS[i]][1] = ~0ULL;
+    }
+    chimera_rt_push64(vm, 4, CHIMERA_CALLBACK_RET_PC, fn_pc);
+    chimera_rt_shadow_push(vm, CHIMERA_CALLBACK_RET_PC, vm->regs[4][0], fn_pc);
+    int64_t ret = chimera_guest_enter(vm, fn_pc);
+    if (!vm->exit_requested) {
+        memcpy(vm->regs, saved_regs, sizeof(saved_regs));
+        memcpy(vm->flags, saved_flags, sizeof(saved_flags));
+        memcpy(vm->vregs, saved_vregs, sizeof(saved_vregs));
+        vm->shadow_len = saved_shadow_len;
+    }
+    return ret;
+}
+
+int64_t chimera_guest_call_win64(ChimeraVm *vm, uint64_t fn_pc, int nargs, const uint64_t *args) {
+    static const int WIN64_ARG_REGS[4] = { 1, 2, 8, 9 }; /* rcx, rdx, r8, r9 */
+    uint64_t saved_regs[64][2];
+    uint8_t  saved_flags[6][2];
+    uint8_t  saved_vregs[32][32];
+    uint64_t saved_shadow_len = vm->shadow_len;
+    memcpy(saved_regs, vm->regs, sizeof(saved_regs));
+    memcpy(saved_flags, vm->flags, sizeof(saved_flags));
+    memcpy(saved_vregs, vm->vregs, sizeof(saved_vregs));
+    for (int i = 0; i < nargs && i < 4; i++) {
+        vm->regs[WIN64_ARG_REGS[i]][0] = args[i];
+        vm->regs[WIN64_ARG_REGS[i]][1] = ~0ULL;
+    }
+    /* Reserve 32-byte Win64 shadow space */
+    vm->regs[4][0] -= 32;
+    chimera_rt_push64(vm, 4, CHIMERA_CALLBACK_RET_PC, fn_pc);
+    chimera_rt_shadow_push(vm, CHIMERA_CALLBACK_RET_PC, vm->regs[4][0], fn_pc);
+    int64_t ret = chimera_guest_enter(vm, fn_pc);
+    if (!vm->exit_requested) {
+        memcpy(vm->regs, saved_regs, sizeof(saved_regs));
+        memcpy(vm->flags, saved_flags, sizeof(saved_flags));
+        memcpy(vm->vregs, saved_vregs, sizeof(saved_vregs));
+        vm->shadow_len = saved_shadow_len;
+    }
+    return ret;
 }
 
 uint64_t chimera_rt_load(ChimeraVm *vm, uint64_t addr, uint64_t size, uint64_t pc) {
@@ -889,11 +1120,15 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
     }
 }
 
-int main(int argc, char **argv) {
+int canopus_guest_run(int argc, char **argv, void *bridge_ctx) {
     (void)argc; (void)argv;
     static ChimeraVm vm;
     memset(&vm, 0, sizeof(vm));
     vm.mxcsr = 0x1F80U;
+    vm.stubs = chimera_ext_stubs;
+    vm.stub_count = CHIMERA_EXT_STUB_COUNT;
+    vm.bridge_ctx = bridge_ctx;
+    chimera_host_init_globals(&vm);
 "#,
     );
 
@@ -1041,10 +1276,21 @@ int main(int argc, char **argv) {
         let _ = stack;
     }
 
+    c.push_str("    /* Invoke DT_INIT_ARRAY / TLS guest constructors before entry */\n");
+    for &ctor_pc in &program.init_array {
+        writeln!(c, "    if (!vm.exit_requested) (void)chimera_guest_call_sysv(&vm, 0x{ctor_pc:016x}ULL, 0, NULL);").unwrap();
+    }
     c.push_str(
-        r#"    int64_t status = chimera_guest_main(&vm);
-    return (int)(status & 0xff);
+        r#"    if (vm.exit_requested) return (int)(vm.exit_code & 0xff);
+    int64_t status = chimera_guest_main(&vm);
+    return (int)((vm.exit_requested ? vm.exit_code : status) & 0xff);
 }
+
+#ifndef CHIMERA_BUILD_SHARED
+int main(int argc, char **argv) {
+    return canopus_guest_run(argc, argv, NULL);
+}
+#endif
 "#,
     );
     c

@@ -1021,6 +1021,51 @@ pub struct ProcessEntry {
     pub phdr: Option<(u64, u64, u64)>,
 }
 
+/// ABI convention for an external bridged stub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StubAbi {
+    /// System V AMD64 (`rdi, rsi, rdx, rcx, r8, r9`, `xmm0..xmm7`).
+    Sysv,
+    /// Microsoft Win64 (`rcx, rdx, r8, r9`, `xmm0..xmm3`, 32B shadow space).
+    Win64,
+}
+
+/// External library stub resolved at runtime by a native ARM64 bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalStub {
+    /// Synthetic stub VA in `WIN32_STUB_BASE` or `LINUX_DYN_STUB_BASE`.
+    pub stub_va: u64,
+    /// Calling convention of the guest call site.
+    pub abi: StubAbi,
+    /// Library / DLL name (e.g. `libSDL2-2.0.so.0`, `kernel32.dll`).
+    pub library: String,
+    /// Exported symbol name (version suffix stripped when normalized).
+    pub symbol: String,
+    /// Number of integer/pointer arguments (0..=16).
+    #[serde(default)]
+    pub arg_count: u8,
+    /// Number of floating-point arguments passed in XMM registers.
+    #[serde(default)]
+    pub fp_args: u8,
+    /// True if the function returns a floating-point value in `xmm0`.
+    #[serde(default)]
+    pub has_fp_ret: bool,
+}
+
+/// Global data import populated by the runtime (e.g. `R_X86_64_COPY` for `stderr`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestGlobalImport {
+    /// Guest virtual address of the slot to initialize before entry.
+    pub guest_va: u64,
+    /// Symbol name (`stdin`, `stdout`, `stderr`, etc.).
+    pub symbol: String,
+    /// Library name.
+    pub library: String,
+    /// Size in bytes (typically 8 for pointer slots).
+    pub size: u32,
+}
+
 /// A whole-guest IR program.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Program {
@@ -1058,6 +1103,15 @@ pub struct Program {
     /// at translation time. Empty means no file access.
     #[serde(default)]
     pub permitted_dirs: Vec<String>,
+    /// External native-bridge stubs (Win32 IAT or dynamic Linux ELF PLT/GOT).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_stubs: Vec<ExternalStub>,
+    /// Global data imports initialized by the host runtime before entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guest_imports: Vec<GuestGlobalImport>,
+    /// Guest constructor VAs (`DT_INIT_ARRAY` / TLS callbacks) run before entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub init_array: Vec<u64>,
 }
 
 impl Program {

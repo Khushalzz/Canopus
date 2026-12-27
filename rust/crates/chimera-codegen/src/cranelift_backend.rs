@@ -83,6 +83,7 @@ struct RtFuncs {
     vlegacy: FuncId,
     vscalar: FuncId,
     syscall: FuncId,
+    dispatch_stub: FuncId,
 }
 
 fn declare_rt_funcs(module: &mut ObjectModule) -> Result<RtFuncs, String> {
@@ -174,6 +175,11 @@ fn declare_rt_funcs(module: &mut ObjectModule) -> Result<RtFuncs, String> {
         syscall: decl(
             "chimera_rt_syscall",
             &[i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t],
+            Some(i64t),
+        )?,
+        dispatch_stub: decl(
+            "chimera_rt_dispatch_stub",
+            &[i64t, i64t, i64t],
             Some(i64t),
         )?,
     })
@@ -317,13 +323,15 @@ pub fn compile_aarch64_object(
 
     let rt = declare_rt_funcs(&mut module)?;
 
-    // Define `chimera_guest_main(vm: *mut ChimeraVm) -> i64`.
+    // Define `chimera_guest_enter(vm: *mut ChimeraVm, start_pc: u64) -> i64`.
     let mut main_sig = module.make_signature();
+    main_sig.params.push(AbiParam::new(types::I64));
     main_sig.params.push(AbiParam::new(types::I64));
     main_sig.returns.push(AbiParam::new(types::I64));
     let main_id = module
-        .declare_function("chimera_guest_main", Linkage::Export, &main_sig)
-        .map_err(|e| format!("declare chimera_guest_main: {e}"))?;
+        .declare_function("chimera_guest_enter", Linkage::Export, &main_sig)
+        .map_err(|e| format!("declare chimera_guest_enter: {e}"))?;
+    let rax_idx = reg_map.get("rax").copied().unwrap_or(0);
 
     // Collect trap diagnostic strings as rodata symbols.
     let mut trap_msgs: Vec<(String, cranelift_module::DataId)> = Vec::new();
@@ -396,20 +404,31 @@ pub fn compile_aarch64_object(
         let fn_vlegacy = module.declare_func_in_func(rt.vlegacy, b.func);
         let fn_vscalar = module.declare_func_in_func(rt.vscalar, b.func);
         let fn_syscall = module.declare_func_in_func(rt.syscall, b.func);
+        let fn_dispatch_stub = module.declare_func_in_func(rt.dispatch_stub, b.func);
 
         // Shared scratch stack slot (32 bytes, 16-byte aligned) for small out-params (cpuid/cmpxchg/etc.).
         let scratch_slot =
             b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 32, 4));
 
-        // Entry block jumps straight to guest entry block.
-        b.switch_to_block(entry_cl);
-        let vm_ptr = b.block_params(entry_cl)[0];
-        b.ins().jump(target_entry, &[]);
-
-        // Shared O(log N) binary-search PC dispatch block used by DynamicRet / IndirectCall / IndirectJump.
+        // Shared O(log N) binary-search PC dispatch block used by DynamicRet / IndirectCall / IndirectJump / entry.
         let shared_dispatch_blk = b.create_block();
         b.append_block_param(shared_dispatch_blk, types::I64);
         b.append_block_param(shared_dispatch_blk, types::I64);
+
+        // Entry block jumps to target_entry when start_pc == program.entry.pc, else shared_dispatch_blk.
+        b.switch_to_block(entry_cl);
+        let vm_ptr = b.block_params(entry_cl)[0];
+        let start_pc = b.block_params(entry_cl)[1];
+        let is_entry = b
+            .ins()
+            .icmp_imm(IntCC::Equal, start_pc, program.entry.pc as i64);
+        let entry_other_blk = b.create_block();
+        b.ins().brif(is_entry, target_entry, &[], entry_other_blk, &[]);
+        b.switch_to_block(entry_other_blk);
+        b.ins().jump(
+            shared_dispatch_blk,
+            &[BlockArg::Value(start_pc), BlockArg::Value(start_pc)],
+        );
 
         // Emit fault helper closure.
         let emit_fault = |b: &mut FunctionBuilder<'_>, code: i64, pc: u64| {
@@ -1905,10 +1924,55 @@ pub fn compile_aarch64_object(
                 }
             }
         }
-        // Populate shared O(log N) binary-search PC dispatch tree once for the function.
+        // Populate shared dispatch block: callback sentinel -> Win32/Linux stub bridge -> O(log N) PC bsearch.
         b.switch_to_block(shared_dispatch_blk);
         let disp_target = b.block_params(shared_dispatch_blk)[0];
         let disp_fault_pc = b.block_params(shared_dispatch_blk)[1];
+        let is_cb_ret = b
+            .ins()
+            .icmp_imm(IntCC::Equal, disp_target, 0x7FFF_FF00i64);
+        let cb_ret_blk = b.create_block();
+        let after_cb_blk = b.create_block();
+        b.ins()
+            .brif(is_cb_ret, cb_ret_blk, &[], after_cb_blk, &[]);
+        b.switch_to_block(cb_ret_blk);
+        let rax_off = VM_REGS_OFF + (rax_idx as i32) * 16;
+        let ret_val = b
+            .ins()
+            .load(types::I64, MemFlags::trusted(), vm_ptr, rax_off);
+        b.ins().return_(&[ret_val]);
+
+        b.switch_to_block(after_cb_blk);
+        let ge_w = b
+            .ins()
+            .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, disp_target, 0x7000_0000i64);
+        let lt_w = b
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThan, disp_target, 0x7010_0000i64);
+        let in_win_stub = b.ins().band(ge_w, lt_w);
+        let ge_l = b
+            .ins()
+            .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, disp_target, 0x7100_0000i64);
+        let lt_l = b
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThan, disp_target, 0x7110_0000i64);
+        let in_lin_stub = b.ins().band(ge_l, lt_l);
+        let is_stub = b.ins().bor(in_win_stub, in_lin_stub);
+        let stub_blk = b.create_block();
+        let bsearch_blk = b.create_block();
+        b.ins().brif(is_stub, stub_blk, &[], bsearch_blk, &[]);
+
+        b.switch_to_block(stub_blk);
+        let sc = b
+            .ins()
+            .call(fn_dispatch_stub, &[vm_ptr, disp_target, disp_fault_pc]);
+        let next_pc = b.inst_results(sc)[0];
+        b.ins().jump(
+            shared_dispatch_blk,
+            &[BlockArg::Value(next_pc), BlockArg::Value(disp_fault_pc)],
+        );
+
+        b.switch_to_block(bsearch_blk);
         emit_pc_bsearch(
             &mut b,
             disp_target,
@@ -2047,6 +2111,23 @@ fn emit_pc_bsearch(
     emit_pc_bsearch(b, target_pc, &targets[mid + 1..], fault_pc, fn_fault);
 }
 
+/// Extra link options for native bridges (Linux dynamic, Win32, SDL2 Android APK, Vulkan).
+#[derive(Debug, Clone, Default)]
+pub struct LinkOptions {
+    /// Additional C source files compiled and linked alongside the generated runtime.
+    pub extra_c_files: Vec<std::path::PathBuf>,
+    /// Extra C include directories (`-I`).
+    pub include_dirs: Vec<std::path::PathBuf>,
+    /// Extra library search directories (`-L`).
+    pub lib_dirs: Vec<std::path::PathBuf>,
+    /// Extra libraries to link (`-l<name>`).
+    pub extra_libs: Vec<String>,
+    /// Extra C compiler flags (e.g. `-DCHIMERA_BUILD_SHARED`).
+    pub extra_cflags: Vec<String>,
+    /// Emit a shared library (`-shared -fPIC`) exporting `canopus_guest_run` instead of an executable.
+    pub shared_lib: bool,
+}
+
 /// Link a `CraneliftArtifact` into a runnable native AArch64 executable
 /// (static Linux musl ELF or 16 KiB page-aligned Android ARM64 PIE).
 pub fn link_aarch64_binary(
@@ -2054,6 +2135,17 @@ pub fn link_aarch64_binary(
     out_path: &Path,
     compiler: &str,
     android: bool,
+) -> Result<(), String> {
+    link_aarch64_binary_with_opts(artifact, out_path, compiler, android, &LinkOptions::default())
+}
+
+/// Link a `CraneliftArtifact` with optional native bridge sources, libraries, or `-shared` output.
+pub fn link_aarch64_binary_with_opts(
+    artifact: &CraneliftArtifact,
+    out_path: &Path,
+    compiler: &str,
+    android: bool,
+    opts: &LinkOptions,
 ) -> Result<(), String> {
     let guest_o = out_path.with_extension("cranelift.o");
     let rt_c = out_path.with_extension("chimera_rt.c");
@@ -2063,31 +2155,52 @@ pub fn link_aarch64_binary(
     let is_zig = Path::new(compiler).file_name().is_some_and(|n| n == "zig");
     let mut cmd = Command::new(compiler);
     if is_zig {
-        cmd.args([
-            "cc",
-            "-target",
-            "aarch64-linux-musl",
-            "-O2",
-            "-static",
-            "-Wl,--build-id=none",
-        ]);
+        cmd.args(["cc", "-target", "aarch64-linux-musl", "-O2"]);
+        if opts.shared_lib {
+            cmd.args(["-shared", "-fPIC", "-DCHIMERA_BUILD_SHARED"]);
+        } else if opts.extra_libs.is_empty() {
+            cmd.args(["-static", "-Wl,--build-id=none"]);
+        } else {
+            cmd.args(["-Wl,--build-id=none"]);
+        }
     } else if android {
-        cmd.args([
-            "-O2",
-            "-pie",
-            "-Wl,-z,noexecstack",
-            "-Wl,-z,max-page-size=16384",
-            "-Wl,--build-id=none",
-            "-lm",
-        ]);
+        cmd.args(["-O2", "-Wl,-z,noexecstack", "-Wl,-z,max-page-size=16384", "-Wl,--build-id=none"]);
+        if opts.shared_lib {
+            cmd.args(["-shared", "-fPIC", "-DCHIMERA_BUILD_SHARED"]);
+        } else {
+            cmd.arg("-pie");
+        }
+        cmd.arg("-lm");
     } else {
-        cmd.args(["-O2", "-static", "-Wl,--build-id=none", "-lm"]);
+        cmd.args(["-O2", "-Wl,--build-id=none"]);
+        if opts.shared_lib {
+            cmd.args(["-shared", "-fPIC", "-DCHIMERA_BUILD_SHARED"]);
+        } else if opts.extra_libs.is_empty() {
+            cmd.arg("-static");
+        }
+        cmd.arg("-lm");
     }
+    let inc_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
+    cmd.arg("-I").arg(inc_dir);
+    for d in &opts.include_dirs {
+        cmd.arg("-I").arg(d);
+    }
+    for f in &opts.extra_cflags {
+        cmd.arg(f);
+    }
+    cmd.arg(&rt_c);
+    for cfile in &opts.extra_c_files {
+        cmd.arg(cfile);
+    }
+    cmd.arg(&guest_o);
+    for ld in &opts.lib_dirs {
+        cmd.arg("-L").arg(ld);
+    }
+    for lib in &opts.extra_libs {
+        cmd.arg(format!("-l{lib}"));
+    }
+    cmd.arg("-o").arg(out_path);
     let out = cmd
-        .arg(&rt_c)
-        .arg(&guest_o)
-        .arg("-o")
-        .arg(out_path)
         .output()
         .map_err(|e| format!("invoke linker {compiler}: {e}"))?;
     let _ = fs::remove_file(&guest_o);

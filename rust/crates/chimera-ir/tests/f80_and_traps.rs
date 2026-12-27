@@ -63,6 +63,9 @@ fn interpreter_evaluates_canonical_f80_comparison_and_json_roundtrips() {
         linux_runtime: false,
         process_entry: None,
         permitted_dirs: vec![],
+        external_stubs: vec![],
+        guest_imports: vec![],
+        init_array: vec![],
     };
     let json = program.to_json().expect("serialize");
     let parsed = Program::from_json(&json).expect("deserialize");
@@ -94,6 +97,9 @@ fn unimplemented_trap_exits_124_distinct_from_guest_hlt_125() {
         linux_runtime: true,
         process_entry: None,
         permitted_dirs: vec![],
+        external_stubs: vec![],
+        guest_imports: vec![],
+        init_array: vec![],
     };
 
     let unimpl = make_prog(Terminator::UnimplementedTrap {

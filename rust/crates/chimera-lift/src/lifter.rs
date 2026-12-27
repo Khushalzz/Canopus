@@ -1010,6 +1010,9 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
         linux_runtime: cfg.linux_runtime,
         process_entry: None,
         permitted_dirs: vec![],
+        external_stubs: vec![],
+        guest_imports: vec![],
+        init_array: vec![],
     };
 
     Ok(LiftResult {

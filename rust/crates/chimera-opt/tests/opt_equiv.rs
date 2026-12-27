@@ -85,6 +85,9 @@ fn optimizes_constants_dead_flags_and_unreachable_blocks_with_exact_equivalence(
         linux_runtime: false,
         process_entry: None,
         permitted_dirs: vec![],
+        external_stubs: vec![],
+        guest_imports: vec![],
+        init_array: vec![],
     };
 
     let (opt, stats) = optimize_program(&prog);

@@ -317,6 +317,9 @@ fn cranelift_e2e_linux_syscall_write_and_exit() {
         blocks,
         linux_runtime: true,
         permitted_dirs: vec![],
+        external_stubs: vec![],
+        guest_imports: vec![],
+        init_array: vec![],
     };
 
     let (native_status, stdout) = compile_link_and_run_aarch64("syscall_write", &prog);

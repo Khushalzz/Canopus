@@ -16,6 +16,7 @@ mod runtime;
 mod startup;
 
 pub use cranelift_backend::{
-    compile_aarch64_object, link_aarch64_binary, CraneliftArtifact, CraneliftConfig,
+    compile_aarch64_object, link_aarch64_binary, link_aarch64_binary_with_opts, CraneliftArtifact,
+    CraneliftConfig, LinkOptions,
 };
 pub use legacy_asm::emit_aarch64;

@@ -58,6 +58,9 @@ fn base_program(effects: Vec<Effect>, exit_atom: Atom) -> Program {
         linux_runtime: false,
         process_entry: None,
         permitted_dirs: vec![],
+        external_stubs: vec![],
+        guest_imports: vec![],
+        init_array: vec![],
     }
 }
 

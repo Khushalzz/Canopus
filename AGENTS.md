@@ -4,11 +4,11 @@
 
 1. **Single active development branch:** Always work on `develop/v2` (`https://github.com/Khushalzz/Chimera/tree/develop/v2`). Do **not** create long-lived track branches (`v2.5/*`, `v3.0/*`, `v3.5/*`, `phase2/*`, `phase3/*`) or direct agents to retired branches.
 2. **Stable `main` is frozen at `v1.7.0`:** Never commit 2.x development changes to `main`, never force-push `main`, and never tag or publish a release without explicit user authorization and passed milestone gates.
-3. **Pre-release versioning:**
-   - Rust workspace (`rust/Cargo.toml`): `2.0.0-alpha.0` (`CORE_VERSION = env!("CARGO_PKG_VERSION")`).
-   - Python package (`pyproject.toml`, `chimera/__init__.py`): `2.0.0a0`.
+3. **Release-candidate versioning:**
+   - Rust workspace (`rust/Cargo.toml`): `2.0.0` (`CORE_VERSION = env!("CARGO_PKG_VERSION")`).
+   - Python package (`pyproject.toml`, `chimera/__init__.py`): `2.0.0`.
    - Boundary invariant: `rust/crates/chimera-core::normalize_python_version` and `chimera/rust_core.py::normalize_version` normalize Cargo SemVer prereleases to PEP 440 at the Python/Rust boundary so `rust_core.core_info()["version"] == chimera.__version__ == importlib.metadata.version("chimera-exec")` always holds strictly.
-   - Never hardcode `"1.7.0"` in tests, MCP checks, or CI assertions; read `chimera.__version__` / package metadata dynamically.
+   - Never hardcode legacy or prerelease versions in version-coupled tests, MCP checks, or CI assertions; read `chimera.__version__` / package metadata dynamically.
 
 ## Canonical Directory Ownership
 

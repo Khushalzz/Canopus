@@ -17,7 +17,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-android"
-version = "2.0.0-alpha.0"
+version = "2.0.0"
 dependencies = [
  "chimera-abi",
  "thiserror",
@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-binary"
-version = "2.0.0-alpha.0"
+version = "2.0.0"
 dependencies = [
  "chimera-core",
  "goblin",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-bindings"
-version = "2.0.0-alpha.0"
+version = "2.0.0"
 dependencies = [
  "chimera-binary",
  "chimera-core",
@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-cli"
-version = "2.0.0-alpha.0"
+version = "2.0.0"
 dependencies = [
  "chimera-codegen",
  "chimera-ir",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-core"
-version = "2.0.0-alpha.0"
+version = "2.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-gpu"
-version = "2.0.0-alpha.0"
+version = "2.0.0"
 dependencies = [
  "chimera-abi",
  "chimera-shader",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-ir"
-version = "2.0.0-alpha.0"
+version = "2.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-lift"
-version = "2.0.0-alpha.0"
+version = "2.0.0"
 dependencies = [
  "chimera-abi",
  "chimera-codegen",
@@ -104,14 +104,14 @@ dependencies = [
 
 [[package]]
 name = "chimera-opt"
-version = "2.0.0-alpha.0"
+version = "2.0.0"
 dependencies = [
  "chimera-ir",
 ]
 
 [[package]]
 name = "chimera-rt"
-version = "2.0.0-alpha.0"
+version = "2.0.0"
 dependencies = [
  "chimera-abi",
  "thiserror",
@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "chimera-shader"
-version = "2.0.0-alpha.0"
+version = "2.0.0"
 dependencies = [
  "chimera-abi",
  "thiserror",

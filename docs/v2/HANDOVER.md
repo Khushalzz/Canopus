@@ -2,7 +2,7 @@
 
 **Active branch:** `develop/v2` (unified 2.x development).
 **Stable branch:** `main` (v1.7.0 — untouched; never commit 2.x work to `main`).
-**Package versions:** Python `2.0.0a0` (`pyproject.toml`, `chimera/__init__.py`), Rust workspace `2.0.0-alpha.0` (`rust/Cargo.toml`), normalized to `2.0.0a0` across the PyO3 FFI boundary.
+**Package versions:** Python `2.0.0` (`pyproject.toml`, `chimera/__init__.py`), Rust workspace `2.0.0` (`rust/Cargo.toml`), normalized to `2.0.0` across the PyO3 FFI boundary.
 
 Historical pre-consolidation handover notes (`v2/android-recompiler`, `sprint/*`, `worker-*`) are preserved in [HANDOVER-HISTORICAL.md](HANDOVER-HISTORICAL.md).
 
@@ -63,9 +63,9 @@ PYTHONPATH=.:tests ~/venvs/lifter/bin/python -m unittest discover -s tests -v
   - Built reproducible ARM64 executables (`5576` IR blocks, `23411` effects) for both `aarch64-linux-musl` and `aarch64-linux-android` (`tools/v2/chimera_compile.py ... --dynamic-calls --allow-unsupported-traps`). Unexecuted `vfprintf`/stdio branches (`fld`, `movsd`, `syscall 8 (lseek)`, `syscall 19`) remain explicitly trap-guarded (`exit 124`).
 - **Parity & Physical Android Receipt:**
   - `qemu-aarch64` differential oracle (`tr-arm64-musl` vs `tr-x86`): `44/44` cases matched (`24` structured including `4KB`/`16KB`/`32KB` + `20` randomized).
-  - Physical Android ADB run (`moto g51 5G`, `ZD2224M2ZX`, Android 12 / SDK 31, `arm64-v8a`) via `tools/v2/android_run.py`: **`34/34` passed (`0` failed)**, recorded in `evidence/v2/sprint4/apps/tr-android-receipt.json` (`tr-arm64-android` SHA-256 `6ccc8549fac3e0c5855c5d694223bf69b65c1027880237baf4f1b3432a4c5e13` verified on-device).
+  - Physical Android ADB run (`moto g51 5G`, Android 12 / SDK 31, `arm64-v8a`) via `tools/v2/android_run.py`: **`34/34` passed (`0` failed)**, recorded in `evidence/v2/sprint4/apps/tr-android-receipt.json` (`tr-arm64-android` SHA-256 `6ccc8549fac3e0c5855c5d694223bf69b65c1027880237baf4f1b3432a4c5e13` verified on-device).
 
 ## Immediate Priorities Toward `v2.0.0` Release
 
-1. Keep CI green on `develop/v2` (`ci.yml` and `rust.yml`) with pre-release metadata `2.0.0a0` / `2.0.0-alpha.0` until explicit release signoff; keep `main` (`v1.7.0`) untouched.
-2. Expand strict admission beyond `--allow-unsupported-traps` (strict x87/F80 lowering, remaining stdio/lseek syscalls) and advance real Windows PE / Linux utility parity (`v2.1`/`v2.2`).
+1. Keep CI green on `develop/v2` (`ci.yml` and `rust.yml`) with release-candidate metadata `2.0.0` until packaging and publication complete; keep `main` (`v1.7.0`) untouched.
+2. After experimental v2.0 publication, expand strict admission beyond `--allow-unsupported-traps` (strict x87/F80 lowering, remaining stdio/lseek syscalls) and advance real Windows PE / Linux utility parity (`v2.1`/`v2.2`).

@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.0.0] — Experimental Native Recompiler (release candidate)
+
+- Restore and extend the binary lifter, typed IR and Rust native ARM64 code generator; preserve the v1.7 runtime mesh.
+- Introduce the checkout-based `chimera compile` ELF/PE32+ command and Android ARM64 linking.
+- Translate independently sourced x86-64 sbase tr; record 34/34 physical Android cases and 44/44 host differential cases at checkpoint `50c94ee`.
+- Add checked dynamic calls/returns, expanded scalar and dispatch handling, bounded Linux runtime services and explicit unsupported-path traps.
+- Preserve historical research and introduce the planned automated compatibility-learning methodology for v2.1 onward.
+- Strict x87, general guest OS compatibility, full Rust frontend and APK/graphics support remain incomplete. No universal application claim.
+
+
 ## [1.7.0] — Rust Core Foundation — 2026-12-26
 
 - Add an optional CPython 3.10+ ABI3 Rust inspector for ELF, PE, Mach-O, APK, WASM, and DOS MZ metadata. Select the inspector with `CHIMERA_INSPECT_BACKEND`.

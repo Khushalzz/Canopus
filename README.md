@@ -1,21 +1,20 @@
 <div align="center">
 
-<img src="docs/assets/banner.svg" alt="CHIMERA — One execution interface across formats and architectures" width="100%">
+<img src="docs/assets/banner.svg" alt="Chimera" width="100%">
 
 # Chimera
 
-**A Rust-powered cross-platform execution engine.**
+**Universal cross-architecture binary recompiler**
 
-Inspect executable artifacts, resolve compatible runtimes, and execute trusted workloads through one deterministic interface — for developers, operators, and AI agents.
+Recompile existing binaries for architectures they were never built for.
 
-<a href="https://github.com/Khushalzz/Chimera/releases/tag/v1.7.0"><img alt="Release v1.7.0" src="https://img.shields.io/badge/release-v1.7.0-E67D48?style=flat-square"></a>
-<a href="docs/phase3-rust-core.md"><img alt="Rust 1.88+" src="https://img.shields.io/badge/Rust-1.88%2B-E67D48?style=flat-square&logo=rust&logoColor=white"></a>
-<img alt="CPython 3.10+" src="https://img.shields.io/badge/CPython-3.10%2B-383D45?style=flat-square&logo=python&logoColor=white">
-<a href="https://github.com/Khushalzz/Chimera/actions/runs/51931163005"><img alt="Rust core verified on four platforms" src="https://img.shields.io/badge/Rust_core-4_platforms_verified-35764D?style=flat-square"></a>
-<a href="https://github.com/Khushalzz/Chimera/actions/workflows/ci.yml"><img alt="Core CI on main" src="https://github.com/Khushalzz/Chimera/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-<a href="#connect-your-ai-agent"><img alt="Local MCP server" src="https://img.shields.io/badge/MCP-stdio-383D45?style=flat-square"></a>
+<img alt="v2.0 experimental release candidate" src="https://img.shields.io/badge/v2.0-experimental-E67D48?style=flat-square">
+<img alt="Rust 1.88+" src="https://img.shields.io/badge/Rust-1.88%2B-E67D48?style=flat-square&logo=rust">
+<img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-383D45?style=flat-square&logo=python">
+<a href="https://github.com/Khushalzz/Chimera/actions/workflows/ci.yml"><img alt="Core CI" src="https://github.com/Khushalzz/Chimera/actions/workflows/ci.yml/badge.svg?branch=develop/v2"></a>
+<a href="https://github.com/Khushalzz/Chimera/actions/workflows/rust.yml"><img alt="Rust core CI" src="https://github.com/Khushalzz/Chimera/actions/workflows/rust.yml/badge.svg?branch=develop/v2"></a>
 
-[**Install**](#quick-start) · [Architecture](#architecture) · [Rust core](#rust-core) · [Compatibility](#compatibility) · [Benchmarks](#benchmarks) · [Security](#security-model) · [MCP](#connect-your-ai-agent) · [Roadmap](#roadmap)
+[Quick start](#quick-start) · [Native Android demonstration](#native-android-demonstration) · [Architecture](#architecture) · [Compatibility](#native-compatibility) · [Benchmarks](#benchmarks) · [Roadmap](#roadmap)
 
 </div>
 
@@ -23,79 +22,129 @@ Inspect executable artifacts, resolve compatible runtimes, and execute trusted w
 
 ## Overview
 
-> **Development branch:** This checkout contains the experimental 2.x native recompiler research. The released v1.7.0 architecture described below remains stable on `main`. See the [unified 2.x roadmap](docs/roadmap/README.md) for current scope and verification gates.
+Chimera lifts existing executable machine code into a typed intermediate representation (IR), models guest CPU and operating-system behavior, and emits native target code. The long-term goal is universal cross-architecture recompilation; the demonstrated v2.0 scope is **experimental x86-64 ELF/PE32+ → ARM64**. It is not a general-purpose emulator, Windows compatibility layer, or arbitrary application converter.
 
-Chimera gives heterogeneous executable formats and runtime environments a common control plane. Instead of guessing which emulator, compatibility layer, or native loader to use, inspect the binary first. Discover the host's capabilities. Produce an explicit execution plan. Run only through the selected, admitted backend.
+The verified pipeline combines a Python binary frontend with Rust IR and native ARM64 code generation. The resulting Android executable is native ARM64 machine code linked against the Android runtime; it does not launch QEMU, Wine, Python, or an AI model to translate guest instructions at execution time. The existing v1.7 external runtime mesh remains available as a separate execution path.
 
-| Compatibility | Performance | Security |
-|:--|:--|:--|
-| Binary-first detection for six format families; a unified registry of native and external runtime routes. | A compiled Rust metadata core with bounded parsing, native wheels and reproducible profiling. | Explicit trust, path and digest checks, bounded no-shell execution, and fail-closed sandboxing for supported Linux MCP routes. |
+| Physical Android | ARM64 oracle | Historical lifter suite | Host Python regression |
+|:--:|:--:|:--:|:--:|
+| **34/34** | **44/44** | **410/410** | **541 passed per backend** |
+| Native device cases | Linux ARM64 differential cases | v2 lifter | 2 skipped per backend |
 
-**Released architecture:** Rust provides optional native binary inspection; Python provides the CLI, MCP server, routing, runtime discovery, and sandbox policy. Existing runtimes such as QEMU, Wine, and Rosetta perform guest execution. Chimera is not yet its own general-purpose CPU translator, universal emulator, or operating system.
+Evidence checkpoint: [50c94ee](https://github.com/Khushalzz/Chimera/commit/50c94ee), with [core CI](https://github.com/Khushalzz/Chimera/actions/runs/52085704869) and [Rust workspace CI](https://github.com/Khushalzz/Chimera/actions/runs/52085704879) successful. Local test counts are recorded by the development session; the receipt and run statuses are separate evidence. Release packaging is pending until a tagged release is published.
 
-### Release at a glance
+## Native Android demonstration
 
-| Scope | Recorded evidence |
+The flagship application is [sbase tr](https://git.suckless.org/sbase), an independently sourced MIT-licensed text processing utility, pinned at upstream revision `52f075d1fbaea818ae220cf90f800cde38d7fe44`. Chimera translated its compiled x86-64 Linux ELF, not its source code.
+
+```mermaid
+flowchart LR
+    A[x86-64 ELF] --> B[Python binary lifter]
+    B --> C[Typed IR]
+    C --> D[Rust ARM64 codegen]
+    D --> E[Android NDK linker]
+    E --> F[Native ARM64 PIE]
+    F --> G[Physical Android]
+    A -. reference behavior .-> H[Differential oracle]
+    G -. stdout stderr exit .-> H
+```
+
+| Artifact | Verified checkpoint |
 |:--|:--|
-| **6** binary format families | ELF, PE, Mach-O, APK, WASM, DOS MZ |
-| **4** native wheel platforms | Linux x86-64, Linux ARM64, Windows x86-64, macOS ARM64 |
-| **177** registered routes | Includes experimental and unsupported entries; not a compatibility guarantee |
-| **21** valid execution receipts | Cover **17** distinct historically verified execution routes |
-| **2** additional historical routes | WSL2 release documentation, separate from receipt files |
-| **465** Python tests passing per explicit backend | Local Phase 3 verification, with 4 skipped per backend |
-| **15** Rust tests passing | Locked workspace and minimum Rust compiler checks also passed |
+| Original x86-64 ELF SHA-256 | `439140a9c524665307500708f5ec907075882c843d1e068a4d950567c7b4592b` |
+| Lifted program | 5,576 blocks, 23,411 effects |
+| Linux ARM64 output | 1,651,632 bytes |
+| Android ARM64 output | 1,280,432 bytes; PIE; 16 KiB LOAD alignment |
+| Android output SHA-256 | `6ccc8549fac3e0c5855c5d694223bf69b65c1027880237baf4f1b3432a4c5e13` |
+| Physical device | Moto G51 5G, Android 12, ARM64 |
 
-### Execution in practice
+One recorded Android case used arguments `a-z A-Z`, with input bytes corresponding to `hello world\n`. The actual stdout was `HELLO WORLD\n`, stderr was empty, and exit status was 0. All 34 cases matched the expectations including error paths, UTF-8, binary bytes and randomized inputs. The receipt records matching host/device hashes; its compiler_commit field is null, so it is associated with the checkpoint containing the evidence rather than an independently embedded compiler commit identifier.
 
-<p align="center">
-<img src="docs/assets/terminal-demo-rust-theme.gif" alt="Historical terminal replay of Chimera identifying ARM64 SQLite, selecting QEMU, and returning 3.45.1|42" width="100%">
-</p>
-
-*Restyled replay of an actual v1.5.0 Ubuntu/WSL2 execution: ARM64 SQLite on an x86-64 host via QEMU. Selected output fields and edited timing, not a new v1.7.0 benchmark. [Original recorded transcript](docs/assets/terminal-demo.json) · [Historical verification](docs/verification-v1.5.0.md).*
+[Android execution receipt](evidence/v2/sprint4/apps/tr-android-receipt.json) · [Upstream provenance](evidence/v2/sprint4/apps/tr-provenance.json) · [Upstream license](evidence/v2/sprint4/apps/tr/LICENSE-sbase.txt) · [Reproduce the demo](docs/v2/TR-ANDROID.md)
 
 ## Quick start
 
-Choose a native wheel for the Rust-backed inspector, or the lightweight Python-only installation if you prefer a portable baseline. Both provide the same CLI and runtime orchestration; external execution runtimes have their own prerequisites.
+### Build the experimental compiler from a checkout
 
-### 1. Install the Rust-backed release
-
-**Requires CPython 3.10+**. Select the wheel matching your host. The release uses Python's stable ABI (ABI3); no local Rust toolchain is needed for these prebuilt wheels.
-
-| Host | v1.7.0 wheel |
-|:--|:--|
-| Linux x86-64 (glibc 2.34+) | [manylinux x86-64](https://github.com/Khushalzz/Chimera/releases/download/v1.7.0/chimera_exec-1.7.0-cp310-abi3-manylinux_2_34_x86_64.whl) |
-| Linux ARM64 (glibc 2.34+) | [manylinux AArch64](https://github.com/Khushalzz/Chimera/releases/download/v1.7.0/chimera_exec-1.7.0-cp310-abi3-manylinux_2_34_aarch64.whl) |
-| Windows x86-64 | [Windows AMD64](https://github.com/Khushalzz/Chimera/releases/download/v1.7.0/chimera_exec-1.7.0-cp310-abi3-win_amd64.whl) |
-| macOS ARM64 | [Apple Silicon](https://github.com/Khushalzz/Chimera/releases/download/v1.7.0/chimera_exec-1.7.0-cp310-abi3-macosx_11_0_arm64.whl) |
-
-Example for Linux x86-64:
+On a Linux/WSL development host with Rust 1.88+, CPython 3.10+, and the appropriate target linker:
 
 ```bash
-python -m pip install https://github.com/Khushalzz/Chimera/releases/download/v1.7.0/chimera_exec-1.7.0-cp310-abi3-manylinux_2_34_x86_64.whl
-chimera --version
-python -I -c "from chimera import rust_core; print(rust_core.core_info())"
+git clone --branch develop/v2 https://github.com/Khushalzz/Chimera.git
+cd Chimera
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[dev]'
+python -m pip install -r v2/lifter/requirements.txt
+cargo build --manifest-path rust/Cargo.toml --locked -p chimera-codegen
+chimera compile --help
 ```
 
-Use an isolated Python environment if your operating system manages system Python. See [release assets](https://github.com/Khushalzz/Chimera/releases/tag/v1.7.0) and the [Rust backend guide](docs/phase3-rust-core.md).
+Set `ANDROID_NDK_HOME` to the installed Android NDK (r30 was used for the verified milestone). Given the independently built, matching x86-64 input:
 
-### 2. Or use the dependency-free Python core
+```bash
+chimera compile ./tr-x86 --target aarch64-linux-android \
+  --output ./tr-arm64-android --dynamic-calls --allow-unsupported-traps
+```
 
-No Rust compiler or third-party Python runtime dependencies are required for the standard installation. Optional inspection dependencies and external runtimes are separate.
+For authorized ADB-connected ARM64 Android hardware:
+
+```bash
+adb push ./tr-arm64-android /data/local/tmp/chimera-tr
+adb shell 'chmod 700 /data/local/tmp/chimera-tr'
+adb shell "printf 'hello world\\n' | /data/local/tmp/chimera-tr a-z A-Z"
+```
+
+Expected output for the recorded basic case: `HELLO WORLD`. See the [demo guide](docs/v2/TR-ANDROID.md) for hashes and Termux steps.
+
+> **EXPERIMENTAL:** The demonstrated build opts into dynamic calls and explicit unsupported-path traps. Unknown instructions/services terminate with a diagnostic (exit 124) when reached. Do not treat successful compilation as a guarantee of every input or path.
+
+### Install the packaged runtime/inspector
+
+The Python-only install and ABI3 Rust wheels package the CLI, inspector and runtime mesh. Native compilation currently requires the full source checkout, Python lifter, built codegen executable and target linker. Do not assume an inspector wheel alone is a portable compiler distribution.
+
+The last published stable packages are [v1.7.0](https://github.com/Khushalzz/Chimera/releases/tag/v1.7.0). See [releases](https://github.com/Khushalzz/Chimera/releases) for newer verified artifacts when published.
 
 ```bash
 python -m pip install "git+https://github.com/Khushalzz/Chimera.git@v1.7.0"
 chimera --version
-chimera --help
+chimera inspect /bin/ls
 ```
 
-Zero-clone usage with uv:
+## Architecture
 
-```bash
-uvx --from git+https://github.com/Khushalzz/Chimera@v1.7.0 chimera --version
-uvx --from git+https://github.com/Khushalzz/Chimera@v1.7.0 chimera inspect /path/to/artifact
-```
+| Layer | Implementation | Scope |
+|:--|:--|:--|
+| Binary frontend | [v2/lifter](v2/lifter/) and [tools/v2](tools/v2/) | Python ELF/PE loaders, x86 decode, typed IR export |
+| Shared semantics | [chimera-ir](rust/crates/chimera-ir/) | Typed IR, register/flag state, checked memory and reference evaluation |
+| Native emission | [chimera-codegen](rust/crates/chimera-codegen/) | ARM64 selection, checked runtime, linking |
+| Compiler experiments | [chimera-lift](rust/crates/chimera-lift/), [chimera-opt](rust/crates/chimera-opt/), [chimera-cli](rust/crates/chimera-cli/) | Restricted Rust-native pipeline and optimizer, not the full demonstrated frontend |
+| ABI/runtime | [chimera-abi](rust/crates/chimera-abi/), [chimera-rt](rust/crates/chimera-rt/) | ABI models and restricted runtime services |
+| Android/graphics research | [chimera-android](rust/crates/chimera-android/), [chimera-shader](rust/crates/chimera-shader/), [chimera-gpu](rust/crates/chimera-gpu/), [Android host](android/) | Early packaging/media/shader/GPU components; no complete APK or live game claim |
+| Inspection | [chimera-core](rust/crates/chimera-core/), [chimera-binary](rust/crates/chimera-binary/), [chimera-bindings](rust/crates/chimera-bindings/) | Native metadata parser and optional ABI3 extension |
+| External execution | [chimera](chimera/) | Python CLI, MCP, routing and sandbox policy |
 
-The Git install uses Setuptools and does **not** compile the Rust extension. Install a native wheel or build with Maturin to use the Rust path. The commands above do not require Chimera to be published to PyPI.
+13 Rust crates. Rust 2021, minimum supported Rust 1.88, locked dependencies. The v1.7 inspection extension's `native_translation` capability flag remains false: the v2 compiler is a separate checkout-based CLI pipeline, not an implicit feature of the inspector.
+
+## Native compatibility
+
+| Path | Evidence / status |
+|:--|:--|
+| x86-64 static-musl ELF → Android ARM64 | **Physically verified** for sbase tr (34 cases); earlier owned CLI fixtures also have device evidence |
+| x86-64 static-musl ELF → Linux ARM64 | **Oracle verified** for sbase tr and selected fixtures |
+| x86-64 PE32+ → ARM64 | **Host/oracle verified subset** of owned console fixtures; no arbitrary Windows/CRT application claim |
+| Strict x87/F80 and scalar floating point | **Incomplete**; exact subset and explicit refusal/traps only |
+| mmap/stdio/close/futex | **Restricted runtime**; checked anonymous mappings and selected stdio operations; futex wake does not establish threading support |
+| General dynamic linking, native file access, TLS and threads | **Incomplete**; no general loader or full Linux ABI |
+| APKs, GUI, Direct3D games | **Experimental research**; no installable APK or physical GPU parity claim |
+| Other target ISAs | **Research/roadmap**; no universal recompilation claim |
+
+The sbase output has explicitly trapped unexecuted `fld`, `movsd`, `lseek` (syscall 8) and syscall 19 paths. Strict x87 is still open. Dynamic calls use a checked bounded shadow stack; runtime limits and modeled system calls are not a full guest operating system.
+
+[Current blockers](docs/v2/BLOCKERS.md) · [Handover](docs/v2/HANDOVER.md) · [Roadmap](docs/roadmap/README.md)
+
+## Legacy execution and inspection
+
+The previous external runtime mesh is retained, with its own historical verification and security policy. The following sections describe that separate feature set, not native recompilation.
 
 ### 3. Inspect, plan, and execute
 
@@ -118,10 +167,11 @@ chimera run C:/Windows/System32/whoami.exe --trust-input
 
 Inspect and explain first. Only use `--trust-input` for a vetted, authorized artifact. Put guest arguments after `--`. Missing runtimes, disallowed routes, or unsatisfied policy may prevent execution.
 
-### Command surface
+### Runtime command surface
 
 | Command | Function |
 |:--|:--|
+| `chimera compile` | Experimental checkout-based native compiler. |
 | `chimera inspect` / `probe` | Read executable metadata without launching the guest. |
 | `chimera explain` | Show deterministic route selection, prerequisites and admission. |
 | `chimera plan` | Plan an explicitly requested backend without launching. |
@@ -132,7 +182,7 @@ Inspect and explain first. Only use `--trust-input` for a vetted, authorized art
 | `chimera register-binfmt` | Inspect or dry-run Linux binfmt_misc registration policy. |
 | `chimera mcp` / `chimera-mcp` | Start the local stdio MCP server. |
 
-## Architecture
+## External runtime architecture
 
 <p align="center">
 <img src="docs/assets/architecture.svg" alt="Chimera architecture: CLI and MCP share backend selection; Rust and Python inspect artifacts into TargetSpec; host and execution policy inform routing to external runtimes" width="100%">
@@ -150,7 +200,7 @@ Inspect and explain first. Only use `--trust-input` for a vetted, authorized art
 
 The optional Rust candidate-ranking API is a foundation; the released execution router remains Python. A selected runtime is not silently replaced if it fails. Lab receipts record proof from designated verification workloads rather than treating every successful plan as execution evidence.
 
-## Rust core
+## Rust inspection core
 
 The v1.7.0 release introduces a bounded native inspection layer. It provides typed metadata, structured errors, read limits, and a stable Python interface without replacing the existing runtime mesh.
 
@@ -233,7 +283,7 @@ python scripts/benchmark_rust_inspection.py --rustc-version "$(rustc --version)"
 
 These are metadata-inspection measurements, **not guest execution speed, game frame rates, CPU translation throughput, or native-versus-emulated application benchmarks**.
 
-## Compatibility
+## External runtime compatibility
 
 The registry contains 177 route descriptors. It describes what is modeled, which runtimes are available, and whether a route has credible execution evidence. The actual host evaluation is authoritative.
 
@@ -381,7 +431,7 @@ Chimera is a local execution tool, not a promise that an unknown executable is s
 
 See [sandbox implementation](chimera/sandbox.py), [MCP contract](SKILL.md), [runtime setup](docs/runtime-setup.md), and [compatibility report](docs/phase2-compatibility-report.md).
 
-## Verification
+## Historical verification
 
 Chimera tracks three distinct types of evidence: source-level regression tests, wheel installation tests, and observable guest execution. Passing one does not imply the others.
 
@@ -397,7 +447,7 @@ Chimera tracks three distinct types of evidence: source-level regression tests, 
 | Hosted Linux x86-64 / ARM64 | Both full regression suites and installed wheels |
 | Hosted Windows x86-64 / macOS ARM64 | Portable inspection suites and installed wheels |
 
-The [Phase 3 CI run](https://github.com/Khushalzz/Chimera/actions/runs/51931163005) passed all four platform jobs, plus minimum-Rust and Python-only checks at code checkpoint `3cc44d9`. These are recorded Phase 3 results; the live CI badge at the top reflects the current default branch. The four wheels are published in the [v1.7.0 release](https://github.com/Khushalzz/Chimera/releases/tag/v1.7.0).
+The [Phase 3 CI run](https://github.com/Khushalzz/Chimera/actions/runs/51931163005) passed all four platform jobs, plus minimum-Rust and Python-only checks at code checkpoint `3cc44d9`. These are recorded Phase 3 results; the live CI badges at the top reflect develop/v2. The four wheels are published in the [v1.7.0 release](https://github.com/Khushalzz/Chimera/releases/tag/v1.7.0).
 
 ### External runtime mesh — Phase 2
 
@@ -412,7 +462,7 @@ Three local Windows receipts mark privacy redactions while preserving output dig
 ## Build and develop
 
 ```bash
-git clone https://github.com/Khushalzz/Chimera.git
+git clone --branch develop/v2 https://github.com/Khushalzz/Chimera.git
 cd Chimera
 python -m pip install -e ".[dev]"
 python -m pytest -q
@@ -464,59 +514,18 @@ archive/lifter-research/ Historical translation research, outside default tests
 
 ## Roadmap
 
-Chimera's long-term direction is a hybrid engine that can use its own verified native translation for carefully defined workloads as well as established external runtimes. The ambition is to move beyond orchestration incrementally, with measurable engineering milestones.
+The established [v2.0–v2.9 roadmap](docs/roadmap/README.md) retains Linux compatibility, Windows compatibility, Rust-native compilation, Android packaging, graphics, games, runtime completeness, performance and hardening.
 
-| Milestone | Direction | Status |
-|:--|:--|:--|
-| v1.6.0 — External runtime mesh | Unified routing, host discovery, compatibility matrix and live receipts. | Released |
-| v1.7.0 — Rust core foundation | Optional bounded native inspector, ABI3 wheels and differential validation. | Released |
-| v1.7.1 — Selective file reads | Remove the large-ELF whole-file reading cost; rebenchmark latency and memory. | Planned |
-| Runtime evidence expansion | ARM/RISC-V CPU adapters, WASI, scoped guest systems, and broader real application tests. | Planned |
-| Native translation laboratory | Define a guest ISA/ABI and supported instruction subset; test an IR and fail-closed translator against reference execution. | Research direction |
-| Native code generation and caching | Lower proven regions to host instructions; validate state, faults, memory, and ABI; explore AOT cache and bounded JIT. | Proposed research |
-| Hybrid execution | Admit native translated regions only where differential correctness and isolation requirements are satisfied; retain explicit external routes. | Proposed research |
+Starting in v2.1, pursue automated compatibility learning: source-assisted paired-binary research, trace-guided AOT with a future bounded JIT, and strict static analysis. Candidate fixes must pass differential semantic tests and unseen workloads. This is a planned development methodology, not an existing trained AI system.
 
-```mermaid
-flowchart LR
-    A[Guest bytes] --> B[Bounded decode]
-    B --> C[Typed IR]
-    C --> D[Verified lowering]
-    D --> E[Host native code]
-    E --> F[Differential oracle]
-    B -. Unsupported .-> G[Explicit refusal]
-    F -. Divergence .-> G
-```
+## Contributing
 
-*Conceptual future translator, not the v1.7.0 execution pipeline.* Before any native translation claim, establish a documented ISA subset, reference execution, register/flag and memory semantics, ABI handling, fault and permission checks, reproducible correctness fixtures, and separate performance measurements. Prior research remains excluded from the released core; native translation is currently reported as false by the Rust core.
+Read [AGENTS.md](AGENTS.md) and the [active handover](docs/v2/HANDOVER.md). Work on develop/v2 or short-lived feature branches; main preserves the stable v1.7 history. Report a pinned input, actual commands, observed versus expected output and the smallest reproducible failure. Do not weaken tests or specialize translation to expected outputs.
 
-[Full roadmap](docs/feature-roadmap.md) · [Native translation research boundaries](docs/phase3-native-translation.md) · [Historical lifter tree](archive/lifter-research/)
-
-## Documentation
-
-| Area | Reference |
-|:--|:--|
-| Releases | [v1.7.0 release notes](docs/release-v1.7.0.md), [v1.6.0 release notes](docs/release-v1.6.0.md), [Changelog](CHANGELOG.md) |
-| Rust | [Core guide](docs/phase3-rust-core.md), [Verification](docs/phase3-progress.md), [Benchmarks](docs/phase3-benchmarks.md) |
-| Binary inspection | [Artifact metadata](docs/artifact-inspection.md) |
-| Runtime mesh | [Compatibility report](docs/phase2-compatibility-report.md), [Backend guide](docs/compatibility-backends.md), [CPU adapters](docs/accelerated-cpu.md) |
-| Platform adapters | [Android](docs/android-local.md), [Wine](docs/wine.md), [Wine prefixes](docs/wine-prefixes.md), [Mach-O and microVM](docs/macho-microvm-adapters.md), [DXVK](docs/d3d11-dxvk.md) |
-| Setup and integration | [Runtime setup](docs/runtime-setup.md), [binfmt policy](docs/binfmt.md), [MCP contract](SKILL.md) |
-| Research | [Roadmap](docs/feature-roadmap.md), [Native translation](docs/phase3-native-translation.md) |
-
-### Contributing
-
-Start with a reproducible workload, host/guest architecture, runtime version and expected observable output. Prefer self-authored fixtures for verification. Include the exact command, test result and relevant evidence rather than marking a route verified merely because it compiles. Preserve existing safety controls, keep research separate from released behavior, and document limits as clearly as successes.
-
-Report issues or feature proposals through [GitHub Issues](https://github.com/Khushalzz/Chimera/issues).
-
----
+[Changelog](CHANGELOG.md) · [GitHub Issues](https://github.com/Khushalzz/Chimera/issues) · [Releases](https://github.com/Khushalzz/Chimera/releases)
 
 <div align="center">
-
 <img src="docs/assets/logo.svg" alt="Chimera" width="62">
 
-**CHIMERA** · Binary-first execution
-
-[Release](https://github.com/Khushalzz/Chimera/releases/tag/v1.7.0) · [Source](https://github.com/Khushalzz/Chimera) · [Roadmap](docs/feature-roadmap.md)
-
+**CHIMERA** · Native recompilation, verified behavior
 </div>

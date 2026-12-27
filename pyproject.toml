@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chimera-exec"
-version = "2.0.0a0"
-description = "Binary-first local execution orchestrator and sandboxed stdio MCP server"
+version = "2.0.0"
+description = "Experimental cross-architecture native recompiler and local execution toolkit"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []

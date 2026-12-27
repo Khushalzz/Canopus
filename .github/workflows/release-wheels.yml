@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   stage:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/develop/v2'
     runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}
@@ -35,7 +35,7 @@ jobs:
           [[ "$VERIFIED_RUN" =~ ^[0-9]+$ ]]
           tagged_commit="$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$VERIFIED_RUN" | jq -e --arg sha "$tagged_commit" '
-            .head_sha == $sha and .head_branch == "main" and .event == "push"
+            .head_sha == $sha and .head_branch == "develop/v2" and .event == "push"
             and .path == ".github/workflows/rust.yml" and .conclusion == "success"
           '
           [[ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" == true ]]
@@ -75,4 +75,5 @@ jobs:
                   assert metadata["Version"] == version, wheel.name
           assert len(wheels) == 4 and platforms == {"x86_64", "aarch64", "win_amd64", "macos_arm64"}, wheels
           PYTHON
-          gh release upload "$RELEASE_TAG" wheels/*.whl
+          (cd wheels && sha256sum *.whl > SHA256SUMS-wheels.txt)
+          gh release upload "$RELEASE_TAG" wheels/*.whl wheels/SHA256SUMS-wheels.txt

@@ -26,6 +26,15 @@ ROOT = Path(__file__).resolve().parents[2]
 LIFTER = ROOT / "v2" / "lifter"
 TOOLS_V2 = ROOT / "tools" / "v2"
 
+ANDROID_MIN_PAGE_ALIGN = 16384
+PT_LOAD = 1
+PT_DYNAMIC = 2
+PT_INTERP = 3
+DT_NULL = 0
+DT_TEXTREL = 22
+DT_FLAGS = 30
+DF_TEXTREL = 0x4
+
 
 def _ensure_paths() -> None:
     for p in (str(LIFTER), str(TOOLS_V2)):
@@ -42,30 +51,60 @@ class CompileError(RuntimeError):
         self.hint = hint
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def detect_binary_format(path: Path) -> str:
     """Detect whether *path* is a supported ELF64 or PE32+ executable."""
     if not path.exists():
         raise CompileError("input_missing", f"input file not found: {path}")
     if not path.is_file():
         raise CompileError("input_invalid", f"input path is not a regular file: {path}")
-    data = path.read_bytes()
-    if len(data) < 64:
-        raise CompileError("format_error", f"{path}: file too small ({len(data)} bytes) to be ELF or PE")
-    if data[:4] == b"\x7fELF":
-        if data[:7] != b"\x7fELF\x02\x01\x01":
-            raise CompileError("format_error", f"{path}: only 64-bit little-endian ELF is supported")
-        e_machine = struct.unpack_from("<H", data, 18)[0]
-        if e_machine != 62:
-            raise CompileError("format_error", f"{path}: unsupported ELF e_machine={e_machine} (expected x86-64=62)")
-        return "elf"
-    if data[:2] == b"MZ":
-        pe_off = struct.unpack_from("<I", data, 0x3C)[0]
-        if pe_off + 24 > len(data) or data[pe_off:pe_off + 4] != b"PE\0\0":
-            raise CompileError("format_error", f"{path}: MZ header without valid PE signature")
-        machine = struct.unpack_from("<H", data, pe_off + 4)[0]
-        if machine != 0x8664:
-            raise CompileError("format_error", f"{path}: unsupported PE machine=0x{machine:04x} (expected x86-64=0x8664)")
-        return "pe"
+    size = path.stat().st_size
+    if size < 64:
+        raise CompileError("format_error", f"{path}: file too small ({size} bytes) to be ELF or PE")
+    with path.open("rb") as f:
+        head = f.read(64)
+        if head[:4] == b"\x7fELF":
+            if head[:7] != b"\x7fELF\x02\x01\x01":
+                raise CompileError("format_error", f"{path}: only 64-bit little-endian ELF is supported")
+            e_type, e_machine = struct.unpack_from("<HH", head, 16)
+            if e_type not in (2, 3):
+                raise CompileError(
+                    "format_error",
+                    f"{path}: unsupported ELF e_type={e_type} (expected ET_EXEC=2 or ET_DYN=3)",
+                )
+            if e_machine != 62:
+                raise CompileError("format_error", f"{path}: unsupported ELF e_machine={e_machine} (expected x86-64=62)")
+            return "elf"
+        if head[:2] == b"MZ":
+            pe_off = struct.unpack_from("<I", head, 0x3C)[0]
+            if pe_off + 26 > size:
+                raise CompileError("format_error", f"{path}: MZ header without valid PE signature")
+            f.seek(pe_off)
+            pe_hdr = f.read(26)
+            if len(pe_hdr) < 26 or pe_hdr[:4] != b"PE\0\0":
+                raise CompileError("format_error", f"{path}: MZ header without valid PE signature")
+            machine = struct.unpack_from("<H", pe_hdr, 4)[0]
+            if machine != 0x8664:
+                raise CompileError("format_error", f"{path}: unsupported PE machine=0x{machine:04x} (expected x86-64=0x8664)")
+            opt_size, characteristics = struct.unpack_from("<HH", pe_hdr, 20)
+            if characteristics & 0x2000:
+                raise CompileError("format_error", f"{path}: PE DLL inputs are not supported (expected executable)")
+            if opt_size < 2:
+                raise CompileError("format_error", f"{path}: PE missing optional header")
+            opt_magic = struct.unpack_from("<H", pe_hdr, 24)[0]
+            if opt_magic != 0x20B:
+                raise CompileError(
+                    "format_error",
+                    f"{path}: unsupported PE optional magic=0x{opt_magic:04x} (expected PE32+=0x20b)",
+                )
+            return "pe"
     raise CompileError("format_error", f"{path}: unrecognized binary format (expected x86-64 ELF or PE32+)")
 
 
@@ -93,15 +132,21 @@ def find_chimera_native(explicit: Path | None = None) -> Path:
     )
 
 
+def _is_usable_executable(driver: str) -> bool:
+    p = Path(driver)
+    if p.is_file() and os.access(p, os.X_OK):
+        return True
+    return shutil.which(driver) is not None
+
+
 def find_target_compiler(target: str, *, api_level: int = 28, explicit: str | None = None) -> str:
     if explicit:
-        p = Path(explicit)
-        if p.exists() or shutil.which(explicit):
+        if _is_usable_executable(explicit):
             return explicit
-        raise CompileError("toolchain_missing", f"specified --cc compiler not found: {explicit}")
+        raise CompileError("toolchain_missing", f"specified --cc compiler not found or not executable: {explicit}")
     if target == "aarch64-linux-android":
         env_cc = os.environ.get("CHIMERA_ANDROID_CC")
-        if env_cc and (Path(env_cc).exists() or shutil.which(env_cc)):
+        if env_cc and _is_usable_executable(env_cc):
             return env_cc
         ndk_roots = [
             ROOT / "build" / "sprint2" / "android-ndk-r30",
@@ -121,7 +166,7 @@ def find_target_compiler(target: str, *, api_level: int = 28, explicit: str | No
         )
     if target == "aarch64-linux-musl":
         env_cc = os.environ.get("CHIMERA_MUSL_CC")
-        if env_cc and (Path(env_cc).exists() or shutil.which(env_cc)):
+        if env_cc and _is_usable_executable(env_cc):
             return env_cc
         zig = shutil.which("zig")
         if zig:
@@ -145,12 +190,29 @@ def find_target_compiler(target: str, *, api_level: int = 28, explicit: str | No
     raise CompileError("invalid_target", f"unsupported target: {target}")
 
 
+def _has_textrel(data: bytes, dyn_off: int, dyn_filesz: int) -> bool:
+    end = min(len(data), dyn_off + dyn_filesz)
+    pos = dyn_off
+    while pos + 16 <= end:
+        d_tag, d_val = struct.unpack_from("<qQ", data, pos)
+        if d_tag == DT_NULL:
+            break
+        if d_tag == DT_TEXTREL:
+            return True
+        if d_tag == DT_FLAGS and (d_val & DF_TEXTREL):
+            return True
+        pos += 16
+    return False
+
+
 def validate_compiled_executable(path: Path, target: str) -> dict:
     """Validate ELF64 AArch64 headers, segments, entry point, and interpreter."""
     data = path.read_bytes()
     if len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01":
         raise CompileError("validation_error", f"{path}: output is not little-endian ELF64")
     e_type, e_machine = struct.unpack_from("<HH", data, 16)
+    if e_type not in (2, 3):
+        raise CompileError("validation_error", f"{path}: unexpected ELF e_type={e_type} (expected ET_EXEC=2 or ET_DYN=3)")
     if e_machine != 183:
         raise CompileError("validation_error", f"{path}: expected AArch64 (183), got e_machine={e_machine}")
     e_entry, e_phoff = struct.unpack_from("<QQ", data, 24)
@@ -161,27 +223,45 @@ def validate_compiled_executable(path: Path, target: str) -> dict:
     interp = None
     exec_entry = False
     load_aligns: list[int] = []
+    has_textrel = False
     for i in range(e_phnum):
         ph = data[e_phoff + i * e_phentsize: e_phoff + (i + 1) * e_phentsize]
         p_type, p_flags = struct.unpack_from("<II", ph, 0)
         p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, p_align = struct.unpack_from("<QQQQQQ", ph, 8)
-        if p_type == 3:  # PT_INTERP
+        if p_type == PT_INTERP:
             if p_offset + p_filesz > len(data):
                 raise CompileError("validation_error", f"{path}: PT_INTERP extends past EOF")
             interp = data[p_offset:p_offset + p_filesz].rstrip(b"\0").decode("ascii", "replace")
-        elif p_type == 1:  # PT_LOAD
+        elif p_type == PT_LOAD:
             load_aligns.append(p_align)
             if p_flags & 1:
-                if p_vaddr <= e_entry < p_vaddr + p_memsz:
+                if p_vaddr <= e_entry < p_vaddr + p_filesz:
                     exec_entry = True
+        elif p_type == PT_DYNAMIC:
+            if p_offset + p_filesz > len(data):
+                raise CompileError("validation_error", f"{path}: PT_DYNAMIC extends past EOF")
+            if _has_textrel(data, p_offset, p_filesz):
+                has_textrel = True
 
+    if not load_aligns:
+        raise CompileError("validation_error", f"{path}: ELF contains no PT_LOAD segments")
     if not exec_entry:
-        raise CompileError("validation_error", f"{path}: entry point 0x{e_entry:x} outside executable PT_LOAD")
+        raise CompileError("validation_error", f"{path}: entry point 0x{e_entry:x} outside file-backed executable PT_LOAD")
     if target == "aarch64-linux-android":
         if e_type != 3 or interp != "/system/bin/linker64":
             raise CompileError(
                 "validation_error",
                 f"{path}: Android executable must be ET_DYN PIE with /system/bin/linker64 (got type={e_type}, interp={interp!r})",
+            )
+        if any(a < ANDROID_MIN_PAGE_ALIGN or (a % ANDROID_MIN_PAGE_ALIGN) != 0 for a in load_aligns):
+            raise CompileError(
+                "validation_error",
+                f"{path}: Android PT_LOAD alignments {sorted(set(load_aligns))} do not satisfy 16KB ({ANDROID_MIN_PAGE_ALIGN}-byte) page alignment",
+            )
+        if has_textrel:
+            raise CompileError(
+                "validation_error",
+                f"{path}: Android executable contains forbidden DT_TEXTREL text relocations",
             )
     else:
         if interp is not None:
@@ -215,22 +295,35 @@ def compile_binary(
     emit_asm: Path | None = None,
     keep_temps: bool = False,
     force: bool = False,
+    timeout_seconds: float = 300,
 ) -> dict:
-    _ensure_paths()
-    from chimera.x86_lifter import Unimplemented, Unsupported
-    from chimera.ir import schema as ir_schema
-    from ir_export import export_program, lift_elf_to_program, lift_pe_to_program, runtime_payload
-
     if input_path.resolve() == output_path.resolve():
         raise CompileError("output_invalid", "input and output paths must differ")
     if output_path.exists() and not force:
         raise CompileError("output_exists", f"output already exists: {output_path} (pass --force to overwrite)")
     if not output_path.parent.is_dir():
         raise CompileError("output_invalid", f"output directory does not exist: {output_path.parent}")
+    if guest_args and not specialize_argv:
+        raise CompileError(
+            "invalid_options",
+            "--guest-arg requires --specialize-argv",
+            hint="Pass --specialize-argv to embed fixed arguments, or pass arguments at runtime.",
+        )
 
     fmt = detect_binary_format(input_path)
+    if fmt == "pe":
+        if allow_unsupported_traps:
+            raise CompileError("invalid_options", "--allow-unsupported-traps is not supported for PE inputs")
+        if guest_args or specialize_argv:
+            raise CompileError("invalid_options", "PE runtime command-line specialization flags are not supported yet")
+
     native = find_chimera_native(native_bin)
     compiler = find_target_compiler(target, api_level=api_level, explicit=cc)
+
+    _ensure_paths()
+    from chimera.x86_lifter import Unimplemented, Unsupported
+    from chimera.ir import schema as ir_schema
+    from ir_export import export_program, lift_elf_to_program, lift_pe_to_program, runtime_payload
 
     if allow_unsupported_traps:
         print(
@@ -255,10 +348,6 @@ def compile_binary(
             else:
                 payload = export_program(program)
         else:
-            if allow_unsupported_traps:
-                raise CompileError("invalid_options", "--allow-unsupported-traps is not supported for PE inputs")
-            if guest_args or specialize_argv:
-                raise CompileError("invalid_options", "PE runtime command-line specialization flags are not supported yet")
             program = lift_pe_to_program(str(input_path))
             ir_schema.validate(program)
             payload = export_program(program)
@@ -282,14 +371,21 @@ def compile_binary(
     with tempfile.TemporaryDirectory(prefix=".chimera-compile-", dir=output_path.parent) as td:
         work = Path(td)
         ir_file = work / "program.ir.json"
-        ir_file.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        ir_text = json.dumps(payload, separators=(",", ":"))
+        ir_file.write_text(ir_text, encoding="utf-8")
         if emit_ir is not None:
             emit_ir.parent.mkdir(parents=True, exist_ok=True)
-            emit_ir.write_text(ir_file.read_text(encoding="utf-8"), encoding="utf-8")
+            emit_ir.write_text(ir_text, encoding="utf-8")
 
         stage_out = work / output_path.name
         cmd = [str(native), str(ir_file), "--output", str(stage_out), "--target", target, "--cc", compiler]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_seconds)
+        except subprocess.TimeoutExpired as exc:
+            raise CompileError(
+                "codegen_error",
+                f"chimera-native timed out after {exc.timeout}s",
+            ) from exc
         if proc.returncode != 0:
             raise CompileError(
                 "codegen_error",
@@ -309,15 +405,13 @@ def compile_binary(
 
         validation = validate_compiled_executable(stage_out, target)
         stage_out.chmod(0o755)
-        if output_path.exists() and force:
-            output_path.unlink()
         os.replace(stage_out, output_path)
 
     return {
         "ok": True,
         "input": str(input_path),
         "input_format": fmt,
-        "input_sha256": hashlib.sha256(input_path.read_bytes()).hexdigest(),
+        "input_sha256": _sha256_file(input_path),
         "output": str(output_path),
         "target": target,
         "strict": not allow_unsupported_traps,

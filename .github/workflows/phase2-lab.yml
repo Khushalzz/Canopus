@@ -9,10 +9,6 @@ on:
         default: "all"
         type: choice
         options: [all, macos, w5, w9-dosbox]
-  push:
-    branches:
-      - phase2/checkpoint-1
-      - phase2/integration
 
 permissions:
   contents: read

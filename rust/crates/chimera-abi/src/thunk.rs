@@ -66,15 +66,40 @@ impl ThunkRegistry {
             ("kernel32.dll", "CloseHandle", 1, ThunkTier::V20Console),
             // v2.5 runtime & threading
             ("kernel32.dll", "CreateThread", 6, ThunkTier::V25Runtime),
-            ("kernel32.dll", "WaitForSingleObject", 2, ThunkTier::V25Runtime),
-            ("kernel32.dll", "InitializeCriticalSection", 1, ThunkTier::V25Runtime),
-            ("kernel32.dll", "EnterCriticalSection", 1, ThunkTier::V25Runtime),
-            ("kernel32.dll", "LeaveCriticalSection", 1, ThunkTier::V25Runtime),
+            (
+                "kernel32.dll",
+                "WaitForSingleObject",
+                2,
+                ThunkTier::V25Runtime,
+            ),
+            (
+                "kernel32.dll",
+                "InitializeCriticalSection",
+                1,
+                ThunkTier::V25Runtime,
+            ),
+            (
+                "kernel32.dll",
+                "EnterCriticalSection",
+                1,
+                ThunkTier::V25Runtime,
+            ),
+            (
+                "kernel32.dll",
+                "LeaveCriticalSection",
+                1,
+                ThunkTier::V25Runtime,
+            ),
             ("ntdll.dll", "RtlCaptureContext", 1, ThunkTier::V25Runtime),
             // v3.0 graphics, windowing, audio
             ("user32.dll", "CreateWindowExW", 12, ThunkTier::V30Media),
             ("dxgi.dll", "CreateDXGIFactory1", 2, ThunkTier::V30Media),
-            ("d3d11.dll", "D3D11CreateDeviceAndSwapChain", 12, ThunkTier::V30Media),
+            (
+                "d3d11.dll",
+                "D3D11CreateDeviceAndSwapChain",
+                12,
+                ThunkTier::V30Media,
+            ),
             ("xaudio2_9.dll", "XAudio2Create", 3, ThunkTier::V30Media),
         ];
         for &(dll, sym, args, tier) in entries {

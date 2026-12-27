@@ -240,8 +240,11 @@ class RustErrorTests(_TempMixin, unittest.TestCase):
                 rust_core.inspect_bytes(b"\0")
 
     def test_core_info_reports_identity(self):
+        from chimera import __version__
         info = rust_core.core_info()
         self.assertEqual(info["engine"], rust_core.ENGINE_NAME)
+        self.assertEqual(info["version"], __version__)
+        self.assertEqual(rust_core.normalize_version(info["rust_version"]), __version__)
         self.assertFalse(info["native_translation"])
         self.assertGreater(info["max_input_bytes"], 0)
         self.assertIn("Verified", rust_core.compatibility_statuses())

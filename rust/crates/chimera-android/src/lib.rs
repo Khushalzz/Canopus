@@ -9,4 +9,7 @@ pub mod window;
 pub use audio::RingBufferAudioSink;
 pub use input::{InputBridge, XInputState};
 pub use surface::SoftwareSurfaceBridge;
-pub use window::{Win32Msg, WindowHandle, WindowManager, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT};
+pub use window::{
+    Win32Msg, WindowHandle, WindowManager, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_QUIT,
+};

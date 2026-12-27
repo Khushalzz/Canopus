@@ -58,8 +58,13 @@ pub const AAPCS64: CallingConvention = CallingConvention {
     name: "aapcs64",
     int_args: &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"],
     return_reg: "x0",
-    callee_saved: &["x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29"],
-    caller_saved: &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x18"],
+    callee_saved: &[
+        "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29",
+    ],
+    caller_saved: &[
+        "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
+        "x14", "x15", "x16", "x17", "x18",
+    ],
     stack_alignment: 16,
     shadow_space: 0,
     red_zone: 0,
@@ -77,7 +82,11 @@ mod tests {
         assert_eq!(AAPCS64.link_reg, Some("x30"));
         for cc in [SYSV_X86_64, WIN64_X86_64, AAPCS64] {
             assert_eq!(cc.stack_alignment % 16, 0);
-            assert!(cc.int_args.contains(&cc.return_reg) || cc.return_reg == "rax" || cc.return_reg == "x0");
+            assert!(
+                cc.int_args.contains(&cc.return_reg)
+                    || cc.return_reg == "rax"
+                    || cc.return_reg == "x0"
+            );
         }
     }
 }

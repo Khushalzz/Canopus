@@ -1,6 +1,8 @@
 //! Android touch/keyboard/gamepad -> Win32 `WM_*` messages and `XINPUT_STATE` bridge.
 
-use crate::window::{Win32Msg, WindowHandle, WindowManager, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MOUSEMOVE};
+use crate::window::{
+    Win32Msg, WindowHandle, WindowManager, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+};
 use chimera_abi::media::InputEvent;
 
 /// Win32 `XINPUT_STATE` snapshot for `XInputGetState`.

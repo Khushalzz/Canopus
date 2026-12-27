@@ -60,7 +60,10 @@ class UnaryFlagsTests(unittest.TestCase):
                 with self.subTest(mode=mode):
                     r=ir_eval(p) if mode=='reference' else dbt.execute(p,shared_engine=mode=='shared')
                     self.assertEqual((r.status,r.stdout,r.stderr,r.fault),(0,want,b'',None))
-            from test_whole_ir_vector_aot import TestVectorCExecution,HOST
+            try:
+                from test_whole_ir_vector_aot import TestVectorCExecution,HOST
+            except ImportError:
+                from tests.test_whole_ir_vector_aot import TestVectorCExecution,HOST
             harness=TestVectorCExecution('test_x86_positive')
             harness.setUp()
             try:

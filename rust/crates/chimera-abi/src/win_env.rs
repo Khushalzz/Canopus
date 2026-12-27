@@ -80,10 +80,8 @@ impl VirtualRegistry {
     }
 
     pub fn set(&mut self, key: &str, name: &str, value: RegValue) {
-        self.values.insert(
-            (key.to_ascii_uppercase(), name.to_ascii_uppercase()),
-            value,
-        );
+        self.values
+            .insert((key.to_ascii_uppercase(), name.to_ascii_uppercase()), value);
     }
 
     pub fn get(&self, key: &str, name: &str) -> Option<&RegValue> {

@@ -4,10 +4,19 @@ use chimera_opt::optimize_program;
 
 #[test]
 fn optimizes_constants_dead_flags_and_unreachable_blocks_with_exact_equivalence() {
-    let entry = Key { pc: 0x1000, context: vec![] };
-    let dead = Key { pc: 0x2000, context: vec![] };
+    let entry = Key {
+        pc: 0x1000,
+        context: vec![],
+    };
+    let dead = Key {
+        pc: 0x2000,
+        context: vec![],
+    };
     let prog = Program {
-        registers: vec![RegDecl { name: "rax".into(), width: 64 }],
+        registers: vec![RegDecl {
+            name: "rax".into(),
+            width: 64,
+        }],
         initial_regs: vec![("rax".into(), 0, u64::MAX)],
         initial_flags: vec![("ZF".into(), Some(false))],
         segments: vec![],
@@ -19,7 +28,10 @@ fn optimizes_constants_dead_flags_and_unreachable_blocks_with_exact_equivalence(
                 effects: vec![
                     // Constant foldable ALU: 10 + 32 = 42
                     Effect::Alu {
-                        out: Value { id: 0, ty: Ty::Bits(64) },
+                        out: Value {
+                            id: 0,
+                            ty: Ty::Bits(64),
+                        },
                         alu: "add".into(),
                         lhs: Atom::int(10, 64),
                         rhs: Atom::int(32, 64),
@@ -27,24 +39,39 @@ fn optimizes_constants_dead_flags_and_unreachable_blocks_with_exact_equivalence(
                     },
                     // Dead pure ALU never used anywhere
                     Effect::Alu {
-                        out: Value { id: 1, ty: Ty::Bits(64) },
+                        out: Value {
+                            id: 1,
+                            ty: Ty::Bits(64),
+                        },
                         alu: "mul".into(),
                         lhs: Atom::int(99, 64),
                         rhs: Atom::int(77, 64),
                         flags: vec![],
                     },
                     // Dead flag write immediately overwritten below
-                    Effect::WriteFlag { name: "ZF".into(), src: Some(Atom::bool(true)) },
-                    Effect::WriteFlag { name: "ZF".into(), src: Some(Atom::bool(false)) },
+                    Effect::WriteFlag {
+                        name: "ZF".into(),
+                        src: Some(Atom::bool(true)),
+                    },
+                    Effect::WriteFlag {
+                        name: "ZF".into(),
+                        src: Some(Atom::bool(false)),
+                    },
                     Effect::WriteReg {
                         reg: "rax".into(),
-                        src: Atom::Value { id: 0, ty: Ty::Bits(64) },
+                        src: Atom::Value {
+                            id: 0,
+                            ty: Ty::Bits(64),
+                        },
                         policy: "replace".into(),
                         lsb: 0,
                     },
                 ],
                 terminator: Terminator::Exit {
-                    status: Atom::Value { id: 0, ty: Ty::Bits(64) },
+                    status: Atom::Value {
+                        id: 0,
+                        ty: Ty::Bits(64),
+                    },
                 },
             },
             Block {

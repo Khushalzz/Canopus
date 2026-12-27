@@ -23,9 +23,31 @@ fn surface_blit_window_pump_and_input_bridge_work_end_to_end() {
     let mut wm = WindowManager::default();
     let hwnd = wm.create_window("Chimera 2D", 4, 4, sid);
     let mut input = InputBridge::default();
-    input.dispatch(InputEvent::Key { vk_code: 0x20, pressed: true }, hwnd, &mut wm);
-    input.dispatch(InputEvent::Pointer { x: 2, y: 3, button_mask: 1 }, hwnd, &mut wm);
-    input.dispatch(InputEvent::GamepadButton { index: 0, mask: 0x1000 }, hwnd, &mut wm);
+    input.dispatch(
+        InputEvent::Key {
+            vk_code: 0x20,
+            pressed: true,
+        },
+        hwnd,
+        &mut wm,
+    );
+    input.dispatch(
+        InputEvent::Pointer {
+            x: 2,
+            y: 3,
+            button_mask: 1,
+        },
+        hwnd,
+        &mut wm,
+    );
+    input.dispatch(
+        InputEvent::GamepadButton {
+            index: 0,
+            mask: 0x1000,
+        },
+        hwnd,
+        &mut wm,
+    );
     wm.post_quit(hwnd, 0);
 
     assert_eq!(wm.peek_message().unwrap().message, WM_KEYDOWN);

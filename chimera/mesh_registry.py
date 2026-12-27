@@ -285,8 +285,8 @@ def load_receipts(dirs):
             continue
         if "$schema" in obj and "route_id" not in obj:
             continue  # JSON schema documents are not receipts
-        if "route_id" not in obj and "schema" not in obj:
-            continue  # unrelated json artifact
+        if "route_id" not in obj and not isinstance(obj.get("schema"), int):
+            continue  # unrelated or non-mesh-receipt json artifact
         errs = validate_receipt(obj)
         if errs:
             invalid.append({"path": str(path), "errors": errs})

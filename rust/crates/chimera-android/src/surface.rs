@@ -29,10 +29,13 @@ pub struct SoftwareSurfaceBridge {
 impl SoftwareSurfaceBridge {
     /// Blit an RGBA8888 pixel buffer onto a surface (backs Win32 `BitBlt` / `StretchDIBits`).
     pub fn blit_rgba(&mut self, surface_id: u64, rgba: &[u8]) -> Result<(), MediaError> {
-        let surf = self.surfaces.get_mut(&surface_id).ok_or(MediaError::InvalidSurface {
-            width: 0,
-            height: 0,
-        })?;
+        let surf = self
+            .surfaces
+            .get_mut(&surface_id)
+            .ok_or(MediaError::InvalidSurface {
+                width: 0,
+                height: 0,
+            })?;
         let expected = (surf.desc.width as usize) * (surf.desc.height as usize) * 4;
         if rgba.len() != expected {
             return Err(MediaError::InvalidSurface {
@@ -77,10 +80,13 @@ impl SurfaceBridge for SoftwareSurfaceBridge {
     }
 
     fn present(&mut self, surface_id: u64) -> Result<(), MediaError> {
-        let surf = self.surfaces.get_mut(&surface_id).ok_or(MediaError::InvalidSurface {
-            width: 0,
-            height: 0,
-        })?;
+        let surf = self
+            .surfaces
+            .get_mut(&surface_id)
+            .ok_or(MediaError::InvalidSurface {
+                width: 0,
+                height: 0,
+            })?;
         surf.last_frame_fnv1a = fnv1a_32(&surf.rgba);
         surf.present_count += 1;
         Ok(())

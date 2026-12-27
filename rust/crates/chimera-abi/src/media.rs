@@ -30,7 +30,8 @@ pub struct SpirvModule {
 }
 
 pub trait ShaderTranslator {
-    fn translate(&self, kind: ShaderSourceKind, bytecode: &[u8]) -> Result<SpirvModule, MediaError>;
+    fn translate(&self, kind: ShaderSourceKind, bytecode: &[u8])
+        -> Result<SpirvModule, MediaError>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,10 +98,18 @@ mod tests {
     fn null_surface_bridge_validates_dimensions_and_tracks_presents() {
         let mut bridge = NullSurfaceBridge::default();
         assert!(bridge
-            .create_surface(SurfaceDescriptor { width: 0, height: 720, dpi: 320 })
+            .create_surface(SurfaceDescriptor {
+                width: 0,
+                height: 720,
+                dpi: 320
+            })
             .is_err());
         let id = bridge
-            .create_surface(SurfaceDescriptor { width: 1280, height: 720, dpi: 320 })
+            .create_surface(SurfaceDescriptor {
+                width: 1280,
+                height: 720,
+                dpi: 320,
+            })
             .unwrap();
         bridge.present(id).unwrap();
         assert_eq!(bridge.presents, 1);

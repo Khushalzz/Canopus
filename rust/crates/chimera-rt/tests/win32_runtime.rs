@@ -11,12 +11,15 @@ use std::thread;
 #[test]
 fn virtual_heap_enforces_16kb_alignment_protection_and_double_free() {
     let mut heap = VirtualHeap::default();
-    let va = heap.virtual_alloc(100, PageProtect::ReadWrite).expect("alloc");
+    let va = heap
+        .virtual_alloc(100, PageProtect::ReadWrite)
+        .expect("alloc");
     assert_eq!(va % (16 * 1024), 0);
     heap.write(va, b"chimera-rt").expect("write");
     assert_eq!(heap.read(va, 10).expect("read"), b"chimera-rt");
 
-    heap.virtual_protect(va, PageProtect::ReadOnly).expect("protect");
+    heap.virtual_protect(va, PageProtect::ReadOnly)
+        .expect("protect");
     assert!(heap.write(va, b"x").is_err());
 
     heap.virtual_free(va).expect("free");
@@ -30,7 +33,9 @@ fn sandboxed_virtual_drive_c_file_io_and_traversal_block() {
     let mut ft = WinFileTable::new(&tmp);
 
     // Path traversal outside C:\ must be rejected.
-    assert!(ft.create_file(r"C:\..\..\etc\passwd", OpenDisposition::OpenExisting, false).is_err());
+    assert!(ft
+        .create_file(r"C:\..\..\etc\passwd", OpenDisposition::OpenExisting, false)
+        .is_err());
 
     let h = ft
         .create_file(r"C:\work\hello.txt", OpenDisposition::CreateAlways, true)
@@ -48,14 +53,18 @@ fn sandboxed_virtual_drive_c_file_io_and_traversal_block() {
 fn dll_loader_resolves_builtin_thunks_and_guest_dll_exports() {
     let mut loader = DllLoader::new();
     let k32 = loader.load_library("KERNEL32.DLL").expect("kernel32");
-    let exit_va = loader.get_proc_address(k32, "ExitProcess").expect("ExitProcess");
+    let exit_va = loader
+        .get_proc_address(k32, "ExitProcess")
+        .expect("ExitProcess");
     assert!(exit_va >= 0x7100_0000);
 
     let mut helper_exports = BTreeMap::new();
     helper_exports.insert("fnv1a_step".to_string(), 0x18000_1200);
     let helper = loader.register_guest_dll("helper.dll", helper_exports);
     assert_eq!(
-        loader.get_proc_address(helper, "fnv1a_step").expect("guest export"),
+        loader
+            .get_proc_address(helper, "fnv1a_step")
+            .expect("guest export"),
         0x18000_1200
     );
     loader.free_library(helper).expect("free");

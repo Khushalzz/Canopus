@@ -77,17 +77,30 @@ impl WinFileTable {
     }
 
     pub fn write_file(&mut self, handle: FileHandle, data: &[u8]) -> Result<usize, FileError> {
-        let f = self.files.get_mut(&handle).ok_or(FileError::InvalidHandle(handle.0))?;
+        let f = self
+            .files
+            .get_mut(&handle)
+            .ok_or(FileError::InvalidHandle(handle.0))?;
         Ok(f.write(data)?)
     }
 
     pub fn read_file(&mut self, handle: FileHandle, buf: &mut [u8]) -> Result<usize, FileError> {
-        let f = self.files.get_mut(&handle).ok_or(FileError::InvalidHandle(handle.0))?;
+        let f = self
+            .files
+            .get_mut(&handle)
+            .ok_or(FileError::InvalidHandle(handle.0))?;
         Ok(f.read(buf)?)
     }
 
-    pub fn set_file_pointer(&mut self, handle: FileHandle, pos: SeekFrom) -> Result<u64, FileError> {
-        let f = self.files.get_mut(&handle).ok_or(FileError::InvalidHandle(handle.0))?;
+    pub fn set_file_pointer(
+        &mut self,
+        handle: FileHandle,
+        pos: SeekFrom,
+    ) -> Result<u64, FileError> {
+        let f = self
+            .files
+            .get_mut(&handle)
+            .ok_or(FileError::InvalidHandle(handle.0))?;
         Ok(f.seek(pos)?)
     }
 

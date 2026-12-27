@@ -56,9 +56,9 @@ impl LoadedImage {
 
     /// True if `va` falls inside an executable segment (`PF_X = 1`).
     pub fn is_executable(&self, va: u64) -> bool {
-        self.segments.iter().any(|s| {
-            (s.flags & 1) != 0 && va >= s.vaddr && va < s.vaddr.saturating_add(s.memsz)
-        })
+        self.segments
+            .iter()
+            .any(|s| (s.flags & 1) != 0 && va >= s.vaddr && va < s.vaddr.saturating_add(s.memsz))
     }
 }
 
@@ -110,7 +110,8 @@ pub fn load_binary(bytes: &[u8]) -> Result<LoadedImage, LoadError> {
     } else if bytes.starts_with(b"MZ") {
         let pe = PE::parse(bytes).map_err(|e| LoadError::Parse(e.to_string()))?;
         {
-            if !pe.is_64 || pe.header.coff_header.machine != goblin::pe::header::COFF_MACHINE_X86_64 {
+            if !pe.is_64 || pe.header.coff_header.machine != goblin::pe::header::COFF_MACHINE_X86_64
+            {
                 return Err(LoadError::Unsupported("expected PE32+ x86-64".into()));
             }
             let image_base = pe.image_base as u64;
@@ -158,7 +159,10 @@ pub fn load_binary(bytes: &[u8]) -> Result<LoadedImage, LoadError> {
             for (idx, imp) in pe.imports.iter().enumerate() {
                 let iat_va = image_base.saturating_add(imp.rva as u64);
                 let stub_va = WIN32_STUB_BASE + (idx as u64) * WIN32_STUB_STRIDE;
-                let tier = registry.resolve(imp.dll, imp.name.as_ref()).ok().map(|t| t.tier);
+                let tier = registry
+                    .resolve(imp.dll, imp.name.as_ref())
+                    .ok()
+                    .map(|t| t.tier);
                 // Patch the 64-bit IAT slot in the loaded image to point to our synthetic stub.
                 for seg in &mut segments {
                     if iat_va >= seg.vaddr && iat_va + 8 <= seg.vaddr + seg.data.len() as u64 {
@@ -187,6 +191,8 @@ pub fn load_binary(bytes: &[u8]) -> Result<LoadedImage, LoadError> {
             })
         }
     } else {
-        Err(LoadError::Unsupported("only ELF64 and PE32+ x86-64 are supported".into()))
+        Err(LoadError::Unsupported(
+            "only ELF64 and PE32+ x86-64 are supported".into(),
+        ))
     }
 }

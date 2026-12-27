@@ -421,20 +421,11 @@ pub enum Effect {
         alignment: u8,
     },
     /// Low 64-bit vector lane load.
-    VLoadQ {
-        out: VValue,
-        addr: Atom,
-    },
+    VLoadQ { out: VValue, addr: Atom },
     /// Low 64-bit vector lane store.
-    VStoreQ {
-        addr: Atom,
-        src: VValue,
-    },
+    VStoreQ { addr: Atom, src: VValue },
     /// Low 32-bit vector lane store.
-    VStoreD {
-        addr: Atom,
-        src: VValue,
-    },
+    VStoreD { addr: Atom, src: VValue },
     /// Unsigned multiply of low 32-bit lanes into 64-bit lanes.
     #[serde(rename = "v_mul_udq", alias = "v_mul_u_d_q")]
     VMulUDQ {
@@ -462,10 +453,7 @@ pub enum Effect {
         rhs: VValue,
     },
     /// Extract low 32-bit vector lane.
-    VExtractD {
-        out: Value,
-        src: VValue,
-    },
+    VExtractD { out: Value, src: VValue },
     /// 16-byte vector store.
     VStore {
         /// Address operand.
@@ -701,7 +689,9 @@ impl Program {
 }
 
 /// ALU operations admitted by the IR contract.
-pub const ALU_OPS: [&str; 9] = ["add", "sub", "and", "or", "xor", "mul", "shl", "lshr", "ashr"];
+pub const ALU_OPS: [&str; 9] = [
+    "add", "sub", "and", "or", "xor", "mul", "shl", "lshr", "ashr",
+];
 
 /// Flag outputs an ALU op may produce (matching `ALU_FLAGS` in the Python schema).
 pub fn alu_flag_allowed(op: &str, flag: &str) -> bool {

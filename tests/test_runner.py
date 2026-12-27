@@ -46,7 +46,8 @@ class TestRunner(unittest.TestCase):
             self.assertEqual(execute(self.src,'native',trust_input=True,guest_args=tuple(ARGS)),42)
             child.assert_called_once()
     def check_qemu(self,target):
-        qemu=shutil.which('qemu-'+target)
+        from chimera.runtime_registry import runtime_tool
+        qemu=runtime_tool('qemu-'+target) or runtime_tool('qemu-'+target+'-static')
         if not qemu:self.skipTest('QEMU-user for '+target+' not installed')
         try:cc=compiler_for(target)
         except RuntimeError as exc:self.skipTest(str(exc))
@@ -67,13 +68,23 @@ class TestReleaseMetadata(unittest.TestCase):
         self.assertEqual(proc.stdout.decode().strip(), 'chimera ' + __version__)
 
     def test_package_registry_and_mcp_version_agree(self):
+        import re
         from chimera import __version__
         from chimera.mesh_registry import CHIMERA_VERSION
         from chimera.mcp_server import INFO
-        self.assertEqual(__version__, '1.7.0')
+        from chimera.rust_core import normalize_version, core_info, rust_available
+        self.assertEqual(__version__, '2.0.0a0')
         self.assertEqual(CHIMERA_VERSION, __version__)
         self.assertEqual(INFO['version'], __version__)
         self.assertIn('version = "' + __version__ + '"', (ROOT / 'pyproject.toml').read_text())
+        cargo_toml = (ROOT / 'rust' / 'Cargo.toml').read_text()
+        m = re.search(r'^version\s*=\s*"([^"]+)"', cargo_toml, re.M)
+        self.assertIsNotNone(m)
+        self.assertEqual(normalize_version(m.group(1)), __version__)
+        if rust_available():
+            info = core_info()
+            self.assertEqual(info['version'], __version__)
+            self.assertEqual(info['rust_version'], m.group(1))
 
     def test_cli_help_describes_current_release(self):
         from chimera import __version__

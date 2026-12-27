@@ -27,7 +27,9 @@ fn mask_bits(val: u64, bits: u8) -> u64 {
 fn eval_const_alu(alu: &str, lhs: u64, rhs: u64, bits: u8) -> Option<u64> {
     let l = mask_bits(lhs, bits);
     let r = mask_bits(rhs, bits);
-    if matches!(alu, "shl" | "lshr") && !matches!(bits, 32 | 64) { return None; }
+    if matches!(alu, "shl" | "lshr") && !matches!(bits, 32 | 64) {
+        return None;
+    }
     let shift = (r & u64::from(bits.saturating_sub(1))) as u32;
     let res = match alu {
         "add" => l.wrapping_add(r),
@@ -64,13 +66,25 @@ fn fold_constants_in_block(block: &mut Block, stats: &mut OptStats) {
     let mut consts: HashMap<u16, Atom> = HashMap::new();
     for eff in &mut block.effects {
         match eff {
-            Effect::Alu { out, alu, lhs, rhs, flags } => {
+            Effect::Alu {
+                out,
+                alu,
+                lhs,
+                rhs,
+                flags,
+            } => {
                 substitute_atom(lhs, &consts);
                 substitute_atom(rhs, &consts);
                 if flags.is_empty() {
                     if let (
-                        Atom::Const { value: ConstValue::Int(lv), ty: Ty::Bits(w) },
-                        Atom::Const { value: ConstValue::Int(rv), .. },
+                        Atom::Const {
+                            value: ConstValue::Int(lv),
+                            ty: Ty::Bits(w),
+                        },
+                        Atom::Const {
+                            value: ConstValue::Int(rv),
+                            ..
+                        },
                     ) = (lhs, rhs)
                     {
                         if let Some(folded) = eval_const_alu(alu, *lv, *rv, *w) {
@@ -82,7 +96,11 @@ fn fold_constants_in_block(block: &mut Block, stats: &mut OptStats) {
             }
             Effect::BoolNot { out, src } => {
                 substitute_atom(src, &consts);
-                if let Atom::Const { value: ConstValue::Bool(b), .. } = src {
+                if let Atom::Const {
+                    value: ConstValue::Bool(b),
+                    ..
+                } = src
+                {
                     consts.insert(out.id, Atom::bool(!*b));
                     stats.constants_folded += 1;
                 }
@@ -91,7 +109,11 @@ fn fold_constants_in_block(block: &mut Block, stats: &mut OptStats) {
                 substitute_atom(cond, &consts);
                 substitute_atom(yes, &consts);
                 substitute_atom(no, &consts);
-                if let Atom::Const { value: ConstValue::Bool(b), .. } = cond {
+                if let Atom::Const {
+                    value: ConstValue::Bool(b),
+                    ..
+                } = cond
+                {
                     let chosen = if *b { yes.clone() } else { no.clone() };
                     if matches!(chosen, Atom::Const { .. }) {
                         consts.insert(out.id, chosen);
@@ -317,17 +339,28 @@ fn prune_unreachable_blocks(program: &mut Program, stats: &mut OptStats) {
                 push(yes);
                 push(no);
             }
-            Terminator::Call { target, return_pc, .. }
-            | Terminator::LinkCall { target, return_pc, .. } => {
+            Terminator::Call {
+                target, return_pc, ..
+            }
+            | Terminator::LinkCall {
+                target, return_pc, ..
+            } => {
                 push(target);
                 // Also preserve return continuation in the caller's context.
                 let mut cont_ctx = k.context.clone();
                 if cont_ctx.last() == Some(return_pc) {
                     cont_ctx.pop();
                 }
-                push(&Key { pc: *return_pc, context: k.context.clone() });
+                push(&Key {
+                    pc: *return_pc,
+                    context: k.context.clone(),
+                });
             }
-            Terminator::DynamicCall { target, continuation, .. } => {
+            Terminator::DynamicCall {
+                target,
+                continuation,
+                ..
+            } => {
                 push(target);
                 push(continuation);
             }

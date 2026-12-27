@@ -87,28 +87,80 @@ pub enum Cond {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
     Nop,
-    MovRegImm { dst: Reg64, imm: u64, width: u8 },
-    MovRegReg { dst: Reg64, src: Reg64, width: u8 },
-    MovRegMem { dst: Reg64, mem: MemAddr, width: u8 },
-    MovMemReg { mem: MemAddr, src: Reg64, width: u8 },
-    Lea { dst: Reg64, mem: MemAddr },
-    AluRegReg { alu: &'static str, dst: Reg64, src: Reg64, width: u8 },
-    AluRegImm { alu: &'static str, dst: Reg64, imm: i64, width: u8 },
-    ShiftRegImm { alu: &'static str, dst: Reg64, imm: u8, width: u8 },
-    CmpRegReg { lhs: Reg64, rhs: Reg64, width: u8 },
-    CmpRegImm { lhs: Reg64, imm: i64, width: u8 },
-    TestRegReg { lhs: Reg64, rhs: Reg64, width: u8 },
+    MovRegImm {
+        dst: Reg64,
+        imm: u64,
+        width: u8,
+    },
+    MovRegReg {
+        dst: Reg64,
+        src: Reg64,
+        width: u8,
+    },
+    MovRegMem {
+        dst: Reg64,
+        mem: MemAddr,
+        width: u8,
+    },
+    MovMemReg {
+        mem: MemAddr,
+        src: Reg64,
+        width: u8,
+    },
+    Lea {
+        dst: Reg64,
+        mem: MemAddr,
+    },
+    AluRegReg {
+        alu: &'static str,
+        dst: Reg64,
+        src: Reg64,
+        width: u8,
+    },
+    AluRegImm {
+        alu: &'static str,
+        dst: Reg64,
+        imm: i64,
+        width: u8,
+    },
+    ShiftRegImm {
+        alu: &'static str,
+        dst: Reg64,
+        imm: u8,
+        width: u8,
+    },
+    CmpRegReg {
+        lhs: Reg64,
+        rhs: Reg64,
+        width: u8,
+    },
+    CmpRegImm {
+        lhs: Reg64,
+        imm: i64,
+        width: u8,
+    },
+    TestRegReg {
+        lhs: Reg64,
+        rhs: Reg64,
+        width: u8,
+    },
     Push(Reg64),
     Pop(Reg64),
     JmpRel(i64),
-    JccRel { cond: Cond, rel: i64 },
+    JccRel {
+        cond: Cond,
+        rel: i64,
+    },
     CallRel(i64),
     CallReg(Reg64),
     CallRipMem(i64),
     Ret,
     Syscall,
     Hlt,
-    X87Arith { op: &'static str, st_index: u8 },
+    X87Arith {
+        op: &'static str,
+        st_index: u8,
+    },
     Unknown(Vec<u8>),
 }
 
@@ -192,7 +244,11 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
         rex = bytes[pos];
         pos += 1;
         if pos >= bytes.len() {
-            return Some(DecodedInsn { pc, len: 1, op: Op::Unknown(bytes[..1].to_vec()) });
+            return Some(DecodedInsn {
+                pc,
+                len: 1,
+                op: Op::Unknown(bytes[..1].to_vec()),
+            });
         }
     }
     let rex_w = (rex & 0x08) != 0;
@@ -203,61 +259,133 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
     pos += 1;
 
     match b0 {
-        0x90 => Some(DecodedInsn { pc, len: pos, op: Op::Nop }),
-        0xC3 => Some(DecodedInsn { pc, len: pos, op: Op::Ret }),
-        0xF4 => Some(DecodedInsn { pc, len: pos, op: Op::Hlt }),
+        0x90 => Some(DecodedInsn {
+            pc,
+            len: pos,
+            op: Op::Nop,
+        }),
+        0xC3 => Some(DecodedInsn {
+            pc,
+            len: pos,
+            op: Op::Ret,
+        }),
+        0xF4 => Some(DecodedInsn {
+            pc,
+            len: pos,
+            op: Op::Hlt,
+        }),
         0x50..=0x57 => {
             let reg = Reg64::from_code((b0 - 0x50) | (rex_b << 3));
-            Some(DecodedInsn { pc, len: pos, op: Op::Push(reg) })
+            Some(DecodedInsn {
+                pc,
+                len: pos,
+                op: Op::Push(reg),
+            })
         }
         0x58..=0x5F => {
             let reg = Reg64::from_code((b0 - 0x58) | (rex_b << 3));
-            Some(DecodedInsn { pc, len: pos, op: Op::Pop(reg) })
+            Some(DecodedInsn {
+                pc,
+                len: pos,
+                op: Op::Pop(reg),
+            })
         }
         0xB8..=0xBF => {
             let dst = Reg64::from_code((b0 - 0xB8) | (rex_b << 3));
             if rex_w {
                 let imm = read_u64(bytes, pos)?;
-                Some(DecodedInsn { pc, len: pos + 8, op: Op::MovRegImm { dst, imm, width: 64 } })
+                Some(DecodedInsn {
+                    pc,
+                    len: pos + 8,
+                    op: Op::MovRegImm {
+                        dst,
+                        imm,
+                        width: 64,
+                    },
+                })
             } else {
                 let imm = read_i32(bytes, pos)? as u32 as u64;
-                Some(DecodedInsn { pc, len: pos + 4, op: Op::MovRegImm { dst, imm, width: 32 } })
+                Some(DecodedInsn {
+                    pc,
+                    len: pos + 4,
+                    op: Op::MovRegImm {
+                        dst,
+                        imm,
+                        width: 32,
+                    },
+                })
             }
         }
         0xEB => {
             let rel = *bytes.get(pos)? as i8 as i64;
-            Some(DecodedInsn { pc, len: pos + 1, op: Op::JmpRel(rel) })
+            Some(DecodedInsn {
+                pc,
+                len: pos + 1,
+                op: Op::JmpRel(rel),
+            })
         }
         0xE9 => {
             let rel = read_i32(bytes, pos)? as i64;
-            Some(DecodedInsn { pc, len: pos + 4, op: Op::JmpRel(rel) })
+            Some(DecodedInsn {
+                pc,
+                len: pos + 4,
+                op: Op::JmpRel(rel),
+            })
         }
         0xE8 => {
             let rel = read_i32(bytes, pos)? as i64;
-            Some(DecodedInsn { pc, len: pos + 4, op: Op::CallRel(rel) })
+            Some(DecodedInsn {
+                pc,
+                len: pos + 4,
+                op: Op::CallRel(rel),
+            })
         }
         0x70..=0x7F => {
             let rel = *bytes.get(pos)? as i8 as i64;
             if let Some(cond) = cond_from_cc(b0 - 0x70) {
-                Some(DecodedInsn { pc, len: pos + 1, op: Op::JccRel { cond, rel } })
+                Some(DecodedInsn {
+                    pc,
+                    len: pos + 1,
+                    op: Op::JccRel { cond, rel },
+                })
             } else {
-                Some(DecodedInsn { pc, len: pos + 1, op: Op::Unknown(bytes[..pos + 1].to_vec()) })
+                Some(DecodedInsn {
+                    pc,
+                    len: pos + 1,
+                    op: Op::Unknown(bytes[..pos + 1].to_vec()),
+                })
             }
         }
         0x0F => {
             let b1 = *bytes.get(pos)?;
             pos += 1;
             match b1 {
-                0x05 => Some(DecodedInsn { pc, len: pos, op: Op::Syscall }),
+                0x05 => Some(DecodedInsn {
+                    pc,
+                    len: pos,
+                    op: Op::Syscall,
+                }),
                 0x80..=0x8F => {
                     let rel = read_i32(bytes, pos)? as i64;
                     if let Some(cond) = cond_from_cc(b1 - 0x80) {
-                        Some(DecodedInsn { pc, len: pos + 4, op: Op::JccRel { cond, rel } })
+                        Some(DecodedInsn {
+                            pc,
+                            len: pos + 4,
+                            op: Op::JccRel { cond, rel },
+                        })
                     } else {
-                        Some(DecodedInsn { pc, len: pos + 4, op: Op::Unknown(bytes[..pos + 4].to_vec()) })
+                        Some(DecodedInsn {
+                            pc,
+                            len: pos + 4,
+                            op: Op::Unknown(bytes[..pos + 4].to_vec()),
+                        })
                     }
                 }
-                _ => Some(DecodedInsn { pc, len: pos, op: Op::Unknown(bytes[..pos].to_vec()) }),
+                _ => Some(DecodedInsn {
+                    pc,
+                    len: pos,
+                    op: Op::Unknown(bytes[..pos].to_vec()),
+                }),
             }
         }
         // MOV r/m, r (0x89) — register or memory destination
@@ -267,11 +395,23 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
             let src = Reg64::from_code(((modrm >> 3) & 7) | (rex_r << 3));
             if (modrm >> 6) == 0b11 {
                 let dst = Reg64::from_code((modrm & 7) | (rex_b << 3));
-                Some(DecodedInsn { pc, len: pos, op: Op::MovRegReg { dst, src, width } })
+                Some(DecodedInsn {
+                    pc,
+                    len: pos,
+                    op: Op::MovRegReg { dst, src, width },
+                })
             } else if let Some(mem) = decode_mem_modrm(bytes, &mut pos, modrm, rex_b) {
-                Some(DecodedInsn { pc, len: pos, op: Op::MovMemReg { mem, src, width } })
+                Some(DecodedInsn {
+                    pc,
+                    len: pos,
+                    op: Op::MovMemReg { mem, src, width },
+                })
             } else {
-                Some(DecodedInsn { pc, len: pos, op: Op::Unknown(bytes[..pos].to_vec()) })
+                Some(DecodedInsn {
+                    pc,
+                    len: pos,
+                    op: Op::Unknown(bytes[..pos].to_vec()),
+                })
             }
         }
         // MOV r, r/m (0x8B) — register or memory source
@@ -281,11 +421,23 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
             let dst = Reg64::from_code(((modrm >> 3) & 7) | (rex_r << 3));
             if (modrm >> 6) == 0b11 {
                 let src = Reg64::from_code((modrm & 7) | (rex_b << 3));
-                Some(DecodedInsn { pc, len: pos, op: Op::MovRegReg { dst, src, width } })
+                Some(DecodedInsn {
+                    pc,
+                    len: pos,
+                    op: Op::MovRegReg { dst, src, width },
+                })
             } else if let Some(mem) = decode_mem_modrm(bytes, &mut pos, modrm, rex_b) {
-                Some(DecodedInsn { pc, len: pos, op: Op::MovRegMem { dst, mem, width } })
+                Some(DecodedInsn {
+                    pc,
+                    len: pos,
+                    op: Op::MovRegMem { dst, mem, width },
+                })
             } else {
-                Some(DecodedInsn { pc, len: pos, op: Op::Unknown(bytes[..pos].to_vec()) })
+                Some(DecodedInsn {
+                    pc,
+                    len: pos,
+                    op: Op::Unknown(bytes[..pos].to_vec()),
+                })
             }
         }
         // LEA r64, [mem] (0x8D)
@@ -295,10 +447,18 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
             let dst = Reg64::from_code(((modrm >> 3) & 7) | (rex_r << 3));
             if (modrm >> 6) != 0b11 {
                 if let Some(mem) = decode_mem_modrm(bytes, &mut pos, modrm, rex_b) {
-                    return Some(DecodedInsn { pc, len: pos, op: Op::Lea { dst, mem } });
+                    return Some(DecodedInsn {
+                        pc,
+                        len: pos,
+                        op: Op::Lea { dst, mem },
+                    });
                 }
             }
-            Some(DecodedInsn { pc, len: pos, op: Op::Unknown(bytes[..pos].to_vec()) })
+            Some(DecodedInsn {
+                pc,
+                len: pos,
+                op: Op::Unknown(bytes[..pos].to_vec()),
+            })
         }
         // TEST r/m, r (0x85)
         0x85 => {
@@ -307,9 +467,17 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
             if (modrm >> 6) == 0b11 {
                 let rhs = Reg64::from_code(((modrm >> 3) & 7) | (rex_r << 3));
                 let lhs = Reg64::from_code((modrm & 7) | (rex_b << 3));
-                Some(DecodedInsn { pc, len: pos, op: Op::TestRegReg { lhs, rhs, width } })
+                Some(DecodedInsn {
+                    pc,
+                    len: pos,
+                    op: Op::TestRegReg { lhs, rhs, width },
+                })
             } else {
-                Some(DecodedInsn { pc, len: pos, op: Op::Unknown(bytes[..pos].to_vec()) })
+                Some(DecodedInsn {
+                    pc,
+                    len: pos,
+                    op: Op::Unknown(bytes[..pos].to_vec()),
+                })
             }
         }
         // Register-to-register ALU / CMP
@@ -317,17 +485,50 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
             let modrm = *bytes.get(pos)?;
             pos += 1;
             if (modrm >> 6) != 0b11 {
-                return Some(DecodedInsn { pc, len: pos, op: Op::Unknown(bytes[..pos].to_vec()) });
+                return Some(DecodedInsn {
+                    pc,
+                    len: pos,
+                    op: Op::Unknown(bytes[..pos].to_vec()),
+                });
             }
             let src = Reg64::from_code(((modrm >> 3) & 7) | (rex_r << 3));
             let dst = Reg64::from_code((modrm & 7) | (rex_b << 3));
             let op = match b0 {
-                0x39 => Op::CmpRegReg { lhs: dst, rhs: src, width },
-                0x01 => Op::AluRegReg { alu: "add", dst, src, width },
-                0x29 => Op::AluRegReg { alu: "sub", dst, src, width },
-                0x21 => Op::AluRegReg { alu: "and", dst, src, width },
-                0x09 => Op::AluRegReg { alu: "or", dst, src, width },
-                0x31 => Op::AluRegReg { alu: "xor", dst, src, width },
+                0x39 => Op::CmpRegReg {
+                    lhs: dst,
+                    rhs: src,
+                    width,
+                },
+                0x01 => Op::AluRegReg {
+                    alu: "add",
+                    dst,
+                    src,
+                    width,
+                },
+                0x29 => Op::AluRegReg {
+                    alu: "sub",
+                    dst,
+                    src,
+                    width,
+                },
+                0x21 => Op::AluRegReg {
+                    alu: "and",
+                    dst,
+                    src,
+                    width,
+                },
+                0x09 => Op::AluRegReg {
+                    alu: "or",
+                    dst,
+                    src,
+                    width,
+                },
+                0x31 => Op::AluRegReg {
+                    alu: "xor",
+                    dst,
+                    src,
+                    width,
+                },
                 _ => unreachable!(),
             };
             Some(DecodedInsn { pc, len: pos, op })
@@ -337,18 +538,51 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
             let modrm = *bytes.get(pos)?;
             pos += 1;
             if (modrm >> 6) != 0b11 {
-                return Some(DecodedInsn { pc, len: pos, op: Op::Unknown(bytes[..pos].to_vec()) });
+                return Some(DecodedInsn {
+                    pc,
+                    len: pos,
+                    op: Op::Unknown(bytes[..pos].to_vec()),
+                });
             }
             let imm = *bytes.get(pos)? as i8 as i64;
             pos += 1;
             let dst = Reg64::from_code((modrm & 7) | (rex_b << 3));
             let op = match (modrm >> 3) & 7 {
-                0 => Op::AluRegImm { alu: "add", dst, imm, width },
-                1 => Op::AluRegImm { alu: "or", dst, imm, width },
-                4 => Op::AluRegImm { alu: "and", dst, imm, width },
-                5 => Op::AluRegImm { alu: "sub", dst, imm, width },
-                6 => Op::AluRegImm { alu: "xor", dst, imm, width },
-                7 => Op::CmpRegImm { lhs: dst, imm, width },
+                0 => Op::AluRegImm {
+                    alu: "add",
+                    dst,
+                    imm,
+                    width,
+                },
+                1 => Op::AluRegImm {
+                    alu: "or",
+                    dst,
+                    imm,
+                    width,
+                },
+                4 => Op::AluRegImm {
+                    alu: "and",
+                    dst,
+                    imm,
+                    width,
+                },
+                5 => Op::AluRegImm {
+                    alu: "sub",
+                    dst,
+                    imm,
+                    width,
+                },
+                6 => Op::AluRegImm {
+                    alu: "xor",
+                    dst,
+                    imm,
+                    width,
+                },
+                7 => Op::CmpRegImm {
+                    lhs: dst,
+                    imm,
+                    width,
+                },
                 _ => Op::Unknown(bytes[..pos].to_vec()),
             };
             Some(DecodedInsn { pc, len: pos, op })
@@ -358,15 +592,34 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
             let modrm = *bytes.get(pos)?;
             pos += 1;
             if (modrm >> 6) != 0b11 {
-                return Some(DecodedInsn { pc, len: pos, op: Op::Unknown(bytes[..pos].to_vec()) });
+                return Some(DecodedInsn {
+                    pc,
+                    len: pos,
+                    op: Op::Unknown(bytes[..pos].to_vec()),
+                });
             }
             let imm = *bytes.get(pos)?;
             pos += 1;
             let dst = Reg64::from_code((modrm & 7) | (rex_b << 3));
             let op = match (modrm >> 3) & 7 {
-                4 => Op::ShiftRegImm { alu: "shl", dst, imm, width },
-                5 => Op::ShiftRegImm { alu: "lshr", dst, imm, width },
-                7 => Op::ShiftRegImm { alu: "ashr", dst, imm, width },
+                4 => Op::ShiftRegImm {
+                    alu: "shl",
+                    dst,
+                    imm,
+                    width,
+                },
+                5 => Op::ShiftRegImm {
+                    alu: "lshr",
+                    dst,
+                    imm,
+                    width,
+                },
+                7 => Op::ShiftRegImm {
+                    alu: "ashr",
+                    dst,
+                    imm,
+                    width,
+                },
                 _ => Op::Unknown(bytes[..pos].to_vec()),
             };
             Some(DecodedInsn { pc, len: pos, op })
@@ -378,12 +631,24 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
             if modrm == 0x15 {
                 let disp = read_i32(bytes, pos)? as i64;
                 pos += 4;
-                Some(DecodedInsn { pc, len: pos, op: Op::CallRipMem(disp) })
+                Some(DecodedInsn {
+                    pc,
+                    len: pos,
+                    op: Op::CallRipMem(disp),
+                })
             } else if (modrm >> 6) == 0b11 && ((modrm >> 3) & 7) == 2 {
                 let target = Reg64::from_code((modrm & 7) | (rex_b << 3));
-                Some(DecodedInsn { pc, len: pos, op: Op::CallReg(target) })
+                Some(DecodedInsn {
+                    pc,
+                    len: pos,
+                    op: Op::CallReg(target),
+                })
             } else {
-                Some(DecodedInsn { pc, len: pos, op: Op::Unknown(bytes[..pos].to_vec()) })
+                Some(DecodedInsn {
+                    pc,
+                    len: pos,
+                    op: Op::Unknown(bytes[..pos].to_vec()),
+                })
             }
         }
         // x87 FPU 0xD8
@@ -391,14 +656,30 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
             let modrm = *bytes.get(pos)?;
             pos += 1;
             let op = match modrm {
-                0xC0..=0xC7 => Op::X87Arith { op: "add", st_index: modrm - 0xC0 },
-                0xC8..=0xCF => Op::X87Arith { op: "mul", st_index: modrm - 0xC8 },
-                0xE0..=0xE7 => Op::X87Arith { op: "sub", st_index: modrm - 0xE0 },
-                0xF0..=0xF7 => Op::X87Arith { op: "div", st_index: modrm - 0xF0 },
+                0xC0..=0xC7 => Op::X87Arith {
+                    op: "add",
+                    st_index: modrm - 0xC0,
+                },
+                0xC8..=0xCF => Op::X87Arith {
+                    op: "mul",
+                    st_index: modrm - 0xC8,
+                },
+                0xE0..=0xE7 => Op::X87Arith {
+                    op: "sub",
+                    st_index: modrm - 0xE0,
+                },
+                0xF0..=0xF7 => Op::X87Arith {
+                    op: "div",
+                    st_index: modrm - 0xF0,
+                },
                 _ => Op::Unknown(bytes[..pos].to_vec()),
             };
             Some(DecodedInsn { pc, len: pos, op })
         }
-        _ => Some(DecodedInsn { pc, len: pos, op: Op::Unknown(bytes[..pos].to_vec()) }),
+        _ => Some(DecodedInsn {
+            pc,
+            len: pos,
+            op: Op::Unknown(bytes[..pos].to_vec()),
+        }),
     }
 }

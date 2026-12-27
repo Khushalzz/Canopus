@@ -55,7 +55,11 @@ pub fn parse_dxbc(bytes: &[u8]) -> Result<DxbcContainer, MediaError> {
     let total_size = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
     let chunk_count = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize;
     let table_end = 32usize
-        .checked_add(chunk_count.checked_mul(4).ok_or(MediaError::UnsupportedShader)?)
+        .checked_add(
+            chunk_count
+                .checked_mul(4)
+                .ok_or(MediaError::UnsupportedShader)?,
+        )
         .ok_or(MediaError::UnsupportedShader)?;
     if table_end > bytes.len() || (total_size as usize) > bytes.len() {
         return Err(MediaError::UnsupportedShader);
@@ -173,10 +177,22 @@ pub fn emit_spirv_from_insns(stage: ShaderStage, insns: &[DxbcInsn]) -> SpirvMod
     }
 
     let mut w = Vec::new();
-    w.extend_from_slice(&[SPIRV_MAGIC, SPIRV_VERSION_1_3, CHIMERA_SPIRV_GENERATOR, next_id, 0]);
+    w.extend_from_slice(&[
+        SPIRV_MAGIC,
+        SPIRV_VERSION_1_3,
+        CHIMERA_SPIRV_GENERATOR,
+        next_id,
+        0,
+    ]);
     w.extend_from_slice(&[(2 << 16) | 17, 1]); // OpCapability Shader
     w.extend_from_slice(&[(3 << 16) | 14, 0, 1]); // OpMemoryModel Logical GLSL450
-    w.extend_from_slice(&[(5 << 16) | 15, exec_model, 4, u32::from_le_bytes(*b"main"), 0]);
+    w.extend_from_slice(&[
+        (5 << 16) | 15,
+        exec_model,
+        4,
+        u32::from_le_bytes(*b"main"),
+        0,
+    ]);
     if stage == ShaderStage::Fragment {
         w.extend_from_slice(&[(3 << 16) | 16, 4, 7]); // OriginUpperLeft
     }
@@ -204,7 +220,11 @@ pub fn emit_minimal_spirv(stage: ShaderStage) -> SpirvModule {
 pub struct DxbcToSpirvTranslator;
 
 impl ShaderTranslator for DxbcToSpirvTranslator {
-    fn translate(&self, kind: ShaderSourceKind, bytecode: &[u8]) -> Result<SpirvModule, MediaError> {
+    fn translate(
+        &self,
+        kind: ShaderSourceKind,
+        bytecode: &[u8],
+    ) -> Result<SpirvModule, MediaError> {
         match kind {
             ShaderSourceKind::Dxbc => {
                 let container = parse_dxbc(bytecode)?;
@@ -213,7 +233,8 @@ impl ShaderTranslator for DxbcToSpirvTranslator {
                     .iter()
                     .find(|c| &c.fourcc == b"SHEX" || &c.fourcc == b"SHDR")
                     .ok_or(MediaError::UnsupportedShader)?;
-                let payload = &bytecode[shader_chunk.offset..shader_chunk.offset + shader_chunk.size];
+                let payload =
+                    &bytecode[shader_chunk.offset..shader_chunk.offset + shader_chunk.size];
                 let (stage, insns) = decode_shex_opcodes(payload)?;
                 Ok(emit_spirv_from_insns(stage, &insns))
             }
@@ -256,8 +277,15 @@ mod tests {
     #[test]
     fn dxbc_decodes_sm5_opcodes_and_emits_spirv_ssa_ops() {
         let tr = DxbcToSpirvTranslator;
-        let dxbc = build_synthetic_dxbc(0, &[D3D_OP_MOV, D3D_OP_ADD, D3D_OP_MUL, D3D_OP_MAD, D3D_OP_DP4, D3D_OP_RET]);
-        let spv = tr.translate(ShaderSourceKind::Dxbc, &dxbc).expect("translate");
+        let dxbc = build_synthetic_dxbc(
+            0,
+            &[
+                D3D_OP_MOV, D3D_OP_ADD, D3D_OP_MUL, D3D_OP_MAD, D3D_OP_DP4, D3D_OP_RET,
+            ],
+        );
+        let spv = tr
+            .translate(ShaderSourceKind::Dxbc, &dxbc)
+            .expect("translate");
         assert_eq!(spv.words[0], SPIRV_MAGIC);
         assert_eq!(spv.words[1], SPIRV_VERSION_1_3);
         // Bound must grow past base %9 due to OpFAdd, OpFMul, OpFAdd(MAD), OpDot.

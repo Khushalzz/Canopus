@@ -36,7 +36,13 @@ pub struct WindowManager {
 }
 
 impl WindowManager {
-    pub fn create_window(&mut self, title: impl Into<String>, width: u32, height: u32, surface_id: u64) -> WindowHandle {
+    pub fn create_window(
+        &mut self,
+        title: impl Into<String>,
+        width: u32,
+        height: u32,
+        surface_id: u64,
+    ) -> WindowHandle {
         self.next_hwnd += 1;
         let hwnd = WindowHandle(0x0001_0000 + self.next_hwnd);
         self.windows.insert(

@@ -18,8 +18,8 @@
 
 use chimera_binary::{inspect_bytes, inspect_path, Limits, MAX_INPUT_BYTES};
 use chimera_core::{
-    rank_candidates, ChimeraError, CompatibilityStatus, ErrorCode, HostCapabilities,
-    RuntimeCandidate, TargetSpec, CORE_VERSION, ENGINE_NAME,
+    normalize_python_version, rank_candidates, ChimeraError, CompatibilityStatus, ErrorCode,
+    HostCapabilities, RuntimeCandidate, TargetSpec, CORE_VERSION, ENGINE_NAME,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
@@ -80,7 +80,8 @@ fn inspect_bytes_json(data: &[u8], max_input_bytes: Option<usize>) -> String {
 fn core_info_json() -> String {
     let info = CoreInfo {
         engine: ENGINE_NAME,
-        version: CORE_VERSION,
+        version: normalize_python_version(CORE_VERSION),
+        rust_version: CORE_VERSION,
         max_input_bytes: MAX_INPUT_BYTES,
         native_translation: false,
     };
@@ -90,7 +91,8 @@ fn core_info_json() -> String {
 #[derive(serde::Serialize)]
 struct CoreInfo {
     engine: &'static str,
-    version: &'static str,
+    version: String,
+    rust_version: &'static str,
     max_input_bytes: usize,
     native_translation: bool,
 }
@@ -129,7 +131,8 @@ fn rank_candidates_json(host_json: &str, target_json: &str, candidates_json: &st
 /// The compiled Python extension module (`chimera._chimera_rust`).
 #[pymodule]
 fn _chimera_rust(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add("__version__", CORE_VERSION)?;
+    module.add("__version__", normalize_python_version(CORE_VERSION))?;
+    module.add("RUST_VERSION", CORE_VERSION)?;
     module.add("ENGINE_NAME", ENGINE_NAME)?;
     module.add("MAX_INPUT_BYTES", MAX_INPUT_BYTES)?;
     module.add_function(wrap_pyfunction!(inspect_path_json, module)?)?;

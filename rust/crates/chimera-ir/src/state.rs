@@ -332,7 +332,9 @@ impl GuestMemory {
         if len == 0 {
             return Err("zero-length access".into());
         }
-        let end = addr.checked_add(len).ok_or_else(|| "address overflow".to_string())?;
+        let end = addr
+            .checked_add(len)
+            .ok_or_else(|| "address overflow".to_string())?;
         for region in &self.regions {
             let rend = region.vaddr + region.memsz;
             if addr >= region.vaddr && end <= rend {
@@ -436,13 +438,18 @@ impl GuestMemory {
 
     /// Initialize the top of the synthetic stack (marks those bytes defined).
     pub fn init_stack_top(&mut self, initial: &[u8], pc: u64) -> Result<(), Fault> {
-        let stack = self.stack.as_ref().ok_or_else(|| Fault::InvalidIr("no stack".into()))?;
+        let stack = self
+            .stack
+            .as_ref()
+            .ok_or_else(|| Fault::InvalidIr("no stack".into()))?;
         if initial.is_empty() {
             return Ok(());
         }
         let size = initial.len() as u64;
         if size > stack.size {
-            return Err(Fault::InvalidIr("initial stack payload exceeds stack".into()));
+            return Err(Fault::InvalidIr(
+                "initial stack payload exceeds stack".into(),
+            ));
         }
         let addr = stack.base + stack.size - size;
         self.write(addr, initial, pc)
@@ -607,9 +614,7 @@ impl ArchState {
     fn stack_bounds(&self) -> Result<(u64, u64), Fault> {
         // Stack bounds are recoverable from the memory model only through the
         // synthetic stack definition; callers validate via push/peek.
-        self.memory
-            .stack_bounds()
-            .ok_or(Fault::StackBounds)
+        self.memory.stack_bounds().ok_or(Fault::StackBounds)
     }
 }
 
@@ -672,7 +677,9 @@ mod tests {
             Err(Fault::UndefinedRegister(_))
         ));
         // merging the upper byte makes the full 16-bit slice defined
-        state.write_reg("rbx", 0x7, 8, WritePolicy::Merge, 8).unwrap();
+        state
+            .write_reg("rbx", 0x7, 8, WritePolicy::Merge, 8)
+            .unwrap();
         assert_eq!(state.read_reg("rbx", 0, 16).unwrap(), 0x700);
     }
 
@@ -698,7 +705,10 @@ mod tests {
             Err(Fault::Memory { .. })
         ));
         // stack bytes undefined until written
-        assert!(matches!(mem.read_le(0x7000_0FF8, 8, 0), Err(Fault::UndefinedStackRead)));
+        assert!(matches!(
+            mem.read_le(0x7000_0FF8, 8, 0),
+            Err(Fault::UndefinedStackRead)
+        ));
         mem.write_le(0x7000_0FF8, 8, 42, 0).unwrap();
         assert_eq!(mem.read_le(0x7000_0FF8, 8, 0).unwrap(), 42);
     }

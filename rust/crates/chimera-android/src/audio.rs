@@ -60,7 +60,10 @@ impl RingBufferAudioSink {
 
 impl AudioSink for RingBufferAudioSink {
     fn open(&mut self, format: AudioFormat) -> Result<u64, MediaError> {
-        if format.sample_rate_hz == 0 || format.channels == 0 || !matches!(format.bits_per_sample, 16 | 32) {
+        if format.sample_rate_hz == 0
+            || format.channels == 0
+            || !matches!(format.bits_per_sample, 16 | 32)
+        {
             return Err(MediaError::AudioUnavailable("invalid PCM format".into()));
         }
         self.next_stream_id += 1;

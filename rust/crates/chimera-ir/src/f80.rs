@@ -155,7 +155,10 @@ impl F80 {
             if frac == 0 {
                 return Self::inf(sign);
             }
-            return Self::new(((sign as u16) << 15) | EXP_MAX, BIT63 | (1u64 << 62) | (frac << 11));
+            return Self::new(
+                ((sign as u16) << 15) | EXP_MAX,
+                BIT63 | (1u64 << 62) | (frac << 11),
+            );
         }
         if exp == 0 {
             if frac == 0 {
@@ -251,7 +254,11 @@ impl F80 {
         } else {
             let rshift = diff - GUARD;
             let mask = (1u128 << rshift) - 1;
-            let sticky = if ((mb as u128) & mask) != 0 { 1u128 } else { 0u128 };
+            let sticky = if ((mb as u128) & mask) != 0 {
+                1u128
+            } else {
+                0u128
+            };
             ((mb as u128) >> rshift) | sticky
         };
 
@@ -397,16 +404,28 @@ impl F80 {
             return F80Cmp::Eq;
         }
         if self.sign() != other.sign() {
-            return if self.sign() != 0 { F80Cmp::Lt } else { F80Cmp::Gt };
+            return if self.sign() != 0 {
+                F80Cmp::Lt
+            } else {
+                F80Cmp::Gt
+            };
         }
         if self.is_inf() && other.is_inf() {
             return F80Cmp::Eq;
         }
         if self.is_inf() {
-            return if self.sign() != 0 { F80Cmp::Lt } else { F80Cmp::Gt };
+            return if self.sign() != 0 {
+                F80Cmp::Lt
+            } else {
+                F80Cmp::Gt
+            };
         }
         if other.is_inf() {
-            return if self.sign() != 0 { F80Cmp::Gt } else { F80Cmp::Lt };
+            return if self.sign() != 0 {
+                F80Cmp::Gt
+            } else {
+                F80Cmp::Lt
+            };
         }
         let (_, ea, ma) = unpack_finite_nonzero(self);
         let (_, eb, mb) = unpack_finite_nonzero(other);
@@ -415,7 +434,11 @@ impl F80 {
         }
         let mag_lt = (ea, ma) < (eb, mb);
         if self.sign() != 0 {
-            if mag_lt { F80Cmp::Gt } else { F80Cmp::Lt }
+            if mag_lt {
+                F80Cmp::Gt
+            } else {
+                F80Cmp::Lt
+            }
         } else if mag_lt {
             F80Cmp::Lt
         } else {
@@ -530,7 +553,10 @@ mod tests {
         assert_eq!(a.mul(b).to_f64(), 3.375);
         assert_eq!(b.div(a).to_f64(), 1.5);
         assert_eq!(F80::from_f64(9.0).sqrt().to_f64(), 3.0);
-        assert_eq!(F80::from_i64(-123456789012345).to_i64_trunc(), -123456789012345);
+        assert_eq!(
+            F80::from_i64(-123456789012345).to_i64_trunc(),
+            -123456789012345
+        );
         assert_eq!(F80::from_i64(i64::MIN).to_i64_trunc(), i64::MIN);
         assert_eq!(F80::from_i64(i64::MAX).to_i64_trunc(), i64::MAX);
     }

@@ -14,14 +14,35 @@ pub enum GpuApiBackend {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GpuCommand {
-    CreateBuffer { id: u64, size: usize },
-    UploadBuffer { id: u64, offset: usize, bytes: Vec<u8> },
-    CreateTexture2D { id: u64, width: u32, height: u32 },
-    BeginRenderPass { surface_id: u64, clear_rgba: [u8; 4] },
-    BindPipeline { pipeline_key: u64 },
-    DrawIndexed { index_count: u32, instance_count: u32 },
+    CreateBuffer {
+        id: u64,
+        size: usize,
+    },
+    UploadBuffer {
+        id: u64,
+        offset: usize,
+        bytes: Vec<u8>,
+    },
+    CreateTexture2D {
+        id: u64,
+        width: u32,
+        height: u32,
+    },
+    BeginRenderPass {
+        surface_id: u64,
+        clear_rgba: [u8; 4],
+    },
+    BindPipeline {
+        pipeline_key: u64,
+    },
+    DrawIndexed {
+        index_count: u32,
+        instance_count: u32,
+    },
     EndRenderPass,
-    Present { surface_id: u64 },
+    Present {
+        surface_id: u64,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -107,7 +128,10 @@ impl VirtualGpuDevice {
                     self.buffers.insert(*id, vec![0u8; *size]);
                 }
                 GpuCommand::UploadBuffer { id, offset, bytes } => {
-                    let buf = self.buffers.get_mut(id).ok_or(GpuError::UnknownBuffer(*id))?;
+                    let buf = self
+                        .buffers
+                        .get_mut(id)
+                        .ok_or(GpuError::UnknownBuffer(*id))?;
                     let end = offset.saturating_add(bytes.len()).min(buf.len());
                     buf[*offset..end].copy_from_slice(&bytes[..end - *offset]);
                 }
@@ -202,7 +226,8 @@ impl D3D11ShimContext {
             surface_id: self.surface_id,
             clear_rgba,
         });
-        self.recorder.push(GpuCommand::BindPipeline { pipeline_key: pkey });
+        self.recorder
+            .push(GpuCommand::BindPipeline { pipeline_key: pkey });
         self.recorder.push(GpuCommand::DrawIndexed {
             index_count,
             instance_count: 1,
@@ -226,7 +251,12 @@ mod tests {
 
     fn make_dxbc(ptype: u16) -> Vec<u8> {
         let ver = ((ptype as u32) << 16) | 0x0050;
-        let ops = [ver, 4u32, (1u32 << 24) | D3D_OP_ADD, (1u32 << 24) | D3D_OP_RET];
+        let ops = [
+            ver,
+            4u32,
+            (1u32 << 24) | D3D_OP_ADD,
+            (1u32 << 24) | D3D_OP_RET,
+        ];
         let mut shex = Vec::new();
         for w in ops {
             shex.extend_from_slice(&w.to_le_bytes());

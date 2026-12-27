@@ -8,8 +8,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::ir::{Atom, ConstValue, Effect, Key, Program, Terminator, Ty, VValue};
 use crate::f80::{F80Cmp, F80};
+use crate::ir::{Atom, ConstValue, Effect, Key, Program, Terminator, Ty, VValue};
 use crate::state::{mask, ArchState, Fault, Flag, GuestMemory, WritePolicy};
 
 /// Evaluation limits.
@@ -57,7 +57,9 @@ struct Frame {
 /// Execute a validated program deterministically.
 pub fn evaluate(program: &Program, options: &EvalOptions) -> Result<EvalResult, Fault> {
     if program.process_entry.is_some() {
-        return Err(Fault::Unsupported("materialize runtime argv before interpretation".into()));
+        return Err(Fault::Unsupported(
+            "materialize runtime argv before interpretation".into(),
+        ));
     }
     let registers: Vec<(String, u8)> = program
         .registers
@@ -259,9 +261,8 @@ pub fn evaluate(program: &Program, options: &EvalOptions) -> Result<EvalResult, 
                                     "only stdout/stderr supported by write shim".into(),
                                 ));
                             }
-                            let remaining = options
-                                .output_limit
-                                .saturating_sub(out.len() + err.len()) as u64;
+                            let remaining =
+                                options.output_limit.saturating_sub(out.len() + err.len()) as u64;
                             if count > remaining {
                                 return Err(Fault::OutputBudget);
                             }
@@ -279,10 +280,13 @@ pub fn evaluate(program: &Program, options: &EvalOptions) -> Result<EvalResult, 
                             }
                             let (fd, addr, count) = (vals[0], vals[1], vals[2]);
                             if fd != 0 {
-                                return Err(Fault::Unsupported("only stdin supported by read shim".into()));
+                                return Err(Fault::Unsupported(
+                                    "only stdin supported by read shim".into(),
+                                ));
                             }
                             let remaining = (stdin_buf.len() - stdin_cursor).min(count as usize);
-                            let chunk: Vec<u8> = stdin_buf[stdin_cursor..stdin_cursor + remaining].to_vec();
+                            let chunk: Vec<u8> =
+                                stdin_buf[stdin_cursor..stdin_cursor + remaining].to_vec();
                             state.memory.write(addr, &chunk, key.pc)?;
                             stdin_cursor += remaining;
                             remaining as u64
@@ -297,7 +301,9 @@ pub fn evaluate(program: &Program, options: &EvalOptions) -> Result<EvalResult, 
                     state.write_reg(result_reg, result, width, WritePolicy::Replace, 0)?;
                     for (name, c) in set_regs {
                         let ConstValue::Int(value) = const_value(c)? else {
-                            return Err(Fault::InvalidIr("set_regs requires integer constants".into()));
+                            return Err(Fault::InvalidIr(
+                                "set_regs requires integer constants".into(),
+                            ));
                         };
                         let width = state.width_of(name)?;
                         state.write_reg(name, value, width, WritePolicy::Replace, 0)?;
@@ -384,7 +390,12 @@ fn bits_of(ty: Ty) -> Result<u8, Fault> {
 }
 
 /// Full x86-style flag results for an ALU operation, mirroring Python `alu_flags`.
-pub fn alu_flags(op: &str, width: u8, lhs: u64, rhs: u64) -> Result<(u64, BTreeMap<&'static str, bool>), Fault> {
+pub fn alu_flags(
+    op: &str,
+    width: u8,
+    lhs: u64,
+    rhs: u64,
+) -> Result<(u64, BTreeMap<&'static str, bool>), Fault> {
     let m = mask(width);
     let a = lhs & m;
     let b = rhs & m;
@@ -480,7 +491,11 @@ fn apply_effect(
                 "replace" => WritePolicy::Replace,
                 "merge" => WritePolicy::Merge,
                 "zero_extend" => WritePolicy::ZeroExtend,
-                other => return Err(Fault::InvalidIr(format!("bad register write policy {other}"))),
+                other => {
+                    return Err(Fault::InvalidIr(format!(
+                        "bad register write policy {other}"
+                    )))
+                }
             };
             state.write_reg(reg, value, bits, policy, *lsb)?;
         }
@@ -569,9 +584,9 @@ fn apply_effect(
             let (value, produced) = alu_flags(op, width, atom(lhs, frame)?, atom(rhs, frame)?)?;
             frame.temps.insert(v.id, value & mask(width));
             for (kind, dst) in flags {
-                let flag_value = produced
-                    .get(kind.as_str())
-                    .ok_or_else(|| Fault::InvalidIr(format!("ALU op {op} does not produce flag {kind}")))?;
+                let flag_value = produced.get(kind.as_str()).ok_or_else(|| {
+                    Fault::InvalidIr(format!("ALU op {op} does not produce flag {kind}"))
+                })?;
                 frame.temps.insert(dst.id, u64::from(*flag_value));
             }
         }
@@ -610,7 +625,9 @@ fn apply_effect(
         }
         Effect::Load { out: v, addr } => {
             let width = bits_of(v.ty)?;
-            let value = state.memory.read_le(atom(addr, frame)?, (width / 8) as usize, pc)?;
+            let value = state
+                .memory
+                .read_le(atom(addr, frame)?, (width / 8) as usize, pc)?;
             frame.temps.insert(v.id, value);
         }
         Effect::CheckTarget { src, expected } => {
@@ -623,9 +640,12 @@ fn apply_effect(
         }
         Effect::Store { addr, src } => {
             let width = bits_of(src.ty())?;
-            state
-                .memory
-                .write_le(atom(addr, frame)?, (width / 8) as usize, atom(src, frame)?, pc)?;
+            state.memory.write_le(
+                atom(addr, frame)?,
+                (width / 8) as usize,
+                atom(src, frame)?,
+                pc,
+            )?;
         }
         Effect::Push64 { stack_reg, src } => {
             state.push64(stack_reg, atom(src, frame)?, pc)?;
@@ -635,11 +655,9 @@ fn apply_effect(
             frame.temps.insert(v.id, value);
         }
         Effect::VReadReg { out: v, reg } => {
-            let data = vectors
-                .get(reg)
-                .copied()
-                .flatten()
-                .ok_or_else(|| Fault::InvalidIr(format!("undefined guest vector register {reg}")))?;
+            let data = vectors.get(reg).copied().flatten().ok_or_else(|| {
+                Fault::InvalidIr(format!("undefined guest vector register {reg}"))
+            })?;
             frame.vtemps.insert(v.id, data);
         }
         Effect::VWriteReg { reg, src } => {
@@ -746,33 +764,37 @@ fn apply_effect(
             let (a, b) = (vatom(lhs, frame)?, vatom(rhs, frame)?);
             let mut arr = [0u8; 16];
             for i in [0, 8] {
-                let av = u32::from_le_bytes(a[i..i+4].try_into().unwrap()) as u64;
-                let bv = u32::from_le_bytes(b[i..i+4].try_into().unwrap()) as u64;
-                arr[i..i+8].copy_from_slice(&(av*bv).to_le_bytes());
+                let av = u32::from_le_bytes(a[i..i + 4].try_into().unwrap()) as u64;
+                let bv = u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as u64;
+                arr[i..i + 8].copy_from_slice(&(av * bv).to_le_bytes());
             }
             frame.vtemps.insert(out.id, arr);
         }
         Effect::VUnpackLo32 { out, lhs, rhs } => {
             let (a, b) = (vatom(lhs, frame)?, vatom(rhs, frame)?);
             let mut arr = [0u8; 16];
-            arr[..4].copy_from_slice(&a[..4]); arr[4..8].copy_from_slice(&b[..4]);
-            arr[8..12].copy_from_slice(&a[4..8]); arr[12..16].copy_from_slice(&b[4..8]);
+            arr[..4].copy_from_slice(&a[..4]);
+            arr[4..8].copy_from_slice(&b[..4]);
+            arr[8..12].copy_from_slice(&a[4..8]);
+            arr[12..16].copy_from_slice(&b[4..8]);
             frame.vtemps.insert(out.id, arr);
         }
         Effect::VCmpGt32 { out, lhs, rhs } => {
             let (a, b) = (vatom(lhs, frame)?, vatom(rhs, frame)?);
             let mut arr = [0u8; 16];
             for i in 0..4 {
-                let av = i32::from_le_bytes(a[4*i..4*i+4].try_into().unwrap());
-                let bv = i32::from_le_bytes(b[4*i..4*i+4].try_into().unwrap());
-                arr[4*i..4*i+4].copy_from_slice(&if av > bv { [0xff;4] } else { [0;4] });
+                let av = i32::from_le_bytes(a[4 * i..4 * i + 4].try_into().unwrap());
+                let bv = i32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
+                arr[4 * i..4 * i + 4].copy_from_slice(&if av > bv { [0xff; 4] } else { [0; 4] });
             }
             frame.vtemps.insert(out.id, arr);
         }
         Effect::VPandN { out, lhs, rhs } => {
             let (a, b) = (vatom(lhs, frame)?, vatom(rhs, frame)?);
             let mut arr = [0u8; 16];
-            for i in 0..16 { arr[i] = (!a[i]) & b[i]; }
+            for i in 0..16 {
+                arr[i] = (!a[i]) & b[i];
+            }
             frame.vtemps.insert(out.id, arr);
         }
         Effect::VExtractD { out, src } => {
@@ -791,11 +813,15 @@ fn apply_effect(
         }
         Effect::VStoreQ { addr, src } => {
             let value = vatom(src, frame)?;
-            return state.memory.write(atom(addr, frame)?, &value[..8], frame.key.pc);
+            return state
+                .memory
+                .write(atom(addr, frame)?, &value[..8], frame.key.pc);
         }
         Effect::VStoreD { addr, src } => {
             let value = vatom(src, frame)?;
-            return state.memory.write(atom(addr, frame)?, &value[..4], frame.key.pc);
+            return state
+                .memory
+                .write(atom(addr, frame)?, &value[..4], frame.key.pc);
         }
         Effect::VStore {
             addr,
@@ -820,23 +846,39 @@ fn apply_effect(
                 "from_i32" => (&[32], &[16, 64]),
                 "from_i64" | "from_f64" => (&[64], &[16, 64]),
                 "cmp" => (&[16, 64, 16, 64], &[8]),
-                _ => return Err(Fault::Unsupported(format!(
-                    "f80 effect {f80_op:?} needs rounding/exception integration"
-                ))),
+                _ => {
+                    return Err(Fault::Unsupported(format!(
+                        "f80 effect {f80_op:?} needs rounding/exception integration"
+                    )))
+                }
             };
-            if ins.len() != input_widths.len() || outs.len() != output_widths.len()
-                || ins.iter().zip(input_widths).any(|(a,w)| a.ty() != Ty::Bits(*w))
-                || outs.iter().zip(output_widths).any(|(v,w)| v.ty != Ty::Bits(*w))
+            if ins.len() != input_widths.len()
+                || outs.len() != output_widths.len()
+                || ins
+                    .iter()
+                    .zip(input_widths)
+                    .any(|(a, w)| a.ty() != Ty::Bits(*w))
+                || outs
+                    .iter()
+                    .zip(output_widths)
+                    .any(|(v, w)| v.ty != Ty::Bits(*w))
             {
-                return Err(Fault::InvalidIr(format!("invalid f80 signature for {f80_op}")));
+                return Err(Fault::InvalidIr(format!(
+                    "invalid f80 signature for {f80_op}"
+                )));
             }
-            let args = ins.iter().map(|a| atom(a, frame)).collect::<Result<Vec<_>, _>>()?;
+            let args = ins
+                .iter()
+                .map(|a| atom(a, frame))
+                .collect::<Result<Vec<_>, _>>()?;
             let results = match f80_op.as_str() {
                 "cmp" => {
                     let a = F80::new(args[0] as u16, args[1]);
                     let b = F80::new(args[2] as u16, args[3]);
                     let code = match a.cmp_f80(b) {
-                        F80Cmp::Lt => 0, F80Cmp::Eq => 1, F80Cmp::Gt => 2,
+                        F80Cmp::Lt => 0,
+                        F80Cmp::Eq => 1,
+                        F80Cmp::Gt => 2,
                         F80Cmp::Unordered => 3,
                     };
                     vec![code]

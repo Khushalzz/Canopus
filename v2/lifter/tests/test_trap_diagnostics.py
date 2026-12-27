@@ -25,16 +25,16 @@ class TrapDiagnostics(unittest.TestCase):
         self.assertEqual((caught.exception.kind,caught.exception.pc,caught.exception.text),
                          ('instruction',0x1000,'fldz'))
     def test_opt_in_trap_is_never_a_guest_hlt(self):
-        p=lift('d9ee f4',allow_unsupported_traps=True)
+        p=lift('4885e4 7402 d9ee f4',allow_unsupported_traps=True)
         kinds=[type(b.terminator) for b in p.blocks]
         self.assertIn(ir.UnimplementedTrap,kinds);self.assertIn(ir.GuestTrap,kinds)
         trap=next(b for b in p.blocks if type(b.terminator) is ir.UnimplementedTrap)
         self.assertEqual((trap.terminator.kind,trap.terminator.pc,trap.terminator.text),
-                         ('instruction',0x1000,'fldz'))
+                         ('instruction',0x1005,'fldz'))
         self.assertEqual(trap.effects,())
         result=ir_eval(p)
         self.assertEqual(result.status,124)
-        self.assertIn(b'CHIMERA: unimplemented instruction at guest 0x1000: fldz',result.stderr)
+        self.assertIn(b'CHIMERA: unimplemented instruction at guest 0x1005: fldz',result.stderr)
         # Validation requires the Linux runtime and an empty effect list.
         with self.assertRaises(ir.InvalidIR):ir.validate(replace(p,linux_runtime=False))
         block=next(b for b in p.blocks if type(b.terminator) is ir.UnimplementedTrap)
@@ -59,17 +59,17 @@ class TrapDiagnostics(unittest.TestCase):
         self.assertEqual(result.status,124)
         self.assertIn(b'unimplemented service at guest 0x1005: syscall 8 (lseek)',result.stderr)
     def test_dbt_separates_the_classes(self):
-        p=lift('d9ee f4',allow_unsupported_traps=True)
+        p=lift('4885e4 7402 d9ee f4',allow_unsupported_traps=True)
         result=dbt.execute(p,allow_linux_runtime=True)
-        self.assertEqual((result.status,result.fault),(124,'unimplemented instruction at guest 0x1000: fldz'))
+        self.assertEqual((result.status,result.fault),(124,'unimplemented instruction at guest 0x1005: fldz'))
         h=lift('f4')
         result=dbt.execute(h,allow_linux_runtime=True)
         self.assertEqual((result.status,result.fault),(125,'guest HLT trap'))
     def test_c_lowerer_prints_the_same_message(self):
-        p=lift('d9ee f4',allow_unsupported_traps=True)
+        p=lift('4885e4 7402 d9ee f4',allow_unsupported_traps=True)
         source=emit_c(p)
         self.assertIn('_exit(124);',source)
-        self.assertIn('unimplemented instruction at guest 0x1000: fldz',source)
+        self.assertIn('unimplemented instruction at guest 0x1005: fldz',source)
         # The guest HLT in the same program keeps its own message and status.
         self.assertIn('CHIMERA: guest HLT trap',source);self.assertIn('_exit(125);',source)
 

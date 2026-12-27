@@ -3,9 +3,9 @@ name: CI
 on:
   workflow_dispatch:
   push:
-    branches: [main, "v1.*"]
+    branches: [main, develop/v2, "v1.*", "v2.*"]
   pull_request:
-    branches: [main]
+    branches: [main, develop/v2]
 
 jobs:
   test:
@@ -65,7 +65,8 @@ jobs:
 
           init = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                       "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "ci", "version": "1.0"}}})
-          assert init["result"]["serverInfo"] == {"name": "chimera", "version": "1.7.0"}
+          from chimera import __version__
+          assert init["result"]["serverInfo"] == {"name": "chimera", "version": __version__}
           rpc({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
           tools = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
           assert [t["name"] for t in tools] == ["inspect", "explain", "run", "setup"]

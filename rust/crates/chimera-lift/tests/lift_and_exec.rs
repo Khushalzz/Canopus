@@ -1,9 +1,7 @@
 use chimera_codegen::emit_aarch64;
 use chimera_ir::interp::{evaluate, EvalOptions};
 use chimera_ir::Segment;
-use chimera_lift::{
-    lift_image, load_binary, BinaryFormat, LiftConfig, LoadedImage,
-};
+use chimera_lift::{lift_image, load_binary, BinaryFormat, LiftConfig, LoadedImage};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -41,16 +39,8 @@ fn lifts_executes_and_emits_arm64_for_loop_and_call() {
     //   ret                 ; C3
     // Expected: (5+4+3+2+1) + 27 = 42.
     let code = vec![
-        0xB8, 0x00, 0x00, 0x00, 0x00,
-        0xB9, 0x05, 0x00, 0x00, 0x00,
-        0x01, 0xC8,
-        0x83, 0xE9, 0x01,
-        0x75, 0xF9,
-        0xE8, 0x02, 0x00, 0x00, 0x00,
-        0xC3,
-        0x90,
-        0x83, 0xC0, 0x1B,
-        0xC3,
+        0xB8, 0x00, 0x00, 0x00, 0x00, 0xB9, 0x05, 0x00, 0x00, 0x00, 0x01, 0xC8, 0x83, 0xE9, 0x01,
+        0x75, 0xF9, 0xE8, 0x02, 0x00, 0x00, 0x00, 0xC3, 0x90, 0x83, 0xC0, 0x1B, 0xC3,
     ];
     let img = synthetic_image(0x40_1000, code);
     let lifted = lift_image(&img, &LiftConfig::default()).expect("lift should succeed");
@@ -60,7 +50,8 @@ fn lifts_executes_and_emits_arm64_for_loop_and_call() {
     assert!(lifted.dispatch_table.resolve(0x40_1018).is_some());
 
     // 2. Execute lifted IR directly in chimera-ir reference interpreter.
-    let outcome = evaluate(&lifted.program, &EvalOptions::default()).expect("IR interpreter should succeed");
+    let outcome =
+        evaluate(&lifted.program, &EvalOptions::default()).expect("IR interpreter should succeed");
     assert_eq!(outcome.status, 42, "fault={:?}", outcome.fault);
 
     // 3. Emit native ARM64 assembly via chimera-codegen (Android PIE mode).
@@ -73,11 +64,11 @@ fn x87_instruction_is_rejected_until_real_stack_semantics_are_implemented() {
     let img = synthetic_image(0x40_2000, vec![0xD8, 0xC1, 0xC3]);
     assert!(lift_image(&img, &LiftConfig::default()).is_err());
 }
- 
+
 #[test]
 fn unimplemented_opcode_traps_with_124_when_enabled() {
     let img = synthetic_image(0x40_3000, vec![0xFF, 0xD0]); // call rax (indirect)
-    // Strict mode rejects by default.
+                                                            // Strict mode rejects by default.
     assert!(lift_image(&img, &LiftConfig::default()).is_err());
 
     // Opt-in trap mode emits UnimplementedTrap (exit 124).
@@ -85,7 +76,8 @@ fn unimplemented_opcode_traps_with_124_when_enabled() {
     cfg.allow_unimplemented_traps = true;
     let lifted = lift_image(&img, &cfg).expect("trap mode should lift");
     assert_eq!(lifted.unimplemented_pcs, vec![0x40_3000]);
-    let outcome = evaluate(&lifted.program, &EvalOptions::default()).expect("trap should terminate cleanly");
+    let outcome =
+        evaluate(&lifted.program, &EvalOptions::default()).expect("trap should terminate cleanly");
     assert_eq!(outcome.status, 124);
 }
 
@@ -118,13 +110,8 @@ fn lifts_memory_lea_shifts_and_win64_iat_exit() {
     //   add ecx, 7                ; 83 C1 07        (47)
     //   call [rip + 0x0FE6]       ; FF 15 E6 0F 00 00 -> 0x40401A + 0x0FE6 = 0x405000 (ExitProcess)
     let code = vec![
-        0xB8, 0x0A, 0x00, 0x00, 0x00,
-        0xC1, 0xE0, 0x02,
-        0x48, 0x8D, 0x5C, 0x24, 0xF8,
-        0x89, 0x03,
-        0x8B, 0x0B,
-        0x83, 0xC1, 0x07,
-        0xFF, 0x15, 0xE6, 0x0F, 0x00, 0x00,
+        0xB8, 0x0A, 0x00, 0x00, 0x00, 0xC1, 0xE0, 0x02, 0x48, 0x8D, 0x5C, 0x24, 0xF8, 0x89, 0x03,
+        0x8B, 0x0B, 0x83, 0xC1, 0x07, 0xFF, 0x15, 0xE6, 0x0F, 0x00, 0x00,
     ];
     let mut img = synthetic_image(0x40_4000, code);
     img.format = BinaryFormat::Pe32PlusX86_64;

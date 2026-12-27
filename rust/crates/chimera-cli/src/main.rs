@@ -26,11 +26,19 @@ fn run() -> Result<(), String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--target" => target = args.next().ok_or("missing --target value")?,
-            "--output" | "-o" => output = Some(PathBuf::from(args.next().ok_or("missing --output value")?)),
+            "--output" | "-o" => {
+                output = Some(PathBuf::from(args.next().ok_or("missing --output value")?))
+            }
             "--cc" => cc = Some(args.next().ok_or("missing --cc value")?),
             "--opt" => do_opt = true,
-            "--emit-ir" => emit_ir = Some(PathBuf::from(args.next().ok_or("missing --emit-ir value")?)),
-            "--emit-asm" => emit_asm = Some(PathBuf::from(args.next().ok_or("missing --emit-asm value")?)),
+            "--emit-ir" => {
+                emit_ir = Some(PathBuf::from(args.next().ok_or("missing --emit-ir value")?))
+            }
+            "--emit-asm" => {
+                emit_asm = Some(PathBuf::from(
+                    args.next().ok_or("missing --emit-asm value")?,
+                ))
+            }
             "--allow-unimplemented-traps" => allow_traps = true,
             "--json" => json_out = true,
             other => return Err(format!("unknown option: {other}")),
@@ -70,35 +78,62 @@ fn run() -> Result<(), String> {
             let abs_out = if out_path.is_absolute() {
                 out_path.clone()
             } else {
-                env::current_dir().map_err(|e| e.to_string())?.join(out_path)
+                env::current_dir()
+                    .map_err(|e| e.to_string())?
+                    .join(out_path)
             };
             let asm_tmp = abs_out.with_extension("chimera.S");
             let obj_tmp = abs_out.with_extension("chimera.o");
             fs::write(&asm_tmp, &asm).map_err(|e| e.to_string())?;
 
-            let zig = PathBuf::from(compiler).file_name().is_some_and(|n| n == "zig");
+            let zig = PathBuf::from(compiler)
+                .file_name()
+                .is_some_and(|n| n == "zig");
             let mut c = Command::new(compiler);
             if zig {
                 c.args(["cc", "-target", "aarch64-linux-musl"]);
             }
-            let st = c.args(["-c", "-x", "assembler", "-o"]).arg(&obj_tmp).arg(&asm_tmp).output().map_err(|e| e.to_string())?;
+            let st = c
+                .args(["-c", "-x", "assembler", "-o"])
+                .arg(&obj_tmp)
+                .arg(&asm_tmp)
+                .output()
+                .map_err(|e| e.to_string())?;
             if !st.status.success() {
-                return Err(format!("assemble failed: {}", String::from_utf8_lossy(&st.stderr)));
+                return Err(format!(
+                    "assemble failed: {}",
+                    String::from_utf8_lossy(&st.stderr)
+                ));
             }
 
             let mut l = Command::new(compiler);
             if zig {
-                l.args(["cc", "-target", "aarch64-linux-musl", "-nostdlib", "-static", "-Wl,-e,_start"]);
+                l.args([
+                    "cc",
+                    "-target",
+                    "aarch64-linux-musl",
+                    "-nostdlib",
+                    "-static",
+                    "-Wl,-e,_start",
+                ]);
             } else if android {
                 l.args(["-pie", "-Wl,-z,noexecstack"]);
             } else {
                 l.args(["-nostdlib", "-static", "-Wl,-e,_start"]);
             }
-            let st2 = l.args(["-Wl,--build-id=none", "-o"]).arg(&abs_out).arg(&obj_tmp).output().map_err(|e| e.to_string())?;
+            let st2 = l
+                .args(["-Wl,--build-id=none", "-o"])
+                .arg(&abs_out)
+                .arg(&obj_tmp)
+                .output()
+                .map_err(|e| e.to_string())?;
             let _ = fs::remove_file(&asm_tmp);
             let _ = fs::remove_file(&obj_tmp);
             if !st2.status.success() {
-                return Err(format!("link failed: {}", String::from_utf8_lossy(&st2.stderr)));
+                return Err(format!(
+                    "link failed: {}",
+                    String::from_utf8_lossy(&st2.stderr)
+                ));
             }
         } else {
             fs::write(out_path, &asm).map_err(|e| e.to_string())?;

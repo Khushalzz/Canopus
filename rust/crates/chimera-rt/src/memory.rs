@@ -87,8 +87,15 @@ impl VirtualHeap {
     }
 
     /// `VirtualProtect` equivalent.
-    pub fn virtual_protect(&mut self, va: u64, protect: PageProtect) -> Result<PageProtect, MemError> {
-        let reg = self.regions.get_mut(&va).ok_or(MemError::InvalidAddress(va))?;
+    pub fn virtual_protect(
+        &mut self,
+        va: u64,
+        protect: PageProtect,
+    ) -> Result<PageProtect, MemError> {
+        let reg = self
+            .regions
+            .get_mut(&va)
+            .ok_or(MemError::InvalidAddress(va))?;
         let old = reg.protect;
         reg.protect = protect;
         Ok(old)
@@ -105,9 +112,15 @@ impl VirtualHeap {
             return Err(MemError::WriteProtected(va));
         }
         let off = (va - base) as usize;
-        let end = off.checked_add(data.len()).ok_or(MemError::OutOfBounds { addr: va, len: data.len() })?;
+        let end = off.checked_add(data.len()).ok_or(MemError::OutOfBounds {
+            addr: va,
+            len: data.len(),
+        })?;
         if end > reg.bytes.len() {
-            return Err(MemError::OutOfBounds { addr: va, len: data.len() });
+            return Err(MemError::OutOfBounds {
+                addr: va,
+                len: data.len(),
+            });
         }
         reg.bytes[off..end].copy_from_slice(data);
         Ok(())
@@ -121,7 +134,9 @@ impl VirtualHeap {
             .next_back()
             .ok_or(MemError::InvalidAddress(va))?;
         let off = (va - base) as usize;
-        let end = off.checked_add(len).ok_or(MemError::OutOfBounds { addr: va, len })?;
+        let end = off
+            .checked_add(len)
+            .ok_or(MemError::OutOfBounds { addr: va, len })?;
         if end > reg.bytes.len() {
             return Err(MemError::OutOfBounds { addr: va, len });
         }

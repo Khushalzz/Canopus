@@ -202,11 +202,29 @@ def inspect_path(path: str | os.PathLike[str], *, max_input_bytes: int | None = 
     return target_spec_from_json(_call("inspect_path_json", text, max_input_bytes))
 
 
+def normalize_version(version: str) -> str:
+    """Normalize Cargo SemVer prereleases (e.g. 2.0.0-alpha.0) to PEP 440 (2.0.0a0)."""
+    base = str(version).split("+", 1)[0]
+    if "-" not in base:
+        return base
+    core, pre = base.split("-", 1)
+    for prefix, tag in (("alpha", "a"), ("beta", "b"), ("rc", "rc"), ("dev", ".dev")):
+        if pre == prefix:
+            return f"{core}{tag}0"
+        if pre.startswith(prefix + "."):
+            return f"{core}{tag}{pre[len(prefix) + 1:]}"
+    return base
+
+
 def core_info() -> dict:
     """Version and engine identity reported by the Rust extension."""
     value = _call("core_info_json")
     if not isinstance(value, dict):
         raise RustCoreError("Rust core_info response is not an object")
+    raw = str(value.get("rust_version") or value.get("version") or "")
+    value["rust_version"] = raw
+    if "version" in value:
+        value["version"] = normalize_version(str(value["version"]))
     return value
 
 

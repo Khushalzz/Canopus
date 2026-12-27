@@ -67,16 +67,33 @@ mod tests {
 
     #[test]
     fn barrier_policy_respects_single_vs_multi_threaded() {
-        assert_eq!(barrier_for_x86_op(X86MemOp::PlainLoad, false), Arm64Barrier::None);
-        assert_eq!(barrier_for_x86_op(X86MemOp::PlainLoad, true), Arm64Barrier::AcquireRelease);
-        assert_eq!(barrier_for_x86_op(X86MemOp::LockedRmw, true), Arm64Barrier::DmbIsh);
+        assert_eq!(
+            barrier_for_x86_op(X86MemOp::PlainLoad, false),
+            Arm64Barrier::None
+        );
+        assert_eq!(
+            barrier_for_x86_op(X86MemOp::PlainLoad, true),
+            Arm64Barrier::AcquireRelease
+        );
+        assert_eq!(
+            barrier_for_x86_op(X86MemOp::LockedRmw, true),
+            Arm64Barrier::DmbIsh
+        );
     }
 
     #[test]
     fn seh_table_resolves_rva_ranges() {
         let table = SehTable::from_entries(vec![
-            SehEntry { begin_rva: 0x2000, end_rva: 0x2100, handler_rva: 0x9000 },
-            SehEntry { begin_rva: 0x1000, end_rva: 0x1200, handler_rva: 0x8000 },
+            SehEntry {
+                begin_rva: 0x2000,
+                end_rva: 0x2100,
+                handler_rva: 0x9000,
+            },
+            SehEntry {
+                begin_rva: 0x1000,
+                end_rva: 0x1200,
+                handler_rva: 0x8000,
+            },
         ]);
         assert_eq!(table.lookup(0x1050).unwrap().handler_rva, 0x8000);
         assert!(table.lookup(0x1200).is_none());

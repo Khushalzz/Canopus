@@ -975,7 +975,10 @@ pub fn emit_aarch64(p: &Program, android: bool) -> Result<String, String> {
                 .effects
                 .iter()
                 .any(|e| matches!(e, Effect::FsLoad { .. } | Effect::FsStore { .. }))
-                || matches!(&b.terminator, Terminator::GuestTrap | Terminator::UnimplementedTrap { .. })
+                || matches!(
+                    &b.terminator,
+                    Terminator::GuestTrap | Terminator::UnimplementedTrap { .. }
+                )
                 || matches!(&b.terminator,Terminator::Syscall {service,..} if runtime::arity(service).is_some()))
         {
             return Err("virtual Linux runtime requires explicit opt-in".into());
@@ -1171,7 +1174,10 @@ mod tests {
     fn unimplemented_trap_prints_its_message_and_exits_124() {
         let p = Program::from_json(r#"{"registers":[],"linux_runtime":true,"entry":{"pc":1},"blocks":[{"key":{"pc":1},"effects":[],"terminator":{"op":"unimplemented_trap","kind":"instruction","pc":16865273,"text":"fld xword ptr [rbp - 0x90]"}}]}"#).unwrap();
         // The emitter embeds the same message the reference interpreter prints.
-        let message = format!("CHIMERA: unimplemented {} at guest 0x{:x}: {}\n", "instruction", 16865273u64, "fld xword ptr [rbp - 0x90]");
+        let message = format!(
+            "CHIMERA: unimplemented {} at guest 0x{:x}: {}\n",
+            "instruction", 16865273u64, "fld xword ptr [rbp - 0x90]"
+        );
         let asm = emit_aarch64(&p, false).unwrap();
         assert!(asm.contains(&format!("adrp x1, .unimplemented_0\nadd x1, x1, :lo12:.unimplemented_0\nmov x2, #{}\nmov x0, #2\nmov x8, #64\nsvc #0\nmov x0, #124\nmov x8, #93\nsvc #0\nbrk #0", message.len())));
         assert!(asm.contains(".unimplemented_0:\n.byte 67,72,73,77,69,82,65,58,32"));
@@ -1183,8 +1189,15 @@ mod tests {
     #[test]
     fn f80_effect_is_rejected_until_helpers_are_lowered() {
         let mut p = minimal();
-        p.blocks[0].effects = vec![Effect::F80 { f80_op: "add".into(), outs: vec![], ins: vec![] }];
-        assert_eq!(emit_aarch64(&p, false).unwrap_err(), "f80 effect \"add\" is not lowered yet");
+        p.blocks[0].effects = vec![Effect::F80 {
+            f80_op: "add".into(),
+            outs: vec![],
+            ins: vec![],
+        }];
+        assert_eq!(
+            emit_aarch64(&p, false).unwrap_err(),
+            "f80 effect \"add\" is not lowered yet"
+        );
     }
     #[test]
     fn reject_malformed_dividend_before_codegen() {

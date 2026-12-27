@@ -100,7 +100,13 @@ impl DllLoader {
         }
         let known_builtin = matches!(
             norm.as_str(),
-            "kernel32.dll" | "ucrtbase.dll" | "msvcrt.dll" | "user32.dll" | "gdi32.dll" | "winmm.dll" | "d3d11.dll"
+            "kernel32.dll"
+                | "ucrtbase.dll"
+                | "msvcrt.dll"
+                | "user32.dll"
+                | "gdi32.dll"
+                | "winmm.dll"
+                | "d3d11.dll"
         );
         if !known_builtin {
             return Err(DllError::ModuleNotFound(dll_name.to_string()));
@@ -121,8 +127,15 @@ impl DllLoader {
     }
 
     /// `GetProcAddress` equivalent: returns guest VA or synthetic shim stub VA.
-    pub fn get_proc_address(&mut self, handle: ModuleHandle, symbol: &str) -> Result<u64, DllError> {
-        let m = self.modules.get_mut(&handle).ok_or(DllError::InvalidHandle(handle.0))?;
+    pub fn get_proc_address(
+        &mut self,
+        handle: ModuleHandle,
+        symbol: &str,
+    ) -> Result<u64, DllError> {
+        let m = self
+            .modules
+            .get_mut(&handle)
+            .ok_or(DllError::InvalidHandle(handle.0))?;
         if let Some(&va) = m.exports.get(symbol) {
             return Ok(va);
         }
@@ -141,7 +154,10 @@ impl DllLoader {
     /// `FreeLibrary` equivalent.
     pub fn free_library(&mut self, handle: ModuleHandle) -> Result<(), DllError> {
         let remove_name = {
-            let m = self.modules.get_mut(&handle).ok_or(DllError::InvalidHandle(handle.0))?;
+            let m = self
+                .modules
+                .get_mut(&handle)
+                .ok_or(DllError::InvalidHandle(handle.0))?;
             m.ref_count = m.ref_count.saturating_sub(1);
             if m.ref_count == 0 {
                 Some(m.name_lower.clone())

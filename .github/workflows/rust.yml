@@ -2,9 +2,9 @@ name: Rust core
 
 on:
   push:
-    branches: [main, develop/v2]
+    branches: [main, develop/v2, develop/v2.5-integration]
   pull_request:
-    branches: [main, develop/v2]
+    branches: [main, develop/v2, develop/v2.5-integration]
   workflow_dispatch:
 
 permissions:

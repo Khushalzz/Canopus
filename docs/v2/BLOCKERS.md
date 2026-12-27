@@ -1,6 +1,10 @@
-# Chimera v2.0 — Blocker Ledger
+# Canopus — Blocker Ledger
 
-> **Current integration caveats:** strict x87 remains blocked, native F80 lowering and bounded native file access are incomplete, and the GPU/media prototypes require genuine device verification. See [unified roadmap](../roadmap/README.md). The earlier entries below retain their historical context.
+> **Historical v2.0 integration caveats:** strict x87 remains blocked, native F80 lowering and bounded native file access are incomplete, and the GPU/media prototypes require genuine device verification. See [unified roadmap](../roadmap/README.md). The earlier entries below retain their historical context.
+
+## Current v2.5 blockers
+
+See [V25-RECOVERY.md](V25-RECOVERY.md): Win32 compiler integration, audio playback proof, Vulkan vertex shader discrepancy, runtime address-space overlap and final regression. Strict x87 and broader ABI/thread coverage remain open. Historical blockers below retain their original scope.
 
 ## Sprint III current blockers, superseding older entries
 

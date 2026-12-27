@@ -1,3 +1,3 @@
-"""Chimera deterministic cross-platform execution orchestration engine."""
+"""Canopus cross-architecture compiler and runtime (legacy Chimera package)."""
 
-__version__ = "2.1.0"
+__version__ = "2.5.0"

@@ -68,6 +68,13 @@ mod version_tests {
         assert_eq!(normalize_python_version("2.0.0-rc.1"), "2.0.0rc1");
         assert_eq!(normalize_python_version("2.0.0-dev.3"), "2.0.0.dev3");
         assert_eq!(normalize_python_version("1.7.0"), "1.7.0");
-        assert_eq!(normalize_python_version(CORE_VERSION), "2.1.0");
+        let python_version = include_str!("../../../../pyproject.toml")
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("version = \"")
+                    .and_then(|value| value.strip_suffix('"'))
+            })
+            .expect("Python package version");
+        assert_eq!(normalize_python_version(CORE_VERSION), python_version);
     }
 }

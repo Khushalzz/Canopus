@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.5.0] — Canopus: Beyond Architecture (experimental)
+
+- Rebrand the project as Canopus; keep the existing package, crate, CLI and MCP identifiers for compatibility.
+- Demonstrate pure-Rust x86-64 dynamic ELF lifting and Cranelift AOT ARM64 code generation for an independent SDL graphical application, with physical Android graphics and input verification.
+- Add dynamic ELF dependency/relocation support, native Linux libc/SDL bridge, Android lifecycle and packaging support, and shared ABI dispatch metadata.
+- Expand PE32+ loader and native Win32 runtime groundwork. Windows end-to-end application execution remains experimental and CLI integration is pending.
+- Validate selected DXBC SM5 shaders as SPIR-V and execute a translated pixel shader on physical Adreno 619 Vulkan hardware with bit-exact readback; translated vertex shader rendering remains unresolved.
+- Audio bridge is implemented but physical audio remains unverified. The game APK and screenshots are not release assets.
+- Preserve prior sbase tr and Lua device evidence, including explicit unsupported-path limits.
+- Release publication is gated on final integrated regression. See [release notes](docs/releases/v2.5.0.md) and [recovery](docs/v2/V25-RECOVERY.md).
+
 ## [2.1.0] — Lua 5.4.7 on Native ARM64 — 2026-12-27
 
 - Translate independently sourced Lua 5.4.7 x86-64 binaries to native ARM64: `lua-x86` (static x86-64 ELF, zig 0.17.1, SHA-256 `221433fe390fbe40d83aa52125b8a2e2ccd07b2a9891c712ac342bcc217cf469`, 3,002,096 bytes) is lifted once and emitted as `lua-arm64-musl` and the Android PIE `lua-arm64-android` (14,215,848 bytes, SHA-256 `32d92d7d64876207f494f82c9d55e5647d9c5b9337fa2301b147428fa31af761`).

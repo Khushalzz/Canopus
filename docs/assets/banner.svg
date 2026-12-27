@@ -1,35 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="340" viewBox="0 0 1200 340" role="img">
-<title>Chimera – Rust-powered cross-platform execution engine</title><desc>Inspect binaries. Select runtimes. Execute with explicit policy.</desc>
-<rect x="1" y="1" width="1198" height="338" rx="18" fill="#101215" stroke="#353B42"/>
-<path d="M2 15Q2 2 16 2H150" fill="none" stroke="#F28B58" stroke-width="3"/>
-<g opacity=".75" stroke="#2C3137"><path d="M772 28V312 M830 28V312 M888 28V312 M946 28V312 M1004 28V312 M1062 28V312 M1120 28V312 M1178 28V312"/><path d="M772 54H1178 M772 112H1178 M772 170H1178 M772 228H1178 M772 286H1178"/></g>
-<g transform="translate(54 51) scale(.40)"><g stroke-linecap="square" stroke-linejoin="bevel" fill="none">
-<path d="M108 30 74 10 12 46 12 110 74 146 108 126" stroke="#E67D48" stroke-width="13"/>
-<path d="M127 48 74 18 30 44 30 103 74 128 127 98" stroke="#AC572F" stroke-width="9" transform="translate(0 7)"/>
-<path d="M111 67 74 46 51 59 51 91 74 104 111 83" stroke="#E67D48" stroke-width="10"/>
-<rect x="121" y="71" width="14" height="14" fill="#E67D48" stroke="none" transform="rotate(45 128 78)"/>
-</g></g>
-<text x="132" y="82" font-family="DejaVu Sans, Arial, sans-serif" font-size="34" font-weight="700" fill="#F3F1EE" text-anchor="start" letter-spacing="3">CHIMERA</text>
-<text x="132" y="108" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#F28B58" text-anchor="start">RUST CORE  /  EXTERNAL RUNTIME MESH</text>
-<text x="54" y="181" font-family="DejaVu Sans, Arial, sans-serif" font-size="40" font-weight="700" fill="#F3F1EE" text-anchor="start">One execution interface.</text>
-<text x="54" y="224" font-family="DejaVu Sans, Arial, sans-serif" font-size="29" font-weight="400" fill="#ABB3BD" text-anchor="start">Across formats and architectures.</text>
-<path d="M54 260H710" stroke="#353B42"/>
-<text x="54" y="292" font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="700" fill="#F28B58" text-anchor="start">INSPECT</text>
-<text x="161" y="292" font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#ABB3BD" text-anchor="start">→  PLAN</text>
-<text x="261" y="292" font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#ABB3BD" text-anchor="start">→  ROUTE</text>
-<text x="375" y="292" font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#ABB3BD" text-anchor="start">→  EXECUTE</text>
-<text x="710" y="292" font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#ABB3BD" text-anchor="end">v1.7.0</text>
-<g fill="none" stroke="#676E77" stroke-width="1.6"><path d="M866 91H903L934 150H965 M866 170H965 M866 249H903L934 190H965"/><path d="M1057 170H1112"/></g>
-<rect x="778" y="72" width="88" height="38" rx="6" fill="#171A1E" stroke="#353B42"/>
-<text x="822" y="96" font-family="DejaVu Sans Mono, monospace" font-size="14" font-weight="700" fill="#F3F1EE" text-anchor="middle">ELF</text>
-<rect x="778" y="151" width="88" height="38" rx="6" fill="#171A1E" stroke="#353B42"/>
-<text x="822" y="175" font-family="DejaVu Sans Mono, monospace" font-size="14" font-weight="700" fill="#F3F1EE" text-anchor="middle">PE</text>
-<rect x="778" y="230" width="88" height="38" rx="6" fill="#171A1E" stroke="#353B42"/>
-<text x="822" y="254" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#F3F1EE" text-anchor="middle">Mach-O</text>
-<rect x="965" y="124" width="92" height="92" rx="10" fill="#251C18" stroke="#C76537"/>
-<text x="1011" y="166" font-family="DejaVu Sans Mono, monospace" font-size="16" font-weight="700" fill="#F28B58" text-anchor="middle">RUST</text>
-<text x="1011" y="187" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="400" fill="#ABB3BD" text-anchor="middle">CORE</text>
-<rect x="1112" y="151" width="65" height="38" rx="6" fill="#1D2126" stroke="#353B42"/>
-<text x="1144" y="175" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#F3F1EE" text-anchor="middle">PLAN</text>
-<circle cx="934" cy="170" r="4" fill="#F28B58"/><circle cx="1112" cy="170" r="3" fill="#F28B58"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" role="img" aria-labelledby="title desc">
+<title id="title">Canopus — Beyond Architecture</title><desc id="desc">Dark stellar field, luminous geometric star and orbital paths.</desc>
+<defs><linearGradient id="star" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#f3fbff"/><stop offset=".43" stop-color="#9bd7fb"/><stop offset="1" stop-color="#6689dc"/></linearGradient><linearGradient id="bg" x2="1" y2="1"><stop stop-color="#070b15"/><stop offset=".55" stop-color="#111c31"/><stop offset="1" stop-color="#08111f"/></linearGradient><radialGradient id="glow"><stop stop-color="#507dbe" stop-opacity=".35"/><stop offset="1" stop-color="#0a1524" stop-opacity="0"/></radialGradient><pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M40 0H0V40" fill="none" stroke="#85a4cd" stroke-opacity=".06"/></pattern></defs>
+<rect width="1200" height="320" rx="16" fill="url(#bg)"/><rect x="1" y="1" width="1198" height="318" rx="15" fill="none" stroke="#344a68"/>
+<rect width="1200" height="320" rx="16" fill="url(#grid)"/><circle cx="29" cy="43" r="1.5" fill="#b4d0fa" opacity="0.58"/><circle cx="202" cy="140" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="375" cy="237" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="548" cy="14" r="0.65" fill="#b4d0fa" opacity="0.58"/><circle cx="721" cy="111" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="894" cy="208" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="1067" cy="305" r="0.65" fill="#b4d0fa" opacity="0.58"/><circle cx="40" cy="82" r="1.5" fill="#b4d0fa" opacity="0.24"/><circle cx="213" cy="179" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="386" cy="276" r="0.65" fill="#b4d0fa" opacity="0.58"/><circle cx="559" cy="53" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="732" cy="150" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="905" cy="247" r="0.65" fill="#b4d0fa" opacity="0.58"/><circle cx="1078" cy="24" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="51" cy="121" r="1.5" fill="#b4d0fa" opacity="0.24"/><circle cx="224" cy="218" r="0.65" fill="#b4d0fa" opacity="0.58"/><circle cx="397" cy="315" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="570" cy="92" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="743" cy="189" r="0.65" fill="#b4d0fa" opacity="0.58"/><circle cx="916" cy="286" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="1089" cy="63" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="62" cy="160" r="1.5" fill="#b4d0fa" opacity="0.58"/><circle cx="235" cy="257" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="408" cy="34" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="581" cy="131" r="0.65" fill="#b4d0fa" opacity="0.58"/><circle cx="754" cy="228" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="927" cy="5" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="1100" cy="102" r="0.65" fill="#b4d0fa" opacity="0.58"/><circle cx="73" cy="199" r="1.5" fill="#b4d0fa" opacity="0.24"/><circle cx="246" cy="296" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="419" cy="73" r="0.65" fill="#b4d0fa" opacity="0.58"/><circle cx="592" cy="170" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="765" cy="267" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="938" cy="44" r="0.65" fill="#b4d0fa" opacity="0.58"/><circle cx="1111" cy="141" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="84" cy="238" r="1.5" fill="#b4d0fa" opacity="0.24"/><circle cx="257" cy="15" r="0.65" fill="#b4d0fa" opacity="0.58"/><circle cx="430" cy="112" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="603" cy="209" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="776" cy="306" r="0.65" fill="#b4d0fa" opacity="0.58"/><circle cx="949" cy="83" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="1122" cy="180" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="95" cy="277" r="1.5" fill="#b4d0fa" opacity="0.58"/><circle cx="268" cy="54" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="441" cy="151" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="614" cy="248" r="0.65" fill="#b4d0fa" opacity="0.58"/><circle cx="787" cy="25" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="960" cy="122" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="1133" cy="219" r="0.65" fill="#b4d0fa" opacity="0.58"/><circle cx="106" cy="316" r="1.5" fill="#b4d0fa" opacity="0.24"/><circle cx="279" cy="93" r="0.65" fill="#b4d0fa" opacity="0.24"/><circle cx="452" cy="190" r="0.65" fill="#b4d0fa" opacity="0.58"/>
+<ellipse cx="958" cy="154" rx="234" ry="150" fill="url(#glow)"/>
+<g fill="none" stroke="#83a6db" stroke-opacity=".22"><ellipse cx="958" cy="154" rx="210" ry="100" transform="rotate(-30 958 154)"/><ellipse cx="958" cy="154" rx="248" ry="122" transform="rotate(-30 958 154)"/><circle cx="958" cy="154" r="122" stroke-dasharray="2 12"/></g>
+<g transform="translate(958 154) scale(1.45)"><path d="M0 -70 L13 -16 L60 -35 L28 0 L60 35 L13 16 L0 70 L-13 16 L-60 35 L-28 0 L-60 -35 L-13 -16 Z" fill="url(#star)"/><path d="M0 -31 L8 -8 L31 0 L8 8 L0 31 L-8 8 L-31 0 L-8 -8 Z" fill="#f2fbff"/><ellipse rx="91" ry="38" transform="rotate(-32)" fill="none" stroke="#8dbbec" stroke-width="1.5" opacity=".74"/><circle cx="76" cy="-44" r="4" fill="#deecff"/></g>
+<g font-family="system-ui,-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif">
+<text x="65" y="68" fill="#8ebbf4" font-size="14" font-weight="600" letter-spacing="4">NATIVE BINARY RECOMPILATION</text>
+<text x="60" y="151" fill="#f0f5ff" font-size="84" font-weight="700" letter-spacing="9">CANOPUS</text>
+<text x="66" y="198" fill="#c6d9f2" font-size="27" font-weight="400" letter-spacing="1">Beyond Architecture</text>
+<path d="M66 232H674" stroke="#82a8e0" stroke-opacity=".4"/>
+<text x="66" y="264" fill="#92adcd" font-size="15" letter-spacing="2">X86-64  /  AARCH64  /  RUST  /  CRANELIFT</text>
+</g></svg>

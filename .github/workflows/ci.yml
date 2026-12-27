@@ -3,9 +3,9 @@ name: CI
 on:
   workflow_dispatch:
   push:
-    branches: [main, develop/v2, "v1.*", "v2.*"]
+    branches: [main, develop/v2, develop/v2.5-integration, "v1.*", "v2.*"]
   pull_request:
-    branches: [main, develop/v2]
+    branches: [main, develop/v2, develop/v2.5-integration]
 
 jobs:
   test:
@@ -87,3 +87,21 @@ jobs:
           assert proc.wait(timeout=5) == 0
           print("CI_MCP_SMOKE_OK")
           EOF
+
+  reference-lifter:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install reference toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc binutils qemu-user
+          python -m pip install -r v2/lifter/requirements.txt 'ziglang==0.17.1' 'llvmlite==0.47.0' 'z3-solver==5.5.0.0'
+          zig_dir="$(python -c 'import ziglang; from pathlib import Path; print(Path(ziglang.__file__).resolve().parent)')"
+          echo "$zig_dir" >> "$GITHUB_PATH"
+      - name: Reference translator regression
+        working-directory: v2/lifter
+        run: PYTHONPATH=.:tests python -m unittest discover -s tests -p 'test_*.py'

@@ -1,6 +1,6 @@
-# Chimera 2.x — unified development roadmap
+# Canopus 2.x — unified development roadmap
 
-**Active development:** `develop/v2`. **Stable release:** `main` (v1.7.0). The previous sandbox v2.5/v3.0/v3.5 labels were research-track names, not released versions. Their source and history are consolidated here; all future public milestones use the 2.x sequence. The v2.0 application milestone is verified; release publication is separate from the development checkpoint.
+**Release integration:** `develop/v2.5-integration`. **Default release line:** `main`. **Next development line:** `develop/v2` after safe integration. Specialist branches remain available for research. Canopus was previously named Chimera.
 
 ## Release milestones
 
@@ -12,14 +12,20 @@
 | 2.3 | Rust-native compiler pipeline | Rust lifter + optimizer + native emitter end to end, differential results against reference; bounded fallback and truthful unsupported paths |
 | 2.4 | Android application packaging and media | Installable APK, native interaction, real rendering/audio/input on hardware |
 | 2.5 | Graphics and shader compatibility | Validated shader interfaces and semantics, real GPU-backed D3D/GLES/Vulkan rendering, device evidence |
-| 2.6 | Real application and game demos | Independently sourced, licensed PC applications and a terminal or graphical game with reproducible device runs |
+| 2.6 | Broader application and game compatibility (priority) | Independently sourced, licensed PC applications and a terminal or graphical game with reproducible device runs |
 | 2.7 | Runtime completeness | Wider ABI and thread correctness, memory safety and resource-limit checks |
 | 2.8 | Performance | Representative cold/warm execution and memory measurements versus native/reference baselines |
 | 2.9 | Hardening and portability | Full regression and fuzzing, documented compatibility matrix and packaging across supported hosts |
 
 These are scope targets, not promised dates or a claim that all components are complete. Reserve 3.0 for a later independently justified architectural milestone.
 
-## Integration status and rules
+## Current v2.5 integration checkpoint
+
+See [v2.5 recovery](../v2/V25-RECOVERY.md) and [release notes](../releases/v2.5.0.md). Dynamic Linux ELF, Rust-only AOT compilation, Android SDL graphics/input and a translated Vulkan pixel shader have recorded hardware evidence. Windows application wiring, physical audio, translated vertex shader rendering, strict x87 and wider runtime compatibility remain open. Milestone numbers indicate shipped experimental scope, not completion of every original goal. Next priority: more independently sourced PC games and utilities, including Windows support, broader CPU coverage and verified audio.
+
+## Historical integration status and rules
+
+The following entries describe earlier checkpoints; refer to the latest recovery for current limitations.
 
 - Preserves the earlier Step 5/Astra/Gemini physical-Android checkpoint `cf9c2e5`, GLM branch `5f77e2b`, and recovered Gemini source history `d2234e0`. The latter corresponds to sandbox tip `84ab0ee`.
 - Standalone F80 kernels, typed IR, explicit unsupported traps, restricted optimizer/lifter, Win32/media/GPU/shader scaffolds and Android native host source are retained. An implementation or cross-compiled library is not proof of application compatibility, a live GPU renderer or a working APK.

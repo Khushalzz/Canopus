@@ -17,12 +17,12 @@ members = [
 ]
 
 [workspace.package]
-version = "2.1.0"
+version = "2.5.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
 authors = ["Chimera contributors"]
-repository = "https://github.com/Khushalzz/Chimera"
+repository = "https://github.com/Khushalzz/Canopus"
 
 [workspace.dependencies]
 cranelift-codegen = { version = "=0.124.0", default-features = false, features = ["std", "arm64", "unwind"] }

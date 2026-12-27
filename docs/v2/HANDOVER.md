@@ -1,8 +1,10 @@
-# Chimera 2.x — Active Handover (`develop/v2`)
+# Canopus 2.x — Active Handover
 
-**Active branch:** `develop/v2` (unified 2.x development).
-**Stable branch:** `main` (v1.7.0 — untouched; never commit 2.x work to `main`).
-**Package versions:** Python `2.1.0` (`pyproject.toml`, `chimera/__init__.py`), Rust workspace `2.1.0` (`rust/Cargo.toml`), normalized to `2.1.0` across the PyO3 FFI boundary.
+**Release integration:** `develop/v2.5-integration`; release candidate 2.5.0. **Next active development:** `develop/v2` after verified consolidation. Preserve main until green regression.
+
+Latest checkpoint: [V25-RECOVERY.md](V25-RECOVERY.md), [shared ABI](V25-SHARED-ABI.md), [release gate](../releases/v2.5.0.md).
+
+The sections below retain earlier checkpoint commands and evidence; they are not current branch-routing or release instructions.
 
 Historical pre-consolidation handover notes (`v2/android-recompiler`, `sprint/*`, `worker-*`) are preserved in [HANDOVER-HISTORICAL.md](HANDOVER-HISTORICAL.md).
 

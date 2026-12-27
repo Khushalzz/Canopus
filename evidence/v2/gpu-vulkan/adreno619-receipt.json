@@ -1,0 +1,43 @@
+{
+  "schema": "canopus.v2.5.vulkan_dxbc_adreno619.v1",
+  "device": {
+    "serial": "ZD2224M2ZX",
+    "model": "moto g51 5G",
+    "gpu": "Adreno (TM) 619",
+    "vulkan_api": "1.1.128",
+    "vendor_id": "0x5143",
+    "device_id": "0x6010900",
+    "driver_version": "0x80212000"
+  },
+  "spirv_val_vulkan_1_1": {
+    "tri_vs_spv": "PASS",
+    "tri_ps_spv": "PASS",
+    "ops_ps_spv": "PASS",
+    "fxc_sm5_vs_ps": "PASS (verified against real Microsoft fxc.exe SM5 output)"
+  },
+  "hardware_execution": {
+    "ref_vs_plus_ref_ps": {
+      "passed": true,
+      "coverage": "11858/65536 (18.09%)",
+      "center_rgba": [76, 72, 107, 255],
+      "top_rgba": [34, 34, 175, 255],
+      "bottom_left_rgba": [194, 42, 39, 255],
+      "bottom_right_rgba": [44, 177, 39, 255],
+      "fnv1a64": "0xc187b11d25842110"
+    },
+    "ref_vs_plus_dxbc_tri_ps": {
+      "passed": true,
+      "coverage": "11858/65536 (18.09%)",
+      "center_rgba": [76, 72, 107, 255],
+      "fnv1a64": "0xc187b11d25842110",
+      "note": "Bit-exact match against glslc reference shader on Adreno 619"
+    },
+    "dxbc_tri_vs_plus_dxbc_tri_ps": {
+      "passed": false,
+      "coverage": "0/65536 (0.00%)",
+      "clear_rgba": [13, 20, 38, 255],
+      "fnv1a64": "0x6d02a8b501e42325",
+      "open_issue": "Qualcomm Adreno 619 QGLC 1.1.128 quirk on tri_vs.spv despite passing spirv-val --target-env vulkan1.1 and matching ref_vs.spv ops; FClamp + Generator test ruled out FMin/FMax. Next step: binary-search OpDecorate/OpType*/OpConstant ordering in tri_vs.dis vs ref_vs.dis."
+    }
+  }
+}

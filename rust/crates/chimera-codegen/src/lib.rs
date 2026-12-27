@@ -23,6 +23,7 @@ struct Emitter {
     serial: usize,
     // One message per UnimplementedTrap site, emitted into .rodata in order.
     unimplemented: Vec<Vec<u8>>,
+    has_indirect_dispatch: bool,
 }
 impl Emitter {
     fn line(&mut self, s: impl AsRef<str>) {
@@ -638,16 +639,145 @@ sub x1, x1, x4",
             Effect::VXor { out, lhs, rhs }
             | Effect::VAnd { out, lhs, rhs }
             | Effect::VOr { out, lhs, rhs }
-            | Effect::VUnpackLo8 { out, lhs, rhs } => {
+            | Effect::VUnpackLo8 { out, lhs, rhs }
+            | Effect::VPcmpeqB { out, lhs, rhs } => {
                 self.vread(*lhs, 0)?;
                 self.vread(*rhs, 1)?;
                 let op = match e {
                     Effect::VXor { .. } => "eor",
                     Effect::VAnd { .. } => "and",
                     Effect::VOr { .. } => "orr",
+                    Effect::VPcmpeqB { .. } => "cmeq",
                     _ => "zip1",
                 };
                 self.line(format!("{op} v2.16b, v0.16b, v1.16b"));
+                self.vsave(*out, 2)?;
+            }
+            Effect::VUnpackLo16 { out, lhs, rhs } => {
+                self.vread(*lhs, 0)?;
+                self.vread(*rhs, 1)?;
+                self.line("zip1 v2.8h, v0.8h, v1.8h");
+                self.vsave(*out, 2)?;
+            }
+            Effect::VUnpackLo64 { out, lhs, rhs } => {
+                self.vread(*lhs, 0)?;
+                self.vread(*rhs, 1)?;
+                self.line("zip1 v2.2d, v0.2d, v1.2d");
+                self.vsave(*out, 2)?;
+            }
+            Effect::VPaddD { out, lhs, rhs } => {
+                self.vread(*lhs, 0)?;
+                self.vread(*rhs, 1)?;
+                self.line("add v2.4s, v0.4s, v1.4s");
+                self.vsave(*out, 2)?;
+            }
+            Effect::VPminUB { out, lhs, rhs } => {
+                self.vread(*lhs, 0)?;
+                self.vread(*rhs, 1)?;
+                self.line("umin v2.16b, v0.16b, v1.16b");
+                self.vsave(*out, 2)?;
+            }
+            Effect::VPminSW { out, lhs, rhs } => {
+                self.vread(*lhs, 0)?;
+                self.vread(*rhs, 1)?;
+                self.line("smin v2.8h, v0.8h, v1.8h");
+                self.vsave(*out, 2)?;
+            }
+            Effect::VPsllDImm { out, src, imm8 } => {
+                self.vread(*src, 0)?;
+                if *imm8 >= 32 {
+                    self.line("movi v2.16b, #0");
+                } else {
+                    self.line(format!("shl v2.4s, v0.4s, #{imm8}"));
+                }
+                self.vsave(*out, 2)?;
+            }
+            Effect::VPsraDImm { out, src, imm8 } => {
+                self.vread(*src, 0)?;
+                if *imm8 == 0 {
+                    self.line("mov v2.16b, v0.16b");
+                } else {
+                    let sh = (*imm8).min(31);
+                    self.line(format!("sshr v2.4s, v0.4s, #{sh}"));
+                }
+                self.vsave(*out, 2)?;
+            }
+            Effect::VPsrlDImm { out, src, imm8 } => {
+                self.vread(*src, 0)?;
+                if *imm8 >= 32 {
+                    self.line("movi v2.16b, #0");
+                } else if *imm8 == 0 {
+                    self.line("mov v2.16b, v0.16b");
+                } else {
+                    self.line(format!("ushr v2.4s, v0.4s, #{imm8}"));
+                }
+                self.vsave(*out, 2)?;
+            }
+            Effect::VAddPD { out, lhs, rhs } => {
+                self.vread(*lhs, 0)?;
+                self.vread(*rhs, 1)?;
+                self.line("fadd v2.2d, v0.2d, v1.2d");
+                self.vsave(*out, 2)?;
+            }
+            Effect::VMulPD { out, lhs, rhs } => {
+                self.vread(*lhs, 0)?;
+                self.vread(*rhs, 1)?;
+                self.line("fmul v2.2d, v0.2d, v1.2d");
+                self.vsave(*out, 2)?;
+            }
+            Effect::VSubPD { out, lhs, rhs } => {
+                self.vread(*lhs, 0)?;
+                self.vread(*rhs, 1)?;
+                self.line("fsub v2.2d, v0.2d, v1.2d");
+                self.vsave(*out, 2)?;
+            }
+            Effect::VPextrW { out, src, imm8 } => {
+                self.vread(*src, 0)?;
+                let lane = imm8 & 7;
+                self.line(format!("umov w0, v0.h[{lane}]"));
+                self.save(*out, 0)?;
+            }
+            Effect::VPmovmskb { out, src } => {
+                self.vread(*src, 0)?;
+                self.vconst(
+                    &[1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128],
+                    1,
+                )?;
+                self.line(
+                    "sshr v0.16b, v0.16b, #7
+                     and v0.16b, v0.16b, v1.16b
+                     addv b2, v0.8b
+                     ext v1.16b, v0.16b, v0.16b, #8
+                     addv b3, v1.8b
+                     umov w0, v2.b[0]
+                     umov w1, v3.b[0]
+                     orr w0, w0, w1, lsl #8",
+                );
+                self.save(*out, 0)?;
+            }
+            Effect::VF64CmpMask {
+                out,
+                dst,
+                src,
+                imm8,
+            } => {
+                self.vread(*dst, 2)?;
+                self.vread(*src, 1)?;
+                let cond = match imm8 & 7 {
+                    0 => "eq",
+                    1 => "mi",
+                    2 => "ls",
+                    3 => "vs",
+                    4 => "ne",
+                    5 => "pl",
+                    6 => "hi",
+                    _ => "vc",
+                };
+                self.line(format!(
+                    "fcmp d2, d1
+csetm x0, {cond}
+ins v2.d[0], x0"
+                ));
                 self.vsave(*out, 2)?;
             }
             Effect::VShuffleLo16 { out, src, imm8 } | Effect::VShuffle32 { out, src, imm8 } => {
@@ -1122,20 +1252,50 @@ sub x1, x1, x4",
                 if allowed.is_empty() {
                     return Err("dynamic return requires non-empty allowed targets".into());
                 }
-                self.line("adrp x14, .shadow_depth\nadd x14, x14, :lo12:.shadow_depth\nldr w15, [x14]\ncbz w15, .fault\nsub w15, w15, #1\nstr w15, [x14]\nadrp x14, .shadow_entries\nadd x14, x14, :lo12:.shadow_entries\nadd x14, x14, x15, lsl #4\nldp x17, x15, [x14]");
-                self.read_reg(stack_reg, 0, 64, 0)?;
-                self.line("cmp x0, x15\nb.ne .fault");
+                self.read_reg(stack_reg, 13, 64, 0)?;
+                // Scan shadow stack downward for matching guest RSP (instant hit on top entry for normal ret;
+                // cleanly unwinds intermediate frames after setjmp/longjmp).
+                self.line("adrp x16, .shadow_depth\nadd x16, x16, :lo12:.shadow_depth\nldr w11, [x16]\nadrp x12, .shadow_entries\nadd x12, x12, :lo12:.shadow_entries\n2:\ncbz w11, .fault\nsub w11, w11, #1\nadd x14, x12, x11, lsl #4\nldp x17, x15, [x14]\ncmp x13, x15\nb.ne 2b\nstr w11, [x16]");
                 self.stack_pop(stack_reg, None)?;
                 self.line("cmp x0, x17\nb.ne .fault");
-                for k in allowed {
-                    let idx = *self
-                        .blocks
-                        .get(k)
-                        .ok_or_else(|| format!("missing dynamic return target {k:?}"))?;
-                    self.imm(10, k.pc);
-                    self.line(format!("cmp x0, x10\nb.ne 1f\nb .block_{idx}\n1:"));
+                if !self.has_indirect_dispatch && allowed.len() <= 8 {
+                    for k in allowed {
+                        let idx = *self
+                            .blocks
+                            .get(k)
+                            .ok_or_else(|| format!("missing dynamic return target {k:?}"))?;
+                        self.imm(10, k.pc);
+                        self.line(format!("cmp x0, x10\nb.ne 1f\nb .block_{idx}\n1:"));
+                    }
+                    self.line("b .fault");
+                } else {
+                    self.line("b .dispatch_indirect_target");
                 }
-                self.line("b .fault");
+            }
+            Terminator::IndirectCall {
+                target,
+                continuation,
+                stack_reg,
+                ..
+            } => {
+                if !self.blocks.contains_key(continuation) {
+                    return Err(format!(
+                        "missing indirect call continuation {continuation:?}"
+                    ));
+                }
+                self.atom(target, 11)?;
+                self.line("str x11, [sp, #-16]!");
+                self.imm(0, continuation.pc);
+                self.stack_push(stack_reg)?;
+                self.read_reg(stack_reg, 0, 64, 0)?;
+                self.line("adrp x14, .shadow_depth\nadd x14, x14, :lo12:.shadow_depth\nldr w15, [x14]\ncmp w15, #1024\nb.hs .fault\nadd w16, w15, #1\nstr w16, [x14]\nadrp x14, .shadow_entries\nadd x14, x14, :lo12:.shadow_entries\nadd x14, x14, x15, lsl #4");
+                self.imm(16, continuation.pc);
+                self.line("stp x16, x0, [x14]");
+                self.line("ldr x0, [sp], #16\nb .dispatch_indirect_target");
+            }
+            Terminator::IndirectJump { target, .. } => {
+                self.atom(target, 0)?;
+                self.line("b .dispatch_indirect_target");
             }
         }
         Ok(())
@@ -1163,7 +1323,15 @@ pub fn emit_aarch64(p: &Program, android: bool) -> Result<String, String> {
         }
         normalized_dirs.push(trimmed.into_bytes());
     }
-    let mut e = Emitter::default();
+    let mut e = Emitter {
+        has_indirect_dispatch: p.blocks.iter().any(|b| {
+            matches!(
+                &b.terminator,
+                Terminator::IndirectCall { .. } | Terminator::IndirectJump { .. }
+            )
+        }),
+        ..Default::default()
+    };
     if p.registers.len() > 128 || p.blocks.len() > 250_000 {
         return Err("native program resource limit".into());
     }
@@ -1240,6 +1408,9 @@ pub fn emit_aarch64(p: &Program, android: bool) -> Result<String, String> {
                 || matches!(&b.terminator,Terminator::Syscall {service,..} if runtime::arity(service).is_some()))
         {
             return Err("virtual Linux runtime requires explicit opt-in".into());
+        }
+        if i == 0 {
+            e.line(".indirect_targets_base:");
         }
         e.line(format!(".block_{i}:"));
         e.imm(10, b.effects.len() as u64 + 1);
@@ -1357,7 +1528,35 @@ ret"
     if p.linux_runtime {
         e.line(runtime::helpers());
     }
+    let needs_indirect_table = p.blocks.iter().any(|b| {
+        matches!(
+            &b.terminator,
+            Terminator::IndirectCall { .. } | Terminator::IndirectJump { .. }
+        ) || matches!(&b.terminator, Terminator::DynamicRet { allowed, .. } if allowed.len() > 8)
+    });
+    let mut indirect_entries: Vec<(u64, usize)> = Vec::new();
+    if needs_indirect_table {
+        for (i, b) in p.blocks.iter().enumerate() {
+            if b.key.context.is_empty() && b.key.pc < 0x7d00_0000 {
+                indirect_entries.push((b.key.pc, i));
+            }
+        }
+        indirect_entries.sort_unstable_by_key(|&(pc, _)| pc);
+        let n = indirect_entries.len() as u64;
+        e.line(".dispatch_indirect_target:");
+        e.line("adrp x14, .indirect_targets_table\nadd x14, x14, :lo12:.indirect_targets_table\nmov x15, #0");
+        e.imm(16, n);
+        e.line("1:\ncmp x15, x16\nb.hs .fault\nadd x17, x15, x16\nlsr x17, x17, #1\nadd x12, x14, x17, lsl #4\nldr x13, [x12]\ncmp x0, x13\nb.eq 2f\nb.lo 3f\nadd x15, x17, #1\nb 1b\n3:\nmov x16, x17\nb 1b\n2:\nldrsw x13, [x12, #8]\nadrp x17, .indirect_targets_base\nadd x17, x17, :lo12:.indirect_targets_base\nadd x17, x17, x13\nbr x17");
+    }
     e.line(".fault:\nmov x0, #2\nadrp x1, .fault_message\nadd x1, x1, :lo12:.fault_message\nmov x2, #30\nmov x8, #64\nsvc #0\nmov x0, #125\nmov x8, #93\nsvc #0\nbrk #0\n.section .rodata\n.fault_message:\n.ascii \"CHIMERA: native runtime fault\\n\"");
+    if needs_indirect_table {
+        e.line(".p2align 3\n.indirect_targets_table:");
+        for (pc, idx) in &indirect_entries {
+            e.line(format!(
+                ".quad 0x{pc:x}\n.long .block_{idx} - .indirect_targets_base\n.long 0"
+            ));
+        }
+    }
     // Still in .rodata: one NUL-free byte string per unimplemented trap site.
     for i in 0..e.unimplemented.len() {
         let message = e.unimplemented[i].clone();
@@ -1400,7 +1599,9 @@ ret"
     if p.blocks.iter().any(|b| {
         matches!(
             b.terminator,
-            Terminator::DynamicCall { .. } | Terminator::DynamicRet { .. }
+            Terminator::DynamicCall { .. }
+                | Terminator::DynamicRet { .. }
+                | Terminator::IndirectCall { .. }
         )
     }) {
         e.line(".p2align 4\n.shadow_depth: .zero 4\n.p2align 4\n.shadow_entries: .zero 16384");

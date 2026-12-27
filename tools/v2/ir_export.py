@@ -108,16 +108,57 @@ def _effect(op):
                 "out": _vval(op.out), "lhs": _vval(op.lhs), "rhs": _vval(op.rhs)}
     if name == "VExtractD":
         return {"op": "v_extract_d", "out": _val(op.out), "src": _vval(op.src)}
-    if name in ("VXor", "VAnd", "VOr", "VUnpackLo8"):
-        return {"op": "v_" + {"VXor": "xor", "VAnd": "and", "VOr": "or", "VUnpackLo8": "unpack_lo8"}[name],
+    if name in ("VXor", "VAnd", "VOr", "VUnpackLo8", "VUnpackLo16", "VUnpackLo64", "VPcmpeqB", "VPaddD", "VPminUB", "VPminSW", "VAddPD", "VMulPD", "VSubPD"):
+        return {"op": "v_" + {"VXor": "xor", "VAnd": "and", "VOr": "or", "VUnpackLo8": "unpack_lo8", "VUnpackLo16": "unpack_lo16", "VUnpackLo64": "unpack_lo64", "VPcmpeqB": "pcmpeq_b", "VPaddD": "padd_d", "VPminUB": "pmin_ub", "VPminSW": "pmin_sw", "VAddPD": "add_pd", "VMulPD": "mul_pd", "VSubPD": "sub_pd"}[name],
                 "out": _vval(op.out), "lhs": _vval(op.lhs), "rhs": _vval(op.rhs)}
+    if name in ("VPsllDImm", "VPsraDImm", "VPsrlDImm"):
+        return {"op": {"VPsllDImm": "v_psll_d_imm", "VPsraDImm": "v_psra_d_imm", "VPsrlDImm": "v_psrl_d_imm"}[name],
+                "out": _vval(op.out), "src": _vval(op.src), "imm8": int(op.imm8)}
+    if name == "VPmovmskb":
+        return {"op": "v_pmovmskb", "out": _val(op.out), "src": _vval(op.src)}
+    if name == "VPextrW":
+        return {"op": "v_pextr_w", "out": _val(op.out), "src": _vval(op.src), "imm8": int(op.imm8)}
+    if name == "VF64CmpMask":
+        return {"op": "v_f64_cmp_mask", "out": _vval(op.out), "dst": _vval(op.dst), "src": _vval(op.src), "imm8": int(op.imm8)}
     if name in ("VShuffleLo16", "VShuffle32"):
         return {"op": "v_shuffle_lo16" if name == "VShuffleLo16" else "v_shuffle32",
                 "out": _vval(op.out), "src": _vval(op.src), "imm8": int(op.imm8)}
     if name == "VLoad":
         return {"op": "v_load", "out": _vval(op.out), "addr": _atom(op.addr), "alignment": int(op.alignment)}
+    if name == "VLoadD":
+        return {"op": "v_load_d", "out": _vval(op.out), "addr": _atom(op.addr)}
     if name == "VLoadQ":
         return {"op": "v_load_q", "out": _vval(op.out), "addr": _atom(op.addr)}
+    if name == "VMovSD":
+        return {"op": "v_mov_sd", "out": _vval(op.out), "dst": _vval(op.dst), "src": _vval(op.src)}
+    if name == "VMovSS":
+        return {"op": "v_mov_ss", "out": _vval(op.out), "dst": _vval(op.dst), "src": _vval(op.src)}
+    if name == "VF64Bin":
+        return {"op": "v_f64_bin", "out": _vval(op.out), "fop": op.fop, "lhs": _vval(op.lhs), "rhs": _vval(op.rhs)}
+    if name == "VF64Sqrt":
+        return {"op": "v_f64_sqrt", "out": _vval(op.out), "dst": _vval(op.dst), "src": _vval(op.src)}
+    if name == "VF64Cmp":
+        return {"op": "v_f64_cmp", "zf": _val(op.zf), "pf": _val(op.pf), "cf": _val(op.cf), "lhs": _vval(op.lhs), "rhs": _vval(op.rhs)}
+    if name == "VF64FromInt":
+        return {"op": "v_f64_from_int", "out": _vval(op.out), "dst": _vval(op.dst), "src": _atom(op.src)}
+    if name == "VF64ToInt":
+        return {"op": "v_f64_to_int", "out": _val(op.out), "src": _vval(op.src), "trunc": bool(op.trunc)}
+    if name == "VF32Bin":
+        return {"op": "v_f32_bin", "out": _vval(op.out), "fop": op.fop, "lhs": _vval(op.lhs), "rhs": _vval(op.rhs)}
+    if name == "VF32Sqrt":
+        return {"op": "v_f32_sqrt", "out": _vval(op.out), "dst": _vval(op.dst), "src": _vval(op.src)}
+    if name == "VF32Cmp":
+        return {"op": "v_f32_cmp", "zf": _val(op.zf), "pf": _val(op.pf), "cf": _val(op.cf), "lhs": _vval(op.lhs), "rhs": _vval(op.rhs)}
+    if name == "VF32FromInt":
+        return {"op": "v_f32_from_int", "out": _vval(op.out), "dst": _vval(op.dst), "src": _atom(op.src)}
+    if name == "VF32ToInt":
+        return {"op": "v_f32_to_int", "out": _val(op.out), "src": _vval(op.src), "trunc": bool(op.trunc)}
+    if name == "VF64ToF32":
+        return {"op": "v_f64_to_f32", "out": _vval(op.out), "dst": _vval(op.dst), "src": _vval(op.src)}
+    if name == "VF32ToF64":
+        return {"op": "v_f32_to_f64", "out": _vval(op.out), "dst": _vval(op.dst), "src": _vval(op.src)}
+    if name == "VF64Round":
+        return {"op": "v_f64_round", "out": _vval(op.out), "dst": _vval(op.dst), "src": _vval(op.src), "mode": int(op.mode)}
     if name == "VStoreQ":
         return {"op": "v_store_q", "addr": _atom(op.addr), "src": _vval(op.src)}
     if name == "VStoreD":
@@ -147,6 +188,10 @@ def _term(t):
         return {"op": "dynamic_call", "target": _key(t.target), "continuation": _key(t.continuation), "stack_reg": t.stack_reg}
     if name == "DynamicRet":
         return {"op": "dynamic_ret", "allowed": [_key(k) for k in t.allowed], "stack_reg": t.stack_reg}
+    if name == "IndirectCall":
+        return {"op": "indirect_call", "target": _atom(t.target), "continuation": _key(t.continuation), "stack_reg": t.stack_reg, "allowed": [_key(k) for k in t.allowed]}
+    if name == "IndirectJump":
+        return {"op": "indirect_jump", "target": _atom(t.target), "allowed": [_key(k) for k in t.allowed]}
     if name == "Syscall":
         return {
             "op": "syscall",

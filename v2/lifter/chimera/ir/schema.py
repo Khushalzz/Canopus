@@ -10,7 +10,7 @@ WIDTHS=(8,16,32,64)
 FLAGS=('CF','PF','AF','ZF','SF','OF')
 _COMMON=frozenset(('zero','sign','parity'))
 ALU_FLAGS={'add':_COMMON|{'carry','overflow','aux'},'sub':_COMMON|{'borrow','overflow','aux'},'and':_COMMON,'or':_COMMON,'xor':_COMMON,'mul':frozenset(),'shl':frozenset(),'lshr':frozenset(),'ashr':frozenset()}
-MAX_BLOCKS=100000;MAX_CONTEXT=32;MAX_EFFECTS=256;MAX_MEM=64*1024*1024
+MAX_BLOCKS=250000;MAX_CONTEXT=32;MAX_EFFECTS=256;MAX_MEM=64*1024*1024
 U64_MAX=(1<<64)-1
 NAME=re.compile(r'[A-Za-z][A-Za-z0-9_]{0,31}\Z')
 class InvalidIR(ValueError):pass
@@ -195,6 +195,81 @@ class VUnpackLo8:
     lhs:VValue
     rhs:VValue
 @dataclass(frozen=True,slots=True)
+class VUnpackLo16:
+    out:VValue
+    lhs:VValue
+    rhs:VValue
+@dataclass(frozen=True,slots=True)
+class VUnpackLo64:
+    out:VValue
+    lhs:VValue
+    rhs:VValue
+@dataclass(frozen=True,slots=True)
+class VPcmpeqB:
+    out:VValue
+    lhs:VValue
+    rhs:VValue
+@dataclass(frozen=True,slots=True)
+class VPaddD:
+    out:VValue
+    lhs:VValue
+    rhs:VValue
+@dataclass(frozen=True,slots=True)
+class VPminUB:
+    out:VValue
+    lhs:VValue
+    rhs:VValue
+@dataclass(frozen=True,slots=True)
+class VPminSW:
+    out:VValue
+    lhs:VValue
+    rhs:VValue
+@dataclass(frozen=True,slots=True)
+class VPsllDImm:
+    out:VValue
+    src:VValue
+    imm8:int
+@dataclass(frozen=True,slots=True)
+class VPsraDImm:
+    out:VValue
+    src:VValue
+    imm8:int
+@dataclass(frozen=True,slots=True)
+class VPsrlDImm:
+    out:VValue
+    src:VValue
+    imm8:int
+@dataclass(frozen=True,slots=True)
+class VAddPD:
+    out:VValue
+    lhs:VValue
+    rhs:VValue
+@dataclass(frozen=True,slots=True)
+class VMulPD:
+    out:VValue
+    lhs:VValue
+    rhs:VValue
+@dataclass(frozen=True,slots=True)
+class VSubPD:
+    out:VValue
+    lhs:VValue
+    rhs:VValue
+@dataclass(frozen=True,slots=True)
+class VPextrW:
+    out:Value
+    src:VValue
+    imm8:int
+@dataclass(frozen=True,slots=True)
+class VPmovmskb:
+    out:Value
+    src:VValue
+@dataclass(frozen=True,slots=True)
+class VF64CmpMask:
+    out:VValue
+    dst:VValue
+    src:VValue
+    imm8:int
+@dataclass(frozen=True,slots=True)
 class VShuffleLo16:
     out:VValue
     src:VValue
@@ -226,8 +301,95 @@ class VStore:
     addr:Atom
     src:VValue
     alignment:Literal[1,16]=1
-VECTOR_EFFECTS=(VReadReg,VWriteReg,VConst,VMovD,VExtractD,VMulUDQ,VUnpackLo32,VCmpGt32,VPandN,VXor,VAnd,VOr,VUnpackLo8,VShuffleLo16,VShuffle32,VLoad,VLoadQ,VStoreD,VStoreQ,VStore)
-VectorEffect=VReadReg|VWriteReg|VConst|VMovD|VExtractD|VMulUDQ|VUnpackLo32|VCmpGt32|VPandN|VLoadQ|VStoreQ|VStoreD|VXor|VAnd|VOr|VUnpackLo8|VShuffleLo16|VShuffle32|VLoad|VStore
+@dataclass(frozen=True,slots=True)
+class VLoadD:
+    out:VValue
+    addr:Atom
+@dataclass(frozen=True,slots=True)
+class VMovSD:
+    out:VValue
+    dst:VValue
+    src:VValue
+@dataclass(frozen=True,slots=True)
+class VMovSS:
+    out:VValue
+    dst:VValue
+    src:VValue
+@dataclass(frozen=True,slots=True)
+class VF64Bin:
+    out:VValue
+    fop:str
+    lhs:VValue
+    rhs:VValue
+@dataclass(frozen=True,slots=True)
+class VF64Sqrt:
+    out:VValue
+    dst:VValue
+    src:VValue
+@dataclass(frozen=True,slots=True)
+class VF64Cmp:
+    zf:Value
+    pf:Value
+    cf:Value
+    lhs:VValue
+    rhs:VValue
+@dataclass(frozen=True,slots=True)
+class VF64FromInt:
+    out:VValue
+    dst:VValue
+    src:Atom
+@dataclass(frozen=True,slots=True)
+class VF64ToInt:
+    out:Value
+    src:VValue
+    trunc:bool
+@dataclass(frozen=True,slots=True)
+class VF32Bin:
+    out:VValue
+    fop:str
+    lhs:VValue
+    rhs:VValue
+@dataclass(frozen=True,slots=True)
+class VF32Sqrt:
+    out:VValue
+    dst:VValue
+    src:VValue
+@dataclass(frozen=True,slots=True)
+class VF32Cmp:
+    zf:Value
+    pf:Value
+    cf:Value
+    lhs:VValue
+    rhs:VValue
+@dataclass(frozen=True,slots=True)
+class VF32FromInt:
+    out:VValue
+    dst:VValue
+    src:Atom
+@dataclass(frozen=True,slots=True)
+class VF32ToInt:
+    out:Value
+    src:VValue
+    trunc:bool
+@dataclass(frozen=True,slots=True)
+class VF64ToF32:
+    out:VValue
+    dst:VValue
+    src:VValue
+@dataclass(frozen=True,slots=True)
+class VF32ToF64:
+    out:VValue
+    dst:VValue
+    src:VValue
+@dataclass(frozen=True,slots=True)
+class VF64Round:
+    out:VValue
+    dst:VValue
+    src:VValue
+    mode:int
+FP_BIN_OPS=frozenset(('add','sub','mul','div','min','max'))
+VECTOR_EFFECTS=(VReadReg,VWriteReg,VConst,VMovD,VExtractD,VMulUDQ,VUnpackLo32,VCmpGt32,VPandN,VXor,VAnd,VOr,VUnpackLo8,VUnpackLo16,VUnpackLo64,VPcmpeqB,VPaddD,VPminUB,VPminSW,VPsllDImm,VPsraDImm,VPsrlDImm,VAddPD,VMulPD,VSubPD,VPextrW,VPmovmskb,VF64CmpMask,VShuffleLo16,VShuffle32,VLoad,VLoadD,VLoadQ,VMovSD,VMovSS,VF64Bin,VF64Sqrt,VF64Cmp,VF64FromInt,VF64ToInt,VF32Bin,VF32Sqrt,VF32Cmp,VF32FromInt,VF32ToInt,VF64ToF32,VF32ToF64,VF64Round,VStoreD,VStoreQ,VStore)
+VectorEffect=VReadReg|VWriteReg|VConst|VMovD|VExtractD|VMulUDQ|VUnpackLo32|VCmpGt32|VPandN|VLoadD|VLoadQ|VMovSD|VMovSS|VF64Bin|VF64Sqrt|VF64Cmp|VF64FromInt|VF64ToInt|VF32Bin|VF32Sqrt|VF32Cmp|VF32FromInt|VF32ToInt|VF64ToF32|VF32ToF64|VF64Round|VStoreQ|VStoreD|VXor|VAnd|VOr|VUnpackLo8|VUnpackLo16|VUnpackLo64|VPcmpeqB|VPaddD|VPminUB|VPminSW|VPsllDImm|VPsraDImm|VPsrlDImm|VAddPD|VMulPD|VSubPD|VPextrW|VPmovmskb|VF64CmpMask|VShuffleLo16|VShuffle32|VLoad|VStore
 # 80-bit x87 extended operations over (se:16, m:64) pairs; outs then ins.
 F80_SIGNATURES={
  'add':((16,64,8),(16,64,16,64,8)),'sub':((16,64,8),(16,64,16,64,8)),'mul':((16,64,8),(16,64,16,64,8)),'div':((16,64,8),(16,64,16,64,8)),
@@ -282,8 +444,18 @@ class DynamicRet:
     allowed:tuple[Key,...]
     stack_reg:str
 @dataclass(frozen=True,slots=True)
+class IndirectCall:
+    target:Atom
+    continuation:Key
+    stack_reg:str
+    allowed:tuple[Key,...]=()
+@dataclass(frozen=True,slots=True)
+class IndirectJump:
+    target:Atom
+    allowed:tuple[Key,...]=()
+@dataclass(frozen=True,slots=True)
 class Syscall:
-    service:Literal['write','read','arch_prctl','set_tid_address','mmap_anon','munmap','poll_stdio','open_denied','ioctl_nontty','writev_stdio','sched_getaffinity','futex_wait_private','lseek','open_permitted','close','readv','fstat','fadvise_nop']
+    service:Literal['write','read','arch_prctl','set_tid_address','mmap_anon','munmap','poll_stdio','open_denied','open','openat','ioctl_nontty','writev_stdio','sched_getaffinity','futex_wait_private','futex_wake_private','lseek','open_permitted','close','readv','fstat','fadvise_nop','brk','rt_sigaction','rt_sigprocmask','clock_gettime','getpid']
     args:tuple[Atom,...]
     result_reg:str
     next:Key
@@ -303,7 +475,7 @@ class UnimplementedTrap:
     kind:Literal['instruction','service']
     pc:int
     text:str
-Term=Goto|Branch|Call|Ret|LinkCall|LinkRet|DynamicCall|DynamicRet|Syscall|Exit|GuestTrap|UnimplementedTrap
+Term=Goto|Branch|Call|Ret|LinkCall|LinkRet|DynamicCall|DynamicRet|IndirectCall|IndirectJump|Syscall|Exit|GuestTrap|UnimplementedTrap
 @dataclass(frozen=True,slots=True)
 class Block:
     key:Key
@@ -388,7 +560,7 @@ def validate(p:Program)->None:
     for b in p.blocks:
         need(type(b) is Block and key_ok(b.key) and b.key not in keys,'invalid/duplicate block key');keys.add(b.key)
     need(key_ok(p.entry) and p.entry in keys and p.entry.context==(),'invalid entry')
-    dynamic=any(type(b.terminator) in (DynamicCall,DynamicRet) for b in p.blocks)
+    dynamic=any(type(b.terminator) in (DynamicCall,DynamicRet,IndirectCall,IndirectJump) for b in p.blocks)
     if dynamic:need(all(b.key.context==() and type(b.terminator) not in (Call,Ret,LinkCall,LinkRet) for b in p.blocks),"mixed dynamic and static call policies")
     for b in p.blocks:
         vals={};vvals=set()
@@ -461,11 +633,19 @@ def validate(p:Program)->None:
                 need(type(op.data) is bytes and len(op.data)==16,'v128 constant requires exactly 16 bytes');vdefine(op.out)
             elif type(op) is VMovD:atom(op.src);need(op.src.ty==32 or (p.linux_runtime and op.src.ty==64),"invalid MOVD/Q source");vdefine(op.out)
             elif type(op) is VExtractD:vatom(op.src);define(op.out);need(op.out.ty==32 or (p.linux_runtime and op.out.ty==64),"invalid MOVD/Q destination")
-            elif type(op) in (VMulUDQ,VUnpackLo32,VCmpGt32,VPandN,VUnpackLo8,VXor,VAnd,VOr):vatom(op.lhs);vatom(op.rhs);vdefine(op.out)
-            elif type(op) in (VShuffleLo16,VShuffle32):
+            elif type(op) in (VMulUDQ,VUnpackLo32,VCmpGt32,VPandN,VUnpackLo8,VUnpackLo16,VUnpackLo64,VPcmpeqB,VPaddD,VPminUB,VPminSW,VAddPD,VMulPD,VSubPD,VXor,VAnd,VOr):vatom(op.lhs);vatom(op.rhs);vdefine(op.out)
+            elif isinstance(op,(VPmovmskb,VPextrW)):vatom(op.src);define(op.out)
+            elif isinstance(op,VF64CmpMask):vatom(op.dst);vatom(op.src);vdefine(op.out)
+            elif type(op) in (VShuffleLo16,VShuffle32,VPsllDImm,VPsraDImm,VPsrlDImm):
                 vatom(op.src);need(uint(op.imm8,8),'vector shuffle requires literal imm8');vdefine(op.out)
             elif type(op) is VLoad:atom(op.addr,64);valign(op.alignment);vdefine(op.out)
-            elif type(op) is VLoadQ:atom(op.addr,64);vdefine(op.out)
+            elif type(op) in (VLoadQ,VLoadD):atom(op.addr,64);vdefine(op.out)
+            elif type(op) in (VMovSD,VMovSS,VF64Sqrt,VF32Sqrt,VF64ToF32,VF32ToF64):vatom(op.dst);vatom(op.src);vdefine(op.out)
+            elif type(op) in (VF64Bin,VF32Bin):need(op.fop in FP_BIN_OPS,'invalid scalar FP op');vatom(op.lhs);vatom(op.rhs);vdefine(op.out)
+            elif type(op) in (VF64Cmp,VF32Cmp):vatom(op.lhs);vatom(op.rhs);define(op.zf,'bool');define(op.pf,'bool');define(op.cf,'bool')
+            elif type(op) in (VF64FromInt,VF32FromInt):vatom(op.dst);need(atom(op.src) in (32,64),'invalid FP int source');vdefine(op.out)
+            elif type(op) in (VF64ToInt,VF32ToInt):vatom(op.src);need(op.out.ty in (32,64) and type(op.trunc) is bool,'invalid FP int dest');define(op.out)
+            elif type(op) is VF64Round:vatom(op.dst);vatom(op.src);need(type(op.mode) is int and 0<=op.mode<=3,'invalid round mode');vdefine(op.out)
             elif type(op) is VStoreQ:atom(op.addr,64);vatom(op.src)
             elif type(op) is VStoreD:atom(op.addr,64);vatom(op.src)
             elif type(op) is VStore:atom(op.addr,64);vatom(op.src);valign(op.alignment)
@@ -488,9 +668,15 @@ def validate(p:Program)->None:
         elif type(t) is DynamicRet:
             stack_reg(t.stack_reg);need(type(t.allowed) is tuple and 1<=len(t.allowed)<=MAX_BLOCKS and len(set(t.allowed))==len(t.allowed),'invalid dynamic return sites')
             for target in t.allowed:edge(target,())
+        elif type(t) is IndirectCall:
+            atom(t.target,64);stack_reg(t.stack_reg);edge(t.continuation,())
+            for target in t.allowed:edge(target,())
+        elif type(t) is IndirectJump:
+            atom(t.target,64)
+            for target in t.allowed:edge(target,())
         elif type(t) is Syscall:
             services={'write':3,'read':3}
-            if p.linux_runtime:services.update(arch_prctl=2,set_tid_address=1,mmap_anon=6,munmap=2,poll_stdio=3,open_denied=3,ioctl_nontty=3,writev_stdio=3,sched_getaffinity=3,futex_wait_private=3,futex_wake_private=3,lseek=3,open_permitted=3,close=1,readv=3,fstat=2,fadvise_nop=4)
+            if p.linux_runtime:services.update(arch_prctl=2,set_tid_address=1,mmap_anon=6,munmap=2,poll_stdio=3,open_denied=3,open=3,openat=4,ioctl_nontty=3,writev_stdio=3,sched_getaffinity=3,futex_wait_private=3,futex_wake_private=3,lseek=3,open_permitted=3,close=1,readv=3,fstat=2,fadvise_nop=4,brk=1,rt_sigaction=4,rt_sigprocmask=4,clock_gettime=2,getpid=0)
             need(type(t.service) is str and t.service in services and type(t.args) is tuple and len(t.args)==services[t.service] and regs.get(t.result_reg)==64,'unsupported syscall')
             if t.service=='open_permitted':need(bool(p.permitted_dirs),'open_permitted requires permitted directories')
             for a in t.args:atom(a,64)

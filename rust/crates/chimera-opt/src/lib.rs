@@ -178,6 +178,9 @@ fn fold_constants_in_block(block: &mut Block, stats: &mut OptStats) {
         Terminator::Exit { status } => {
             substitute_atom(status, &consts);
         }
+        Terminator::IndirectCall { target, .. } | Terminator::IndirectJump { target, .. } => {
+            substitute_atom(target, &consts);
+        }
         Terminator::Syscall { args, set_regs, .. } => {
             for a in args {
                 substitute_atom(a, &consts);
@@ -234,6 +237,9 @@ fn eliminate_dead_ssa_effects(block: &mut Block, stats: &mut OptStats) {
     match &block.terminator {
         Terminator::Branch { cond, .. } => collect_atom_uses(cond, &mut used),
         Terminator::Exit { status } => collect_atom_uses(status, &mut used),
+        Terminator::IndirectCall { target, .. } | Terminator::IndirectJump { target, .. } => {
+            collect_atom_uses(target, &mut used)
+        }
         Terminator::Syscall { args, set_regs, .. } => {
             for a in args {
                 collect_atom_uses(a, &mut used);
@@ -382,6 +388,37 @@ fn prune_unreachable_blocks(program: &mut Program, stats: &mut OptStats) {
             Terminator::DynamicRet { allowed, .. } => {
                 for t in allowed {
                     push(t);
+                }
+            }
+            Terminator::IndirectCall {
+                continuation,
+                allowed,
+                ..
+            } => {
+                push(continuation);
+                if allowed.is_empty() {
+                    for b in &program.blocks {
+                        if b.key.context.is_empty() {
+                            push(&b.key);
+                        }
+                    }
+                } else {
+                    for t in allowed {
+                        push(t);
+                    }
+                }
+            }
+            Terminator::IndirectJump { allowed, .. } => {
+                if allowed.is_empty() {
+                    for b in &program.blocks {
+                        if b.key.context.is_empty() {
+                            push(&b.key);
+                        }
+                    }
+                } else {
+                    for t in allowed {
+                        push(t);
+                    }
                 }
             }
             Terminator::Syscall { next, .. } => push(next),

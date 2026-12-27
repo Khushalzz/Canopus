@@ -225,6 +225,43 @@ pub fn evaluate(program: &Program, options: &EvalOptions) -> Result<EvalResult, 
                         .cloned()
                         .ok_or(Fault::DynamicReturnMismatch)?;
                 }
+                Terminator::IndirectCall {
+                    target,
+                    continuation,
+                    stack_reg,
+                    allowed,
+                } => {
+                    if state.shadow.len() >= 1024 {
+                        return Err(Fault::DynamicDepth);
+                    }
+                    let dst_pc = atom(target, &frame)?;
+                    let dst_key = Key {
+                        pc: dst_pc,
+                        context: Vec::new(),
+                    };
+                    if (!allowed.is_empty() && !allowed.contains(&dst_key))
+                        || !blocks.contains_key(&dst_key)
+                    {
+                        return Err(Fault::DynamicReturnMismatch);
+                    }
+                    state.push64(stack_reg, continuation.pc, key.pc)?;
+                    let sp = state.read_reg(stack_reg, 0, 64)?;
+                    state.shadow.push((continuation.pc, sp));
+                    key = dst_key;
+                }
+                Terminator::IndirectJump { target, allowed } => {
+                    let dst_pc = atom(target, &frame)?;
+                    let dst_key = Key {
+                        pc: dst_pc,
+                        context: Vec::new(),
+                    };
+                    if (!allowed.is_empty() && !allowed.contains(&dst_key))
+                        || !blocks.contains_key(&dst_key)
+                    {
+                        return Err(Fault::DynamicReturnMismatch);
+                    }
+                    key = dst_key;
+                }
                 Terminator::Exit { status } => {
                     let v = atom(status, &frame)?;
                     return Ok((v & 0xff) as u8);
@@ -716,6 +753,164 @@ fn apply_effect(
                 arr[2 * i] = a[i];
                 arr[2 * i + 1] = b[i];
             }
+            frame.vtemps.insert(v.id, arr);
+        }
+        Effect::VUnpackLo16 { out: v, lhs, rhs } => {
+            let (a, b) = (vatom(lhs, frame)?, vatom(rhs, frame)?);
+            let mut arr = [0u8; 16];
+            for i in 0..4 {
+                arr[4 * i..4 * i + 2].copy_from_slice(&a[2 * i..2 * i + 2]);
+                arr[4 * i + 2..4 * i + 4].copy_from_slice(&b[2 * i..2 * i + 2]);
+            }
+            frame.vtemps.insert(v.id, arr);
+        }
+        Effect::VUnpackLo64 { out: v, lhs, rhs } => {
+            let (a, b) = (vatom(lhs, frame)?, vatom(rhs, frame)?);
+            let mut arr = [0u8; 16];
+            arr[0..8].copy_from_slice(&a[0..8]);
+            arr[8..16].copy_from_slice(&b[0..8]);
+            frame.vtemps.insert(v.id, arr);
+        }
+        Effect::VPcmpeqB { out: v, lhs, rhs } => {
+            let (a, b) = (vatom(lhs, frame)?, vatom(rhs, frame)?);
+            let mut arr = [0u8; 16];
+            for i in 0..16 {
+                arr[i] = if a[i] == b[i] { 0xff } else { 0x00 };
+            }
+            frame.vtemps.insert(v.id, arr);
+        }
+        Effect::VPaddD { out: v, lhs, rhs } => {
+            let (a, b) = (vatom(lhs, frame)?, vatom(rhs, frame)?);
+            let mut arr = [0u8; 16];
+            for i in 0..4 {
+                let x = u32::from_le_bytes(a[4 * i..4 * i + 4].try_into().unwrap());
+                let y = u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
+                arr[4 * i..4 * i + 4].copy_from_slice(&x.wrapping_add(y).to_le_bytes());
+            }
+            frame.vtemps.insert(v.id, arr);
+        }
+        Effect::VPminUB { out: v, lhs, rhs } => {
+            let (a, b) = (vatom(lhs, frame)?, vatom(rhs, frame)?);
+            let mut arr = [0u8; 16];
+            for i in 0..16 {
+                arr[i] = a[i].min(b[i]);
+            }
+            frame.vtemps.insert(v.id, arr);
+        }
+        Effect::VPminSW { out: v, lhs, rhs } => {
+            let (a, b) = (vatom(lhs, frame)?, vatom(rhs, frame)?);
+            let mut arr = [0u8; 16];
+            for i in 0..8 {
+                let x = i16::from_le_bytes(a[2 * i..2 * i + 2].try_into().unwrap());
+                let y = i16::from_le_bytes(b[2 * i..2 * i + 2].try_into().unwrap());
+                arr[2 * i..2 * i + 2].copy_from_slice(&x.min(y).to_le_bytes());
+            }
+            frame.vtemps.insert(v.id, arr);
+        }
+        Effect::VPsllDImm { out: v, src, imm8 } => {
+            let a = vatom(src, frame)?;
+            let mut arr = [0u8; 16];
+            if *imm8 < 32 {
+                for i in 0..4 {
+                    let x = u32::from_le_bytes(a[4 * i..4 * i + 4].try_into().unwrap());
+                    arr[4 * i..4 * i + 4].copy_from_slice(&(x << imm8).to_le_bytes());
+                }
+            }
+            frame.vtemps.insert(v.id, arr);
+        }
+        Effect::VPsraDImm { out: v, src, imm8 } => {
+            let a = vatom(src, frame)?;
+            let mut arr = [0u8; 16];
+            let sh = (*imm8).min(31);
+            for i in 0..4 {
+                let x = i32::from_le_bytes(a[4 * i..4 * i + 4].try_into().unwrap());
+                arr[4 * i..4 * i + 4].copy_from_slice(&(x >> sh).to_le_bytes());
+            }
+            frame.vtemps.insert(v.id, arr);
+        }
+        Effect::VPsrlDImm { out: v, src, imm8 } => {
+            let a = vatom(src, frame)?;
+            let mut arr = [0u8; 16];
+            if *imm8 < 32 {
+                for i in 0..4 {
+                    let x = u32::from_le_bytes(a[4 * i..4 * i + 4].try_into().unwrap());
+                    arr[4 * i..4 * i + 4].copy_from_slice(&(x >> imm8).to_le_bytes());
+                }
+            }
+            frame.vtemps.insert(v.id, arr);
+        }
+        Effect::VAddPD { out: v, lhs, rhs } => {
+            let (a, b) = (vatom(lhs, frame)?, vatom(rhs, frame)?);
+            let mut arr = [0u8; 16];
+            for i in 0..2 {
+                let x = f64::from_le_bytes(a[8 * i..8 * i + 8].try_into().unwrap());
+                let y = f64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap());
+                arr[8 * i..8 * i + 8].copy_from_slice(&(x + y).to_le_bytes());
+            }
+            frame.vtemps.insert(v.id, arr);
+        }
+        Effect::VMulPD { out: v, lhs, rhs } => {
+            let (a, b) = (vatom(lhs, frame)?, vatom(rhs, frame)?);
+            let mut arr = [0u8; 16];
+            for i in 0..2 {
+                let x = f64::from_le_bytes(a[8 * i..8 * i + 8].try_into().unwrap());
+                let y = f64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap());
+                arr[8 * i..8 * i + 8].copy_from_slice(&(x * y).to_le_bytes());
+            }
+            frame.vtemps.insert(v.id, arr);
+        }
+        Effect::VSubPD { out: v, lhs, rhs } => {
+            let (a, b) = (vatom(lhs, frame)?, vatom(rhs, frame)?);
+            let mut arr = [0u8; 16];
+            for i in 0..2 {
+                let x = f64::from_le_bytes(a[8 * i..8 * i + 8].try_into().unwrap());
+                let y = f64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap());
+                arr[8 * i..8 * i + 8].copy_from_slice(&(x - y).to_le_bytes());
+            }
+            frame.vtemps.insert(v.id, arr);
+        }
+        Effect::VPextrW { out, src, imm8 } => {
+            let a = vatom(src, frame)?;
+            let lane = usize::from(imm8 & 7);
+            let val = u64::from(u16::from_le_bytes([a[2 * lane], a[2 * lane + 1]]));
+            let width = bits_of(out.ty)?;
+            frame.temps.insert(out.id, val & mask(width));
+        }
+        Effect::VPmovmskb { out, src } => {
+            let a = vatom(src, frame)?;
+            let mut bits = 0u64;
+            for (i, byte) in a.iter().enumerate() {
+                if (byte & 0x80) != 0 {
+                    bits |= 1u64 << i;
+                }
+            }
+            let width = bits_of(out.ty)?;
+            frame.temps.insert(out.id, bits & mask(width));
+        }
+        Effect::VF64CmpMask {
+            out: v,
+            dst,
+            src,
+            imm8,
+        } => {
+            let (da, sa) = (vatom(dst, frame)?, vatom(src, frame)?);
+            let a = f64::from_le_bytes(da[0..8].try_into().unwrap());
+            let b = f64::from_le_bytes(sa[0..8].try_into().unwrap());
+            let cond = match imm8 & 7 {
+                0 => a == b,
+                1 => a < b,
+                2 => a <= b,
+                3 => a.is_nan() || b.is_nan(),
+                4 => a != b,
+                5 => !matches!(a.partial_cmp(&b), Some(std::cmp::Ordering::Less)),
+                6 => !matches!(
+                    a.partial_cmp(&b),
+                    Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+                ),
+                _ => !a.is_nan() && !b.is_nan(),
+            };
+            let mut arr = da;
+            arr[0..8].copy_from_slice(&(if cond { u64::MAX } else { 0u64 }).to_le_bytes());
             frame.vtemps.insert(v.id, arr);
         }
         Effect::VShuffleLo16 { out: v, src, imm8 } => {

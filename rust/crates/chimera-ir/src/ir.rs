@@ -392,6 +392,110 @@ pub enum Effect {
         /// Right operand.
         rhs: VValue,
     },
+    /// Interleave low 16-bit words of two vectors (`punpcklwd`).
+    #[serde(rename = "v_unpack_lo16")]
+    VUnpackLo16 {
+        /// Result value.
+        out: VValue,
+        /// Left operand.
+        lhs: VValue,
+        /// Right operand.
+        rhs: VValue,
+    },
+    /// Interleave low 64-bit quadwords of two vectors (`punpcklqdq` / `unpcklpd`).
+    #[serde(rename = "v_unpack_lo64")]
+    VUnpackLo64 {
+        /// Result value.
+        out: VValue,
+        /// Left operand.
+        lhs: VValue,
+        /// Right operand.
+        rhs: VValue,
+    },
+    /// Packed 8-bit byte equality comparison (`pcmpeqb`).
+    #[serde(rename = "v_pcmpeq_b")]
+    VPcmpeqB {
+        /// Result value.
+        out: VValue,
+        /// Left operand.
+        lhs: VValue,
+        /// Right operand.
+        rhs: VValue,
+    },
+    /// Packed 32-bit integer addition (`paddd`).
+    #[serde(rename = "v_padd_d")]
+    VPaddD {
+        out: VValue,
+        lhs: VValue,
+        rhs: VValue,
+    },
+    /// Packed unsigned 8-bit minimum (`pminub`).
+    #[serde(rename = "v_pmin_ub")]
+    VPminUB {
+        out: VValue,
+        lhs: VValue,
+        rhs: VValue,
+    },
+    /// Packed signed 16-bit minimum (`pminsw`).
+    #[serde(rename = "v_pmin_sw")]
+    VPminSW {
+        out: VValue,
+        lhs: VValue,
+        rhs: VValue,
+    },
+    /// Packed 32-bit logical left shift by immediate (`pslld xmm, imm8`).
+    #[serde(rename = "v_psll_d_imm")]
+    VPsllDImm { out: VValue, src: VValue, imm8: u8 },
+    /// Packed 32-bit arithmetic right shift by immediate (`psrad xmm, imm8`).
+    #[serde(rename = "v_psra_d_imm")]
+    VPsraDImm { out: VValue, src: VValue, imm8: u8 },
+    /// Packed 32-bit logical right shift by immediate (`psrld xmm, imm8`).
+    #[serde(rename = "v_psrl_d_imm")]
+    VPsrlDImm { out: VValue, src: VValue, imm8: u8 },
+    /// Packed 2x f64 addition (`addpd`).
+    #[serde(rename = "v_add_pd")]
+    VAddPD {
+        out: VValue,
+        lhs: VValue,
+        rhs: VValue,
+    },
+    /// Packed 2x f64 multiplication (`mulpd`).
+    #[serde(rename = "v_mul_pd")]
+    VMulPD {
+        out: VValue,
+        lhs: VValue,
+        rhs: VValue,
+    },
+    /// Packed 2x f64 subtraction (`subpd`).
+    #[serde(rename = "v_sub_pd")]
+    VSubPD {
+        out: VValue,
+        lhs: VValue,
+        rhs: VValue,
+    },
+    /// Extract 16-bit word lane zero-extended to GPR (`pextrw r32/r64, xmm, imm8`).
+    #[serde(rename = "v_pextr_w")]
+    VPextrW { out: Value, src: VValue, imm8: u8 },
+    /// Extract MSB of each of 16 bytes into a 16-bit scalar mask (`pmovmskb`).
+    #[serde(rename = "v_pmovmskb")]
+    VPmovmskb {
+        /// Scalar result value (32-bit or 64-bit, zero-extended).
+        out: Value,
+        /// Source vector.
+        src: VValue,
+    },
+    /// Scalar f64 predicate comparison mask (`cmpsd` / `cmpeqsd` / `cmpltsd` / `cmpneqsd`).
+    #[serde(rename = "v_f64_cmp_mask")]
+    VF64CmpMask {
+        /// Result vector (low 64 bits all-1s or all-0s, high 64 bits from dst).
+        out: VValue,
+        /// Destination vector (provides lhs f64 and upper 64 bits).
+        dst: VValue,
+        /// Source vector (provides rhs f64).
+        src: VValue,
+        /// SSE2 comparison predicate imm8 (0..=7).
+        imm8: u8,
+    },
     /// Shuffle low four 16-bit lanes by imm8.
     VShuffleLo16 {
         /// Result value.
@@ -425,18 +529,21 @@ pub enum Effect {
     /// Low 64-bit vector lane load (zeros upper 64 bits).
     VLoadQ { out: VValue, addr: Atom },
     /// Copy low 64-bit scalar from `src` into `dst`, preserving upper 64 bits of `dst`.
+    #[serde(rename = "v_mov_sd", alias = "v_mov_s_d")]
     VMovSD {
         out: VValue,
         dst: VValue,
         src: VValue,
     },
     /// Copy low 32-bit scalar from `src` into `dst`, preserving upper 96 bits of `dst`.
+    #[serde(rename = "v_mov_ss", alias = "v_mov_s_s")]
     VMovSS {
         out: VValue,
         dst: VValue,
         src: VValue,
     },
     /// Scalar IEEE-754 f64 binary op (`add|sub|mul|div|min|max`), preserving upper 64 bits of `lhs`.
+    #[serde(rename = "v_f64_bin")]
     VF64Bin {
         out: VValue,
         #[serde(rename = "fop")]
@@ -445,12 +552,14 @@ pub enum Effect {
         rhs: VValue,
     },
     /// Scalar IEEE-754 f64 square root (`sqrtsd`), preserving upper 64 bits of `dst`.
+    #[serde(rename = "v_f64_sqrt")]
     VF64Sqrt {
         out: VValue,
         dst: VValue,
         src: VValue,
     },
     /// Scalar IEEE-754 f64 unordered/ordered compare (`ucomisd`/`comisd`) producing x86 ZF, PF, CF.
+    #[serde(rename = "v_f64_cmp")]
     VF64Cmp {
         zf: Value,
         pf: Value,
@@ -459,14 +568,17 @@ pub enum Effect {
         rhs: VValue,
     },
     /// Signed 32- or 64-bit integer to scalar IEEE-754 f64 (`cvtsi2sd`), preserving upper 64 bits of `dst`.
+    #[serde(rename = "v_f64_from_int")]
     VF64FromInt { out: VValue, dst: VValue, src: Atom },
     /// Scalar IEEE-754 f64 to signed 32- or 64-bit integer (`cvttsd2si` if `trunc`, else `cvtsd2si`).
+    #[serde(rename = "v_f64_to_int")]
     VF64ToInt {
         out: Value,
         src: VValue,
         trunc: bool,
     },
     /// Scalar IEEE-754 f32 binary op (`add|sub|mul|div|min|max`), preserving upper 96 bits of `lhs`.
+    #[serde(rename = "v_f32_bin")]
     VF32Bin {
         out: VValue,
         #[serde(rename = "fop")]
@@ -475,12 +587,14 @@ pub enum Effect {
         rhs: VValue,
     },
     /// Scalar IEEE-754 f32 square root (`sqrtss`), preserving upper 96 bits of `dst`.
+    #[serde(rename = "v_f32_sqrt")]
     VF32Sqrt {
         out: VValue,
         dst: VValue,
         src: VValue,
     },
     /// Scalar IEEE-754 f32 compare (`ucomiss`/`comiss`) producing x86 ZF, PF, CF.
+    #[serde(rename = "v_f32_cmp")]
     VF32Cmp {
         zf: Value,
         pf: Value,
@@ -489,26 +603,31 @@ pub enum Effect {
         rhs: VValue,
     },
     /// Signed 32- or 64-bit integer to scalar IEEE-754 f32 (`cvtsi2ss`), preserving upper 96 bits of `dst`.
+    #[serde(rename = "v_f32_from_int")]
     VF32FromInt { out: VValue, dst: VValue, src: Atom },
     /// Scalar IEEE-754 f32 to signed 32- or 64-bit integer (`cvttss2si` if `trunc`, else `cvtss2si`).
+    #[serde(rename = "v_f32_to_int")]
     VF32ToInt {
         out: Value,
         src: VValue,
         trunc: bool,
     },
     /// Scalar IEEE-754 f64 to f32 (`cvtsd2ss`), preserving upper 96 bits of `dst`.
+    #[serde(rename = "v_f64_to_f32")]
     VF64ToF32 {
         out: VValue,
         dst: VValue,
         src: VValue,
     },
     /// Scalar IEEE-754 f32 to f64 (`cvtss2sd`), preserving upper 64 bits of `dst`.
+    #[serde(rename = "v_f32_to_f64")]
     VF32ToF64 {
         out: VValue,
         dst: VValue,
         src: VValue,
     },
     /// Scalar IEEE-754 f64 round (`roundsd`: 0=nearest, 1=floor, 2=ceil, 3=trunc), preserving upper 64 bits of `dst`.
+    #[serde(rename = "v_f64_round")]
     VF64Round {
         out: VValue,
         dst: VValue,
@@ -639,6 +758,26 @@ pub enum Terminator {
         allowed: Vec<Key>,
         /// Stack-pointer register.
         stack_reg: String,
+    },
+    /// Runtime-checked indirect call via sorted admitted target table.
+    IndirectCall {
+        /// Runtime 64-bit guest target PC atom.
+        target: Atom,
+        /// Continuation block key pushed to guest and shadow stacks.
+        continuation: Key,
+        /// Stack-pointer register.
+        stack_reg: String,
+        /// Optional restricted allowed target keys (empty => any admitted guest block).
+        #[serde(default)]
+        allowed: Vec<Key>,
+    },
+    /// Runtime-checked indirect jump (e.g. jump tables, longjmp) via sorted admitted target table.
+    IndirectJump {
+        /// Runtime 64-bit guest target PC atom.
+        target: Atom,
+        /// Optional restricted allowed target keys (empty => any admitted guest block).
+        #[serde(default)]
+        allowed: Vec<Key>,
     },
     /// Modeled Linux service call.
     Syscall {

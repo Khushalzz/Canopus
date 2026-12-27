@@ -6,7 +6,9 @@ pub fn arity(service: &str) -> Option<usize> {
         "set_tid_address" | "close" | "brk" => Some(1),
         "arch_prctl" | "munmap" | "fstat" | "clock_gettime" => Some(2),
         "sched_getaffinity" | "writev_stdio" | "poll_stdio" | "open_denied" | "open"
-        | "ioctl_nontty" | "futex_wait_private" | "futex_wake_private" | "lseek" => Some(3),
+        | "ioctl_nontty" | "futex_wait_private" | "futex_wake_private" | "lseek" | "readv" => {
+            Some(3)
+        }
         "openat" | "rt_sigaction" | "rt_sigprocmask" => Some(4),
         "mmap_anon" => Some(6),
         _ => None,
@@ -323,6 +325,109 @@ ret
 mov x0, #-22
 ret
 .writev_empty:
+mov x0, #0
+ret
+.service_readv:
+// Bounded guest readv over stdin (fd 0) or checked --allow-dir guest fds (3..=18).
+cbz x0, .readv_fd_ready
+cmp x0, #3
+b.lo .readv_bad_fd
+cmp x0, #18
+b.hi .readv_bad_fd
+sub x4, x0, #3
+adrp x5, .guest_fds
+add x5, x5, :lo12:.guest_fds
+ldr w0, [x5, x4, lsl #2]
+cbz w0, .readv_bad_fd
+sub x0, x0, #1
+.readv_fd_ready:
+cmp x2, #16
+b.hi .readv_bad_count
+cbz x2, .readv_empty
+sub sp, sp, #272
+str x30, [sp, #256]
+mov x12, x0
+mov x13, x1
+lsl x14, x2, #4
+mov x0, x13
+mov x1, x14
+bl .map_probe_read
+cbz x0, .readv_fault
+mov x0, x13
+mov x1, x14
+bl .map_read
+mov x13, x0
+mov x15, #0
+mov x16, #0
+.readv_sum:
+ldr x1, [x13, #8]
+adds x15, x15, x1
+b.cs .readv_invalid
+cmp x15, #0x400000
+b.hi .readv_invalid
+add x13, x13, #16
+add x16, x16, #16
+cmp x16, x14
+b.lo .readv_sum
+sub x13, x13, x14
+mov x16, #0
+.readv_probe:
+add x3, x13, x16
+ldp x0, x1, [x3]
+cbnz x1, .readv_probe_nonempty
+mov x0, #0
+b .readv_save
+.readv_probe_nonempty:
+bl .map_probe_write
+cbz x0, .readv_fault
+.readv_save:
+add x3, sp, x16
+stp x0, x1, [x3]
+add x16, x16, #16
+cmp x16, x14
+b.lo .readv_probe
+mov x0, x12
+mov x1, sp
+lsr x2, x14, #4
+mov x8, #65
+svc #0
+cmp x0, #0
+b.le .readv_return
+mov x17, x0
+mov x15, x0
+mov x16, #0
+.readv_mark:
+cbz x15, .readv_mark_done
+add x3, x13, x16
+ldp x0, x1, [x3]
+cbz x1, .readv_mark_next
+cmp x1, x15
+csel x1, x1, x15, lo
+sub x15, x15, x1
+bl .map_write
+.readv_mark_next:
+add x16, x16, #16
+cmp x16, x14
+b.lo .readv_mark
+.readv_mark_done:
+mov x0, x17
+b .readv_return
+.readv_fault:
+mov x0, #-14
+b .readv_return
+.readv_invalid:
+mov x0, #-22
+.readv_return:
+ldr x30, [sp, #256]
+add sp, sp, #272
+ret
+.readv_bad_fd:
+mov x0, #-9
+ret
+.readv_bad_count:
+mov x0, #-22
+ret
+.readv_empty:
 mov x0, #0
 ret
 .service_poll_stdio:

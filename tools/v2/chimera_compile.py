@@ -352,7 +352,14 @@ def compile_binary(
                 call_mode="dynamic" if dynamic_calls else "static",
             )
             # Read-only host directories are a translation-time capability of the output binary.
-            program = dataclasses.replace(program, permitted_dirs=tuple(permitted_dirs))
+            from chimera.ir import schema as _ir
+            blocks = tuple(
+                dataclasses.replace(b, terminator=dataclasses.replace(b.terminator, service="open"))
+                if type(b.terminator) is _ir.Syscall and b.terminator.service == "open_denied"
+                else b
+                for b in program.blocks
+            )
+            program = dataclasses.replace(program, blocks=blocks, permitted_dirs=tuple(permitted_dirs))
             ir_schema.validate(program)
             if not raw_entry and linux_runtime and not specialize_argv:
                 from chimera.elf import load_supported_elf

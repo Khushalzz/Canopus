@@ -47,6 +47,12 @@ pub fn emit_runtime_c(program: &Program, reg_map: &HashMap<String, usize>) -> St
 #include <time.h>
 #include <errno.h>
 #include <poll.h>
+#ifdef __ANDROID__
+#include <android/log.h>
+#define CHIMERA_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "ChimeraRT", __VA_ARGS__)
+#else
+#define CHIMERA_LOGE(...) ((void)0)
+#endif
 
 #define CHIMERA_ARENA_BASE       0x0000600000000000ULL
 #define CHIMERA_ARENA_SIZE       (64U * 1024U * 1024U)
@@ -137,11 +143,15 @@ void chimera_host_init_globals(ChimeraVm *vm) {
 
 void chimera_rt_fault(int64_t code, uint64_t pc, const char *msg) {
     if (code == 124 && msg) {
+        CHIMERA_LOGE("unimplemented %s at guest 0x%llx", msg, (unsigned long long)pc);
         fprintf(stderr, "CHIMERA: unimplemented %s at guest 0x%llx\n", msg, (unsigned long long)pc);
         _exit(124);
     }
     if (msg) {
+        CHIMERA_LOGE("guest fault (%lld) at 0x%llx: %s", (long long)code, (unsigned long long)pc, msg);
         fprintf(stderr, "CHIMERA: guest fault at 0x%llx: %s\n", (unsigned long long)pc, msg);
+    } else {
+        CHIMERA_LOGE("guest fault (%lld) at 0x%llx", (long long)code, (unsigned long long)pc);
     }
     _exit(125);
 }
@@ -356,8 +366,21 @@ uint64_t chimera_rt_dispatch_stub(ChimeraVm *vm, uint64_t stub_va, uint64_t pc) 
                     vm->regs[0][1] = ~0ULL;
                     return CHIMERA_CALLBACK_RET_PC;
                 }
+                /* Pop shadow-stack entry matching the stub's guest return-address pop. */
+                {
+                    uint64_t pre_pop_sp = vm->regs[4][0] - 8ULL;
+                    while (vm->shadow_len > 0 && vm->shadow_sp[vm->shadow_len - 1] < pre_pop_sp) {
+                        vm->shadow_len--;
+                    }
+                    if (vm->shadow_len > 0 && vm->shadow_sp[vm->shadow_len - 1] == pre_pop_sp
+                        && vm->shadow_pc[vm->shadow_len - 1] == next_pc) {
+                        vm->shadow_len--;
+                    }
+                }
                 return next_pc;
             }
+            CHIMERA_LOGE("unimplemented bridge stub %s!%s at guest 0x%llx",
+                vm->stubs[i].library, vm->stubs[i].symbol, (unsigned long long)pc);
             fprintf(stderr, "CHIMERA: unimplemented bridge stub %s!%s at guest 0x%llx\n",
                 vm->stubs[i].library, vm->stubs[i].symbol, (unsigned long long)pc);
             _exit(124);
@@ -1222,84 +1245,113 @@ int canopus_guest_run(int argc, char **argv, void *bridge_ctx) {
         }
     }
 
-    if let (Some(pe), Some(stack), Some(&rsp_idx)) =
-        (&program.process_entry, &program.stack, reg_map.get("rsp"))
-    {
-        let mut aux: Vec<(u64, u64)> = vec![(6, 4096), (9, program.entry.pc)];
-        if let Some((addr, stride, count)) = pe.phdr {
-            aux.extend([(3, addr), (4, stride), (5, count)]);
+    if let (Some(_stack), Some(&rsp_idx)) = (&program.stack, reg_map.get("rsp")) {
+        if let Some(pe) = &program.process_entry {
+            let mut aux: Vec<(u64, u64)> = vec![(6, 4096), (9, program.entry.pc)];
+            if let Some((addr, stride, count)) = pe.phdr {
+                aux.extend([(3, addr), (4, stride), (5, count)]);
+            }
+            writeln!(
+                c,
+                "    /* Build bounded Linux x86-64 guest entry stack (argc/argv/envp/auxv) */"
+            )
+            .unwrap();
+            writeln!(c, "    {{").unwrap();
+            writeln!(
+                c,
+                "        if (argc <= 0 || argc > 128) chimera_rt_fault(125, 0, \"argc\");"
+            )
+            .unwrap();
+            writeln!(c, "        uint64_t gargv[128];").unwrap();
+            writeln!(c, "        uint64_t off = CHIMERA_STACK_SIZE;").unwrap();
+            writeln!(c, "        for (int i = 0; i < argc; i++) {{").unwrap();
+            writeln!(c, "            size_t len = strlen(argv[i]) + 1;").unwrap();
+            writeln!(
+                c,
+                "            if (len > off || len > 16384) chimera_rt_fault(125, 0, \"argv\");"
+            )
+            .unwrap();
+            writeln!(c, "            off -= len;").unwrap();
+            writeln!(
+                c,
+                "            memcpy(chimera_stack_mem + off, argv[i], len);"
+            )
+            .unwrap();
+            writeln!(c, "            gargv[i] = CHIMERA_STACK_BASE + off;").unwrap();
+            writeln!(c, "        }}").unwrap();
+            writeln!(c, "        off -= 16;").unwrap();
+            writeln!(c, "        for (int i = 0; i < 16; i++) chimera_stack_mem[off + i] = (uint8_t)(0xA5 ^ (i * 17));").unwrap();
+            writeln!(c, "        uint64_t rand_ptr = CHIMERA_STACK_BASE + off;").unwrap();
+            let aux_pairs = aux.len() + 3;
+            writeln!(c, "        uint64_t frame_bytes = (3ULL + (uint64_t)argc + 2ULL * {aux_pairs}ULL) * 8ULL;").unwrap();
+            writeln!(c, "        off = (off - frame_bytes) & ~15ULL;").unwrap();
+            writeln!(c, "        uint64_t guest_rsp = CHIMERA_STACK_BASE + off;").unwrap();
+            writeln!(c, "        vm.regs[{rsp_idx}][0] = guest_rsp;").unwrap();
+            writeln!(c, "        vm.regs[{rsp_idx}][1] = ~0ULL;").unwrap();
+            writeln!(
+                c,
+                "        uint64_t *sp = (uint64_t *)(chimera_stack_mem + off);"
+            )
+            .unwrap();
+            writeln!(c, "        *sp++ = (uint64_t)argc;").unwrap();
+            writeln!(
+                c,
+                "        for (int i = 0; i < argc; i++) *sp++ = gargv[i];"
+            )
+            .unwrap();
+            writeln!(c, "        *sp++ = 0ULL; /* argv NULL */").unwrap();
+            writeln!(c, "        *sp++ = 0ULL; /* envp NULL */").unwrap();
+            for (tag, val) in aux {
+                writeln!(c, "        *sp++ = {tag}ULL; *sp++ = 0x{val:x}ULL;").unwrap();
+            }
+            writeln!(
+                c,
+                "        *sp++ = 25ULL; *sp++ = rand_ptr; /* AT_RANDOM */"
+            )
+            .unwrap();
+            writeln!(
+                c,
+                "        *sp++ = 31ULL; *sp++ = gargv[0]; /* AT_EXECFN */"
+            )
+            .unwrap();
+            writeln!(c, "        *sp++ = 0ULL;  *sp++ = 0ULL;     /* AT_NULL */").unwrap();
+            writeln!(
+                c,
+                "        memset(chimera_stack_def, 1, CHIMERA_STACK_SIZE);"
+            )
+            .unwrap();
+            writeln!(c, "    }}").unwrap();
+        } else if !program.external_stubs.is_empty() {
+            writeln!(
+                c,
+                "    /* Build dynamic guest argc/argv/envp stack for __libc_start_main / Win32 entry */"
+            )
+            .unwrap();
+            writeln!(c, "    {{").unwrap();
+            writeln!(c, "        int dargc = (argc > 0 && argc <= 128) ? argc : 1;").unwrap();
+            writeln!(c, "        const char *fallback_argv[1] = {{ \"guest\" }};").unwrap();
+            writeln!(c, "        const char *const *dargv = (argc > 0 && argv) ? (const char *const *)argv : fallback_argv;").unwrap();
+            writeln!(c, "        uint64_t gargv[128];").unwrap();
+            writeln!(c, "        uint64_t off = CHIMERA_STACK_SIZE;").unwrap();
+            writeln!(c, "        for (int i = 0; i < dargc; i++) {{").unwrap();
+            writeln!(c, "            size_t len = strlen(dargv[i]) + 1;").unwrap();
+            writeln!(c, "            if (len > off || len > 16384) chimera_rt_fault(125, 0, \"argv\");").unwrap();
+            writeln!(c, "            off -= len;").unwrap();
+            writeln!(c, "            memcpy(chimera_stack_mem + off, dargv[i], len);").unwrap();
+            writeln!(c, "            gargv[i] = CHIMERA_STACK_BASE + off;").unwrap();
+            writeln!(c, "        }}").unwrap();
+            writeln!(c, "        uint64_t frame_bytes = (3ULL + (uint64_t)dargc) * 8ULL;").unwrap();
+            writeln!(c, "        off = (off - frame_bytes) & ~15ULL;").unwrap();
+            writeln!(c, "        vm.regs[{rsp_idx}][0] = CHIMERA_STACK_BASE + off;").unwrap();
+            writeln!(c, "        vm.regs[{rsp_idx}][1] = ~0ULL;").unwrap();
+            writeln!(c, "        uint64_t *sp = (uint64_t *)(chimera_stack_mem + off);").unwrap();
+            writeln!(c, "        *sp++ = (uint64_t)dargc;").unwrap();
+            writeln!(c, "        for (int i = 0; i < dargc; i++) *sp++ = gargv[i];").unwrap();
+            writeln!(c, "        *sp++ = 0ULL; /* argv NULL */").unwrap();
+            writeln!(c, "        *sp++ = 0ULL; /* envp NULL */").unwrap();
+            writeln!(c, "        memset(chimera_stack_def, 1, CHIMERA_STACK_SIZE);").unwrap();
+            writeln!(c, "    }}").unwrap();
         }
-        writeln!(
-            c,
-            "    /* Build bounded Linux x86-64 guest entry stack (argc/argv/envp/auxv) */"
-        )
-        .unwrap();
-        writeln!(c, "    {{").unwrap();
-        writeln!(
-            c,
-            "        if (argc <= 0 || argc > 128) chimera_rt_fault(125, 0, \"argc\");"
-        )
-        .unwrap();
-        writeln!(c, "        uint64_t gargv[128];").unwrap();
-        writeln!(c, "        uint64_t off = CHIMERA_STACK_SIZE;").unwrap();
-        writeln!(c, "        for (int i = 0; i < argc; i++) {{").unwrap();
-        writeln!(c, "            size_t len = strlen(argv[i]) + 1;").unwrap();
-        writeln!(
-            c,
-            "            if (len > off || len > 16384) chimera_rt_fault(125, 0, \"argv\");"
-        )
-        .unwrap();
-        writeln!(c, "            off -= len;").unwrap();
-        writeln!(
-            c,
-            "            memcpy(chimera_stack_mem + off, argv[i], len);"
-        )
-        .unwrap();
-        writeln!(c, "            gargv[i] = CHIMERA_STACK_BASE + off;").unwrap();
-        writeln!(c, "        }}").unwrap();
-        writeln!(c, "        off -= 16;").unwrap();
-        writeln!(c, "        for (int i = 0; i < 16; i++) chimera_stack_mem[off + i] = (uint8_t)(0xA5 ^ (i * 17));").unwrap();
-        writeln!(c, "        uint64_t rand_ptr = CHIMERA_STACK_BASE + off;").unwrap();
-        let aux_pairs = aux.len() + 3; // + AT_RANDOM, AT_EXECFN, AT_NULL
-        writeln!(c, "        uint64_t frame_bytes = (3ULL + (uint64_t)argc + 2ULL * {aux_pairs}ULL) * 8ULL;").unwrap();
-        writeln!(c, "        off = (off - frame_bytes) & ~15ULL;").unwrap();
-        writeln!(c, "        uint64_t guest_rsp = CHIMERA_STACK_BASE + off;").unwrap();
-        writeln!(c, "        vm.regs[{rsp_idx}][0] = guest_rsp;").unwrap();
-        writeln!(c, "        vm.regs[{rsp_idx}][1] = ~0ULL;").unwrap();
-        writeln!(
-            c,
-            "        uint64_t *sp = (uint64_t *)(chimera_stack_mem + off);"
-        )
-        .unwrap();
-        writeln!(c, "        *sp++ = (uint64_t)argc;").unwrap();
-        writeln!(
-            c,
-            "        for (int i = 0; i < argc; i++) *sp++ = gargv[i];"
-        )
-        .unwrap();
-        writeln!(c, "        *sp++ = 0ULL; /* argv NULL */").unwrap();
-        writeln!(c, "        *sp++ = 0ULL; /* envp NULL */").unwrap();
-        for (tag, val) in aux {
-            writeln!(c, "        *sp++ = {tag}ULL; *sp++ = 0x{val:x}ULL;").unwrap();
-        }
-        writeln!(
-            c,
-            "        *sp++ = 25ULL; *sp++ = rand_ptr; /* AT_RANDOM */"
-        )
-        .unwrap();
-        writeln!(
-            c,
-            "        *sp++ = 31ULL; *sp++ = gargv[0]; /* AT_EXECFN */"
-        )
-        .unwrap();
-        writeln!(c, "        *sp++ = 0ULL;  *sp++ = 0ULL;     /* AT_NULL */").unwrap();
-        writeln!(
-            c,
-            "        memset(chimera_stack_def, 1, CHIMERA_STACK_SIZE);"
-        )
-        .unwrap();
-        writeln!(c, "    }}").unwrap();
-        let _ = stack;
     }
 
     c.push_str("    /* Invoke DT_INIT_ARRAY / TLS guest constructors before entry */\n");

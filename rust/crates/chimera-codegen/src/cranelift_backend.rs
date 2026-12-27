@@ -369,6 +369,8 @@ pub fn compile_aarch64_object(
                 pc_dispatch_list.push((ir_blk.key.pc, clb));
             }
         }
+        pc_dispatch_list.sort_by_key(|(pc, _)| *pc);
+        pc_dispatch_list.dedup_by_key(|(pc, _)| *pc);
         let target_entry = *block_map
             .get(&program.entry)
             .ok_or_else(|| "missing IR entry block".to_string())?;

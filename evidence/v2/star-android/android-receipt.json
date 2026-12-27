@@ -1,0 +1,50 @@
+{
+  "schema": "canopus.v2.4.star_android_apk.v1",
+  "device": {
+    "serial": "ZD2224M2ZX",
+    "model": "moto g51 5G",
+    "abi": "arm64-v8a",
+    "android_release": "12",
+    "sdk": 31,
+    "gpu": "Adreno (TM) 619",
+    "gles_driver": "/vendor/lib64/egl/libGLESv2_adreno.so"
+  },
+  "input_x86_64_elf": {
+    "source": "https://github.com/jakebesworth/SDL2-Game (MIT) dist/SDL2-game-linux.tar.gz -> SDL2-game-linux/star",
+    "recompiled_from_binary_only": true,
+    "sha256": "2f3913b0b6b0dd892351b106d51be25385f4aa50ef94a18df1d41be648ee7ed9",
+    "dt_needed": ["libc.so.6", "libSDL2-2.0.so.0"],
+    "plt_entries": 49,
+    "copy_relocs": ["stderr"]
+  },
+  "canopus_translation": {
+    "frontend": "rust-native chimera-lift + dyn_elf (zero Python)",
+    "backend": "cranelift 0.124.0 AOT AArch64",
+    "blocks": 467,
+    "dispatch_entries": 466,
+    "dead_flags_removed": 375,
+    "unimplemented_pcs": [],
+    "guest_so_sha256": "93b19a11a69dd42e03599e0672702e6859e3f11a91214645128169134cec3e10",
+    "guest_so_pt_load_align": "0x4000"
+  },
+  "android_apk": {
+    "package": "dev.chimera.host",
+    "activity": "dev.chimera.host.CanopusGameActivity",
+    "sdl2_version": "release-2.32.2",
+    "libsdl2_sha256": "0ec7a7f2edbfdaf61dd5cefbeefa3ad36cabd681c4ffe04ae8306144b1e4ccf8",
+    "apk_size_bytes": 1785550,
+    "apk_sha256": "5d7c081646afd4c662f668cf5c0f45ecd7be127c3783b9de8c8e54ef3e7958dc",
+    "zipalign_16kb_verified_post_sign": true
+  },
+  "live_verification": {
+    "installed_and_launched": true,
+    "first_frame_presented": true,
+    "assets_loaded": ["img/icon.bmp (19x19)", "img/sprite-sheet.bmp (512x512)", "fonts/fontx64.bmp (768x512)"],
+    "initial_screenshot": "evidence/v2/star-android/star_live.png (Score 0, Lives 3, timer 5)",
+    "post_input_screenshot": "evidence/v2/star-android/star_10s_scored_paused.png (Score 2, Lives 3, timer 9, Pause)",
+    "interactive_input_verified": "D-pad/FIRE/Pause verified (Score advanced 0 -> 2, Pause displayed)",
+    "audio_note": "star binary itself imports no audio APIs; chimera_sdl2_bridge.c implements 11 SDL2 audio/callback bridge symbols backed by libSDL2 AAudio/OpenSLES (unexercised by star itself)",
+    "pid_alive_after_25s": true,
+    "chimera_rt_faults": 0
+  }
+}

@@ -17,6 +17,8 @@ pub struct LiftConfig {
     pub dynamic_calls: bool,
     pub stack_base: u64,
     pub stack_size: u64,
+    /// Extra entry PCs to lift alongside `image.entry_pc` (e.g. `main`, `DT_INIT_ARRAY`, `.symtab` funcs, `.rodata` targets).
+    pub extra_seeds: Vec<u64>,
 }
 
 impl Default for LiftConfig {
@@ -28,6 +30,7 @@ impl Default for LiftConfig {
             dynamic_calls: false,
             stack_base: 0x0000_7FFF_F000_0000,
             stack_size: 0x0001_0000,
+            extra_seeds: Vec::new(),
         }
     }
 }
@@ -462,6 +465,17 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
 
     queue.push_back(entry_key.clone());
     visited.insert(entry_key.clone());
+    for &seed_pc in &cfg.extra_seeds {
+        if image.is_executable(seed_pc) {
+            let sk = Key {
+                pc: seed_pc,
+                context: Vec::new(),
+            };
+            if visited.insert(sk.clone()) {
+                queue.push_back(sk);
+            }
+        }
+    }
 
     while let Some(key) = queue.pop_front() {
         if blocks.len() >= cfg.max_blocks {
@@ -748,6 +762,27 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                 Op::CallRipMem(disp) => {
                     let slot_va = (next_pc as i64).wrapping_add(disp) as u64;
                     let bound = image.imports.iter().find(|i| i.iat_va == slot_va);
+                    if cfg.dynamic_calls && (bound.is_some() || slot_va != 0) {
+                        let out = bb.fresh(Ty::Bits(64));
+                        bb.effects.push(Effect::Load {
+                            out,
+                            addr: Atom::int(slot_va, 64),
+                        });
+                        let cont = Key {
+                            pc: next_pc,
+                            context: Vec::new(),
+                        };
+                        dynamic_continuations.insert(cont.clone());
+                        if visited.insert(cont.clone()) {
+                            queue.push_back(cont.clone());
+                        }
+                        break Terminator::IndirectCall {
+                            target: BlockBuilder::atom(out),
+                            continuation: cont,
+                            stack_reg: "rsp".into(),
+                            allowed: Vec::new(),
+                        };
+                    }
                     if let Some(imp) = bound {
                         match imp.symbol.as_str() {
                             "ExitProcess" => {
@@ -860,7 +895,9 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                     };
                 }
                 Op::Ret => {
-                    if cfg.dynamic_calls && !dynamic_continuations.is_empty() {
+                    if cfg.dynamic_calls
+                        && (!dynamic_continuations.is_empty() || !cfg.extra_seeds.is_empty())
+                    {
                         break Terminator::DynamicRet {
                             allowed: Vec::new(),
                             stack_reg: "rsp".into(),
@@ -908,6 +945,86 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                     });
                 }
                 Op::Unknown(raw) => {
+                    // Handle `rep stos{b,d,q}` as a clean self-looping block (check full `bytes` window
+                    // because `x86_decode` may return only a 1-byte Unknown slice on `0xF3` prefix).
+                    let _ = raw;
+                    if let Some((stride, len)) = match bytes {
+                        [0xF3, 0x48, 0xAB, ..] => Some((8u64, 3u64)),
+                        [0xF3, 0xAB, ..] => Some((4u64, 2u64)),
+                        [0xF3, 0xAA, ..] => Some((1u64, 2u64)),
+                        _ => None,
+                    } {
+                        if !bb.effects.is_empty() {
+                            let cont = Key {
+                                pc,
+                                context: key.context.clone(),
+                            };
+                            if visited.insert(cont.clone()) {
+                                queue.push_back(cont.clone());
+                            }
+                            break Terminator::Goto { target: cont };
+                        }
+                        let loop_key = Key {
+                            pc: pc.wrapping_add(0xF000_0000_0000_0000),
+                            context: key.context.clone(),
+                        };
+                        let done_key = Key {
+                            pc: pc + len,
+                            context: key.context.clone(),
+                        };
+                        if visited.insert(done_key.clone()) {
+                            queue.push_back(done_key.clone());
+                        }
+                        let rcx = bb.read_reg(Reg64::Rcx, 64);
+                        let zf = bb.fresh(Ty::Bool);
+                        let dummy = bb.fresh(Ty::Bits(64));
+                        bb.effects.push(Effect::Alu {
+                            out: dummy,
+                            alu: "or".into(),
+                            lhs: rcx,
+                            rhs: Atom::int(0, 64),
+                            flags: vec![("zero".into(), zf)],
+                        });
+                        // Loop body block executes one store, increments rdi, decrements rcx, jumps back to `pc`.
+                        let mut lbb = BlockBuilder::new();
+                        let lrcx = lbb.read_reg(Reg64::Rcx, 64);
+                        let lrdi = lbb.read_reg(Reg64::Rdi, 64);
+                        let lval = lbb.read_reg(Reg64::Rax, (stride * 8) as u8);
+                        lbb.effects.push(Effect::Store {
+                            addr: lrdi.clone(),
+                            src: lval,
+                        });
+                        let nrdi = lbb.fresh(Ty::Bits(64));
+                        lbb.effects.push(Effect::Alu {
+                            out: nrdi,
+                            alu: "add".into(),
+                            lhs: lrdi,
+                            rhs: Atom::int(stride, 64),
+                            flags: vec![],
+                        });
+                        lbb.write_reg(Reg64::Rdi, BlockBuilder::atom(nrdi), 64);
+                        let nrcx = lbb.fresh(Ty::Bits(64));
+                        lbb.effects.push(Effect::Alu {
+                            out: nrcx,
+                            alu: "sub".into(),
+                            lhs: lrcx,
+                            rhs: Atom::int(1, 64),
+                            flags: vec![],
+                        });
+                        lbb.write_reg(Reg64::Rcx, BlockBuilder::atom(nrcx), 64);
+                        blocks.push(Block {
+                            key: loop_key.clone(),
+                            effects: lbb.effects,
+                            terminator: Terminator::Goto {
+                                target: key.clone(),
+                            },
+                        });
+                        break Terminator::Branch {
+                            cond: BlockBuilder::atom(zf),
+                            yes: done_key,
+                            no: loop_key,
+                        };
+                    }
                     let mut lctx = LowerCtx {
                         next_id: &mut bb.next_id,
                         next_vid: &mut bb.next_vid,
@@ -917,6 +1034,36 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                         IcedLowerOutcome::Continue { next_pc: iced_next } => {
                             pc = iced_next;
                             continue;
+                        }
+                        IcedLowerOutcome::Ret => {
+                            if cfg.dynamic_calls
+                                && (!dynamic_continuations.is_empty()
+                                    || !cfg.extra_seeds.is_empty())
+                            {
+                                break Terminator::DynamicRet {
+                                    allowed: Vec::new(),
+                                    stack_reg: "rsp".into(),
+                                };
+                            }
+                            if let Some(&expected) = key.context.last() {
+                                let mut caller_ctx = key.context.clone();
+                                caller_ctx.pop();
+                                let target = Key {
+                                    pc: expected,
+                                    context: caller_ctx,
+                                };
+                                if visited.insert(target.clone()) {
+                                    queue.push_back(target.clone());
+                                }
+                                break Terminator::Ret {
+                                    target,
+                                    expected,
+                                    stack_reg: "rsp".into(),
+                                };
+                            } else {
+                                let status = bb.read_reg(Reg64::Rax, 64);
+                                break Terminator::Exit { status };
+                            }
                         }
                         IcedLowerOutcome::IndirectJump { target } => {
                             break Terminator::IndirectJump {

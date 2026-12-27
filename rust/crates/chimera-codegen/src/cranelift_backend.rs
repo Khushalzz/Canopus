@@ -177,11 +177,7 @@ fn declare_rt_funcs(module: &mut ObjectModule) -> Result<RtFuncs, String> {
             &[i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t],
             Some(i64t),
         )?,
-        dispatch_stub: decl(
-            "chimera_rt_dispatch_stub",
-            &[i64t, i64t, i64t],
-            Some(i64t),
-        )?,
+        dispatch_stub: decl("chimera_rt_dispatch_stub", &[i64t, i64t, i64t], Some(i64t))?,
     })
 }
 
@@ -423,7 +419,8 @@ pub fn compile_aarch64_object(
             .ins()
             .icmp_imm(IntCC::Equal, start_pc, program.entry.pc as i64);
         let entry_other_blk = b.create_block();
-        b.ins().brif(is_entry, target_entry, &[], entry_other_blk, &[]);
+        b.ins()
+            .brif(is_entry, target_entry, &[], entry_other_blk, &[]);
         b.switch_to_block(entry_other_blk);
         b.ins().jump(
             shared_dispatch_blk,
@@ -1928,13 +1925,10 @@ pub fn compile_aarch64_object(
         b.switch_to_block(shared_dispatch_blk);
         let disp_target = b.block_params(shared_dispatch_blk)[0];
         let disp_fault_pc = b.block_params(shared_dispatch_blk)[1];
-        let is_cb_ret = b
-            .ins()
-            .icmp_imm(IntCC::Equal, disp_target, 0x7FFF_FF00i64);
+        let is_cb_ret = b.ins().icmp_imm(IntCC::Equal, disp_target, 0x7FFF_FF00i64);
         let cb_ret_blk = b.create_block();
         let after_cb_blk = b.create_block();
-        b.ins()
-            .brif(is_cb_ret, cb_ret_blk, &[], after_cb_blk, &[]);
+        b.ins().brif(is_cb_ret, cb_ret_blk, &[], after_cb_blk, &[]);
         b.switch_to_block(cb_ret_blk);
         let rax_off = VM_REGS_OFF + (rax_idx as i32) * 16;
         let ret_val = b
@@ -1943,16 +1937,20 @@ pub fn compile_aarch64_object(
         b.ins().return_(&[ret_val]);
 
         b.switch_to_block(after_cb_blk);
-        let ge_w = b
-            .ins()
-            .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, disp_target, 0x7000_0000i64);
+        let ge_w = b.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
+            disp_target,
+            0x7000_0000i64,
+        );
         let lt_w = b
             .ins()
             .icmp_imm(IntCC::UnsignedLessThan, disp_target, 0x7010_0000i64);
         let in_win_stub = b.ins().band(ge_w, lt_w);
-        let ge_l = b
-            .ins()
-            .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, disp_target, 0x7100_0000i64);
+        let ge_l = b.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
+            disp_target,
+            0x7100_0000i64,
+        );
         let lt_l = b
             .ins()
             .icmp_imm(IntCC::UnsignedLessThan, disp_target, 0x7110_0000i64);
@@ -2136,7 +2134,13 @@ pub fn link_aarch64_binary(
     compiler: &str,
     android: bool,
 ) -> Result<(), String> {
-    link_aarch64_binary_with_opts(artifact, out_path, compiler, android, &LinkOptions::default())
+    link_aarch64_binary_with_opts(
+        artifact,
+        out_path,
+        compiler,
+        android,
+        &LinkOptions::default(),
+    )
 }
 
 /// Link a `CraneliftArtifact` with optional native bridge sources, libraries, or `-shared` output.
@@ -2164,7 +2168,12 @@ pub fn link_aarch64_binary_with_opts(
             cmd.args(["-Wl,--build-id=none"]);
         }
     } else if android {
-        cmd.args(["-O2", "-Wl,-z,noexecstack", "-Wl,-z,max-page-size=16384", "-Wl,--build-id=none"]);
+        cmd.args([
+            "-O2",
+            "-Wl,-z,noexecstack",
+            "-Wl,-z,max-page-size=16384",
+            "-Wl,--build-id=none",
+        ]);
         if opts.shared_lib {
             cmd.args(["-shared", "-fPIC", "-DCHIMERA_BUILD_SHARED"]);
         } else {

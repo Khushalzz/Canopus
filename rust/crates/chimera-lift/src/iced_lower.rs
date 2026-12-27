@@ -19,6 +19,8 @@ pub enum IcedLowerOutcome {
     IndirectJump { target: Atom },
     /// Instruction is an indirect call to runtime 64-bit target atom, returning to `next_pc`.
     IndirectCall { target: Atom, next_pc: u64 },
+    /// Instruction is a return (e.g. `repz ret`).
+    Ret,
     /// Instruction is unsupported; fail closed with human-readable mnemonic description.
     Unsupported { len: usize, text: String },
 }
@@ -486,6 +488,9 @@ pub fn try_lower_iced(
     match mnem {
         Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 => {
             return IcedLowerOutcome::Continue { next_pc };
+        }
+        Mnemonic::Ret => {
+            return IcedLowerOutcome::Ret;
         }
         Mnemonic::Pause | Mnemonic::Lfence => {
             ctx.effects.push(Effect::Fence {
@@ -1289,6 +1294,636 @@ pub fn try_lower_iced(
                 });
                 if ctx.write_vec_op(&insn, 0, out, 256, true).is_some() {
                     return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // 9f. Scalar SSE/SSE2 floating-point & MOVD/MOVQ
+    match mnem {
+        Mnemonic::Movss | Mnemonic::Movsd if insn.op_count() == 2 => {
+            let is_f64 = mnem == Mnemonic::Movsd;
+            match (insn.op_kind(0), insn.op_kind(1)) {
+                (OpKind::Register, OpKind::Register) => {
+                    if let (Some(dv), Some(sv)) = (
+                        ctx.read_vec_op(&insn, 0, 128),
+                        ctx.read_vec_op(&insn, 1, 128),
+                    ) {
+                        let out = ctx.vfresh();
+                        ctx.effects.push(if is_f64 {
+                            Effect::VMovSD {
+                                out,
+                                dst: dv,
+                                src: sv,
+                            }
+                        } else {
+                            Effect::VMovSS {
+                                out,
+                                dst: dv,
+                                src: sv,
+                            }
+                        });
+                        if ctx.write_vec_op(&insn, 0, out, 128, false).is_some() {
+                            return IcedLowerOutcome::Continue { next_pc };
+                        }
+                    }
+                }
+                (OpKind::Register, OpKind::Memory) => {
+                    if let Some(addr) = ctx.emit_mem_addr(&insn) {
+                        let out = ctx.vfresh();
+                        ctx.effects.push(if is_f64 {
+                            Effect::VLoadQ { out, addr }
+                        } else {
+                            Effect::VLoadD { out, addr }
+                        });
+                        if ctx.write_vec_op(&insn, 0, out, 128, false).is_some() {
+                            return IcedLowerOutcome::Continue { next_pc };
+                        }
+                    }
+                }
+                (OpKind::Memory, OpKind::Register) => {
+                    if let (Some(addr), Some(sv)) =
+                        (ctx.emit_mem_addr(&insn), ctx.read_vec_op(&insn, 1, 128))
+                    {
+                        ctx.effects.push(if is_f64 {
+                            Effect::VStoreQ { addr, src: sv }
+                        } else {
+                            Effect::VStoreD { addr, src: sv }
+                        });
+                        return IcedLowerOutcome::Continue { next_pc };
+                    }
+                }
+                _ => {}
+            }
+        }
+        Mnemonic::Movd | Mnemonic::Movq if insn.op_count() == 2 => {
+            let is_q = mnem == Mnemonic::Movq;
+            let w: u8 = if is_q { 64 } else { 32 };
+            let op0_vec =
+                insn.op_kind(0) == OpKind::Register && vec_reg_info(insn.op_register(0)).is_some();
+            let op1_vec =
+                insn.op_kind(1) == OpKind::Register && vec_reg_info(insn.op_register(1)).is_some();
+            if op0_vec && op1_vec {
+                if let Some(sv) = ctx.read_vec_op(&insn, 1, 128) {
+                    let zero = ctx.vfresh();
+                    ctx.effects.push(Effect::VXor {
+                        out: zero,
+                        lhs: sv,
+                        rhs: sv,
+                    });
+                    let out = ctx.vfresh();
+                    ctx.effects.push(if is_q {
+                        Effect::VMovSD {
+                            out,
+                            dst: zero,
+                            src: sv,
+                        }
+                    } else {
+                        Effect::VMovSS {
+                            out,
+                            dst: zero,
+                            src: sv,
+                        }
+                    });
+                    if ctx.write_vec_op(&insn, 0, out, 128, false).is_some() {
+                        return IcedLowerOutcome::Continue { next_pc };
+                    }
+                }
+            } else if op0_vec && insn.op_kind(1) == OpKind::Memory {
+                if let Some(addr) = ctx.emit_mem_addr(&insn) {
+                    let out = ctx.vfresh();
+                    ctx.effects.push(if is_q {
+                        Effect::VLoadQ { out, addr }
+                    } else {
+                        Effect::VLoadD { out, addr }
+                    });
+                    if ctx.write_vec_op(&insn, 0, out, 128, false).is_some() {
+                        return IcedLowerOutcome::Continue { next_pc };
+                    }
+                }
+            } else if insn.op_kind(0) == OpKind::Memory && op1_vec {
+                if let (Some(addr), Some(sv)) =
+                    (ctx.emit_mem_addr(&insn), ctx.read_vec_op(&insn, 1, 128))
+                {
+                    ctx.effects.push(if is_q {
+                        Effect::VStoreQ { addr, src: sv }
+                    } else {
+                        Effect::VStoreD { addr, src: sv }
+                    });
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            } else if op0_vec && insn.op_kind(1) == OpKind::Register {
+                if let Some(iv) = ctx.read_scalar_op(&insn, 1, w) {
+                    let out = ctx.vfresh();
+                    ctx.effects.push(Effect::VMovD { out, src: iv });
+                    if ctx.write_vec_op(&insn, 0, out, 128, false).is_some() {
+                        return IcedLowerOutcome::Continue { next_pc };
+                    }
+                }
+            } else if insn.op_kind(0) == OpKind::Register && op1_vec {
+                if let Some(sv) = ctx.read_vec_op(&insn, 1, 128) {
+                    let out = ctx.fresh(Ty::Bits(w));
+                    ctx.effects.push(Effect::VExtractD { out, src: sv });
+                    if ctx.write_scalar_op(&insn, 0, LowerCtx::atom(out)).is_some() {
+                        return IcedLowerOutcome::Continue { next_pc };
+                    }
+                }
+            }
+        }
+        Mnemonic::Addss
+        | Mnemonic::Subss
+        | Mnemonic::Mulss
+        | Mnemonic::Divss
+        | Mnemonic::Minss
+        | Mnemonic::Maxss
+        | Mnemonic::Addsd
+        | Mnemonic::Subsd
+        | Mnemonic::Mulsd
+        | Mnemonic::Divsd
+        | Mnemonic::Minsd
+        | Mnemonic::Maxsd
+            if insn.op_count() == 2 =>
+        {
+            let (is_f64, fop) = match mnem {
+                Mnemonic::Addss => (false, "add"),
+                Mnemonic::Subss => (false, "sub"),
+                Mnemonic::Mulss => (false, "mul"),
+                Mnemonic::Divss => (false, "div"),
+                Mnemonic::Minss => (false, "min"),
+                Mnemonic::Maxss => (false, "max"),
+                Mnemonic::Addsd => (true, "add"),
+                Mnemonic::Subsd => (true, "sub"),
+                Mnemonic::Mulsd => (true, "mul"),
+                Mnemonic::Divsd => (true, "div"),
+                Mnemonic::Minsd => (true, "min"),
+                _ => (true, "max"),
+            };
+            let lhs = ctx.read_vec_op(&insn, 0, 128);
+            let rhs = match insn.op_kind(1) {
+                OpKind::Register => ctx.read_vec_op(&insn, 1, 128),
+                OpKind::Memory => ctx.emit_mem_addr(&insn).map(|addr| {
+                    let tmp = ctx.vfresh();
+                    ctx.effects.push(if is_f64 {
+                        Effect::VLoadQ { out: tmp, addr }
+                    } else {
+                        Effect::VLoadD { out: tmp, addr }
+                    });
+                    tmp
+                }),
+                _ => None,
+            };
+            if let (Some(lv), Some(rv)) = (lhs, rhs) {
+                let out = ctx.vfresh();
+                ctx.effects.push(if is_f64 {
+                    Effect::VF64Bin {
+                        out,
+                        fop: fop.into(),
+                        lhs: lv,
+                        rhs: rv,
+                    }
+                } else {
+                    Effect::VF32Bin {
+                        out,
+                        fop: fop.into(),
+                        lhs: lv,
+                        rhs: rv,
+                    }
+                });
+                if ctx.write_vec_op(&insn, 0, out, 128, false).is_some() {
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
+        }
+        Mnemonic::Sqrtss | Mnemonic::Sqrtsd if insn.op_count() == 2 => {
+            let is_f64 = mnem == Mnemonic::Sqrtsd;
+            let dst = ctx.read_vec_op(&insn, 0, 128);
+            let src = match insn.op_kind(1) {
+                OpKind::Register => ctx.read_vec_op(&insn, 1, 128),
+                OpKind::Memory => ctx.emit_mem_addr(&insn).map(|addr| {
+                    let tmp = ctx.vfresh();
+                    ctx.effects.push(if is_f64 {
+                        Effect::VLoadQ { out: tmp, addr }
+                    } else {
+                        Effect::VLoadD { out: tmp, addr }
+                    });
+                    tmp
+                }),
+                _ => None,
+            };
+            if let (Some(dv), Some(sv)) = (dst, src) {
+                let out = ctx.vfresh();
+                ctx.effects.push(if is_f64 {
+                    Effect::VF64Sqrt {
+                        out,
+                        dst: dv,
+                        src: sv,
+                    }
+                } else {
+                    Effect::VF32Sqrt {
+                        out,
+                        dst: dv,
+                        src: sv,
+                    }
+                });
+                if ctx.write_vec_op(&insn, 0, out, 128, false).is_some() {
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
+        }
+        Mnemonic::Ucomiss | Mnemonic::Comiss | Mnemonic::Ucomisd | Mnemonic::Comisd
+            if insn.op_count() == 2 =>
+        {
+            let is_f64 = matches!(mnem, Mnemonic::Ucomisd | Mnemonic::Comisd);
+            let lhs = ctx.read_vec_op(&insn, 0, 128);
+            let rhs = match insn.op_kind(1) {
+                OpKind::Register => ctx.read_vec_op(&insn, 1, 128),
+                OpKind::Memory => ctx.emit_mem_addr(&insn).map(|addr| {
+                    let tmp = ctx.vfresh();
+                    ctx.effects.push(if is_f64 {
+                        Effect::VLoadQ { out: tmp, addr }
+                    } else {
+                        Effect::VLoadD { out: tmp, addr }
+                    });
+                    tmp
+                }),
+                _ => None,
+            };
+            if let (Some(lv), Some(rv)) = (lhs, rhs) {
+                let zf = ctx.fresh(Ty::Bool);
+                let pf = ctx.fresh(Ty::Bool);
+                let cf = ctx.fresh(Ty::Bool);
+                ctx.effects.push(if is_f64 {
+                    Effect::VF64Cmp {
+                        zf,
+                        pf,
+                        cf,
+                        lhs: lv,
+                        rhs: rv,
+                    }
+                } else {
+                    Effect::VF32Cmp {
+                        zf,
+                        pf,
+                        cf,
+                        lhs: lv,
+                        rhs: rv,
+                    }
+                });
+                ctx.write_flag("ZF", Some(LowerCtx::atom(zf)));
+                ctx.write_flag("PF", Some(LowerCtx::atom(pf)));
+                ctx.write_flag("CF", Some(LowerCtx::atom(cf)));
+                ctx.write_flag("OF", Some(Atom::bool(false)));
+                ctx.write_flag("SF", Some(Atom::bool(false)));
+                ctx.write_flag("AF", Some(Atom::bool(false)));
+                return IcedLowerOutcome::Continue { next_pc };
+            }
+        }
+        Mnemonic::Cvtsi2ss | Mnemonic::Cvtsi2sd if insn.op_count() == 2 => {
+            let is_f64 = mnem == Mnemonic::Cvtsi2sd;
+            if let Some(sw) = LowerCtx::scalar_op_width(&insn, 1) {
+                if let (Some(dv), Some(sv)) = (
+                    ctx.read_vec_op(&insn, 0, 128),
+                    ctx.read_scalar_op(&insn, 1, sw),
+                ) {
+                    let out = ctx.vfresh();
+                    ctx.effects.push(if is_f64 {
+                        Effect::VF64FromInt {
+                            out,
+                            dst: dv,
+                            src: sv,
+                        }
+                    } else {
+                        Effect::VF32FromInt {
+                            out,
+                            dst: dv,
+                            src: sv,
+                        }
+                    });
+                    if ctx.write_vec_op(&insn, 0, out, 128, false).is_some() {
+                        return IcedLowerOutcome::Continue { next_pc };
+                    }
+                }
+            }
+        }
+        Mnemonic::Cvttss2si | Mnemonic::Cvtss2si | Mnemonic::Cvttsd2si | Mnemonic::Cvtsd2si
+            if insn.op_count() == 2 =>
+        {
+            let is_f64 = matches!(mnem, Mnemonic::Cvttsd2si | Mnemonic::Cvtsd2si);
+            let trunc = matches!(mnem, Mnemonic::Cvttss2si | Mnemonic::Cvttsd2si);
+            if let Some(dw) = LowerCtx::scalar_op_width(&insn, 0) {
+                let src = match insn.op_kind(1) {
+                    OpKind::Register => ctx.read_vec_op(&insn, 1, 128),
+                    OpKind::Memory => ctx.emit_mem_addr(&insn).map(|addr| {
+                        let tmp = ctx.vfresh();
+                        ctx.effects.push(if is_f64 {
+                            Effect::VLoadQ { out: tmp, addr }
+                        } else {
+                            Effect::VLoadD { out: tmp, addr }
+                        });
+                        tmp
+                    }),
+                    _ => None,
+                };
+                if let Some(sv) = src {
+                    let out = ctx.fresh(Ty::Bits(dw));
+                    ctx.effects.push(if is_f64 {
+                        Effect::VF64ToInt {
+                            out,
+                            src: sv,
+                            trunc,
+                        }
+                    } else {
+                        Effect::VF32ToInt {
+                            out,
+                            src: sv,
+                            trunc,
+                        }
+                    });
+                    if ctx.write_scalar_op(&insn, 0, LowerCtx::atom(out)).is_some() {
+                        return IcedLowerOutcome::Continue { next_pc };
+                    }
+                }
+            }
+        }
+        Mnemonic::Cvtss2sd | Mnemonic::Cvtsd2ss if insn.op_count() == 2 => {
+            let to_f64 = mnem == Mnemonic::Cvtss2sd;
+            let dst = ctx.read_vec_op(&insn, 0, 128);
+            let src = match insn.op_kind(1) {
+                OpKind::Register => ctx.read_vec_op(&insn, 1, 128),
+                OpKind::Memory => ctx.emit_mem_addr(&insn).map(|addr| {
+                    let tmp = ctx.vfresh();
+                    ctx.effects.push(if to_f64 {
+                        Effect::VLoadD { out: tmp, addr }
+                    } else {
+                        Effect::VLoadQ { out: tmp, addr }
+                    });
+                    tmp
+                }),
+                _ => None,
+            };
+            if let (Some(dv), Some(sv)) = (dst, src) {
+                let out = ctx.vfresh();
+                ctx.effects.push(if to_f64 {
+                    Effect::VF32ToF64 {
+                        out,
+                        dst: dv,
+                        src: sv,
+                    }
+                } else {
+                    Effect::VF64ToF32 {
+                        out,
+                        dst: dv,
+                        src: sv,
+                    }
+                });
+                if ctx.write_vec_op(&insn, 0, out, 128, false).is_some() {
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // 10. General integer ops missing from fast decoder (IMUL, MUL, IDIV, DIV, NEG, NOT, SHL/SHR/SAR, mem-operand ALU/CMP/TEST)
+    match mnem {
+        Mnemonic::Imul if insn.op_count() == 2 || insn.op_count() == 3 => {
+            if let Some(w) = LowerCtx::scalar_op_width(&insn, 0) {
+                let (li, ri) = if insn.op_count() == 3 { (1, 2) } else { (0, 1) };
+                if let (Some(l), Some(r)) = (
+                    ctx.read_scalar_op(&insn, li, w),
+                    ctx.read_scalar_op(&insn, ri, w),
+                ) {
+                    let prod = ctx.emit_alu("mul", w, l, r);
+                    if ctx.write_scalar_op(&insn, 0, prod).is_some() {
+                        return IcedLowerOutcome::Continue { next_pc };
+                    }
+                }
+            }
+        }
+        Mnemonic::Mul | Mnemonic::Imul if insn.op_count() == 1 => {
+            if let Some(w) = LowerCtx::scalar_op_width(&insn, 0) {
+                if let Some(rhs) = ctx.read_scalar_op(&insn, 0, w) {
+                    let signed = mnem == Mnemonic::Imul;
+                    let lhs = ctx.read_gpr_by_name("rax", w);
+                    let lo = ctx.emit_alu("mul", w, lhs.clone(), rhs.clone());
+                    let hi = ctx.fresh(Ty::Bits(w));
+                    ctx.effects.push(Effect::MulHigh {
+                        out: hi,
+                        lhs,
+                        rhs,
+                        signed,
+                    });
+                    if w == 8 {
+                        let lo16 = ctx.fresh(Ty::Bits(16));
+                        ctx.effects.push(Effect::Cast {
+                            out: lo16,
+                            src: lo,
+                            kind: "zext".into(),
+                        });
+                        let hi16 = ctx.fresh(Ty::Bits(16));
+                        ctx.effects.push(Effect::Cast {
+                            out: hi16,
+                            src: LowerCtx::atom(hi),
+                            kind: "zext".into(),
+                        });
+                        let hi_sh = ctx.emit_alu("shl", 16, LowerCtx::atom(hi16), Atom::int(8, 16));
+                        let ax = ctx.emit_alu("or", 16, LowerCtx::atom(lo16), hi_sh);
+                        ctx.write_gpr_by_name("rax", 16, ax);
+                    } else {
+                        ctx.write_gpr_by_name("rax", w, lo);
+                        ctx.write_gpr_by_name("rdx", w, LowerCtx::atom(hi));
+                    }
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
+        }
+        Mnemonic::Div | Mnemonic::Idiv if insn.op_count() == 1 => {
+            if let Some(w) = LowerCtx::scalar_op_width(&insn, 0) {
+                if matches!(w, 16 | 32 | 64) {
+                    if let Some(rhs) = ctx.read_scalar_op(&insn, 0, w) {
+                        let signed = mnem == Mnemonic::Idiv;
+                        let lhs = ctx.read_gpr_by_name("rax", w);
+                        let high = ctx.read_gpr_by_name("rdx", w);
+                        let q = ctx.fresh(Ty::Bits(w));
+                        let r = ctx.fresh(Ty::Bits(w));
+                        ctx.effects.push(Effect::Div {
+                            out: q,
+                            lhs: lhs.clone(),
+                            high: high.clone(),
+                            rhs: rhs.clone(),
+                            signed,
+                            remainder: false,
+                        });
+                        ctx.effects.push(Effect::Div {
+                            out: r,
+                            lhs,
+                            high,
+                            rhs,
+                            signed,
+                            remainder: true,
+                        });
+                        ctx.write_gpr_by_name("rax", w, LowerCtx::atom(q));
+                        ctx.write_gpr_by_name("rdx", w, LowerCtx::atom(r));
+                        return IcedLowerOutcome::Continue { next_pc };
+                    }
+                }
+            }
+        }
+        Mnemonic::Neg if insn.op_count() == 1 => {
+            if let Some(w) = LowerCtx::scalar_op_width(&insn, 0) {
+                if let Some(v) = ctx.read_scalar_op(&insn, 0, w) {
+                    let out = ctx.fresh(Ty::Bits(w));
+                    let zf = ctx.fresh(Ty::Bool);
+                    let sf = ctx.fresh(Ty::Bool);
+                    let cf = ctx.fresh(Ty::Bool);
+                    let of = ctx.fresh(Ty::Bool);
+                    let pf = ctx.fresh(Ty::Bool);
+                    ctx.effects.push(Effect::Alu {
+                        out,
+                        alu: "sub".into(),
+                        lhs: Atom::int(0, w),
+                        rhs: v,
+                        flags: vec![
+                            ("zero".into(), zf),
+                            ("sign".into(), sf),
+                            ("borrow".into(), cf),
+                            ("overflow".into(), of),
+                            ("parity".into(), pf),
+                        ],
+                    });
+                    if ctx.write_scalar_op(&insn, 0, LowerCtx::atom(out)).is_some() {
+                        ctx.write_flag("ZF", Some(LowerCtx::atom(zf)));
+                        ctx.write_flag("SF", Some(LowerCtx::atom(sf)));
+                        ctx.write_flag("CF", Some(LowerCtx::atom(cf)));
+                        ctx.write_flag("OF", Some(LowerCtx::atom(of)));
+                        ctx.write_flag("PF", Some(LowerCtx::atom(pf)));
+                        return IcedLowerOutcome::Continue { next_pc };
+                    }
+                }
+            }
+        }
+        Mnemonic::Not if insn.op_count() == 1 => {
+            if let Some(w) = LowerCtx::scalar_op_width(&insn, 0) {
+                if let Some(v) = ctx.read_scalar_op(&insn, 0, w) {
+                    let mask = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
+                    let out = ctx.emit_alu("xor", w, v, Atom::int(mask, w));
+                    if ctx.write_scalar_op(&insn, 0, out).is_some() {
+                        return IcedLowerOutcome::Continue { next_pc };
+                    }
+                }
+            }
+        }
+        Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr | Mnemonic::Sar if insn.op_count() == 2 => {
+            if let Some(w) = LowerCtx::scalar_op_width(&insn, 0) {
+                let op = match mnem {
+                    Mnemonic::Shl | Mnemonic::Sal => "shl",
+                    Mnemonic::Shr => "lshr",
+                    _ => "ashr",
+                };
+                let sw = LowerCtx::scalar_op_width(&insn, 1).unwrap_or(w);
+                if let (Some(l), Some(raw_r)) = (
+                    ctx.read_scalar_op(&insn, 0, w),
+                    ctx.read_scalar_op(&insn, 1, sw),
+                ) {
+                    let r = if sw == w {
+                        raw_r
+                    } else {
+                        let z = ctx.fresh(Ty::Bits(w));
+                        ctx.effects.push(Effect::Cast {
+                            out: z,
+                            src: raw_r,
+                            kind: "zext".into(),
+                        });
+                        LowerCtx::atom(z)
+                    };
+                    let res = ctx.emit_alu(op, w, l, r);
+                    if ctx.write_scalar_op(&insn, 0, res.clone()).is_some() {
+                        let dummy = ctx.fresh(Ty::Bits(w));
+                        let zf = ctx.fresh(Ty::Bool);
+                        let sf = ctx.fresh(Ty::Bool);
+                        let pf = ctx.fresh(Ty::Bool);
+                        ctx.effects.push(Effect::Alu {
+                            out: dummy,
+                            alu: "or".into(),
+                            lhs: res,
+                            rhs: Atom::int(0, w),
+                            flags: vec![
+                                ("zero".into(), zf),
+                                ("sign".into(), sf),
+                                ("parity".into(), pf),
+                            ],
+                        });
+                        ctx.write_flag("ZF", Some(LowerCtx::atom(zf)));
+                        ctx.write_flag("SF", Some(LowerCtx::atom(sf)));
+                        ctx.write_flag("PF", Some(LowerCtx::atom(pf)));
+                        return IcedLowerOutcome::Continue { next_pc };
+                    }
+                }
+            }
+        }
+        Mnemonic::Add
+        | Mnemonic::Sub
+        | Mnemonic::And
+        | Mnemonic::Or
+        | Mnemonic::Xor
+        | Mnemonic::Cmp
+        | Mnemonic::Test
+            if insn.op_count() == 2 =>
+        {
+            if let Some(w) = LowerCtx::scalar_op_width(&insn, 0) {
+                let is_cmp_or_test = matches!(mnem, Mnemonic::Cmp | Mnemonic::Test);
+                let alu = match mnem {
+                    Mnemonic::Add => "add",
+                    Mnemonic::Sub | Mnemonic::Cmp => "sub",
+                    Mnemonic::And | Mnemonic::Test => "and",
+                    Mnemonic::Or => "or",
+                    _ => "xor",
+                };
+                if let (Some(l), Some(r)) = (
+                    ctx.read_scalar_op(&insn, 0, w),
+                    ctx.read_scalar_op(&insn, 1, w),
+                ) {
+                    let out = ctx.fresh(Ty::Bits(w));
+                    let zf = ctx.fresh(Ty::Bool);
+                    let sf = ctx.fresh(Ty::Bool);
+                    let pf = ctx.fresh(Ty::Bool);
+                    let mut flags = vec![
+                        ("zero".into(), zf),
+                        ("sign".into(), sf),
+                        ("parity".into(), pf),
+                    ];
+                    let cf_of = if matches!(alu, "add" | "sub") {
+                        let cf = ctx.fresh(Ty::Bool);
+                        let of = ctx.fresh(Ty::Bool);
+                        flags.push((if alu == "sub" { "borrow" } else { "carry" }.into(), cf));
+                        flags.push(("overflow".into(), of));
+                        Some((cf, of))
+                    } else {
+                        None
+                    };
+                    ctx.effects.push(Effect::Alu {
+                        out,
+                        alu: alu.into(),
+                        lhs: l,
+                        rhs: r,
+                        flags,
+                    });
+                    if is_cmp_or_test
+                        || ctx.write_scalar_op(&insn, 0, LowerCtx::atom(out)).is_some()
+                    {
+                        ctx.write_flag("ZF", Some(LowerCtx::atom(zf)));
+                        ctx.write_flag("SF", Some(LowerCtx::atom(sf)));
+                        ctx.write_flag("PF", Some(LowerCtx::atom(pf)));
+                        if let Some((cf, of)) = cf_of {
+                            ctx.write_flag("CF", Some(LowerCtx::atom(cf)));
+                            ctx.write_flag("OF", Some(LowerCtx::atom(of)));
+                        } else {
+                            ctx.write_flag("CF", Some(Atom::bool(false)));
+                            ctx.write_flag("OF", Some(Atom::bool(false)));
+                        }
+                        return IcedLowerOutcome::Continue { next_pc };
+                    }
                 }
             }
         }

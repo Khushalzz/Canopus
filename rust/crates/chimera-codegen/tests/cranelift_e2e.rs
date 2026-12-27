@@ -342,3 +342,63 @@ fn cranelift_android_pic_object_emits_valid_aarch64_elf() {
     assert_aarch64_elf(&artifact.object_bytes, 1 /* ET_REL */);
     assert!(artifact.runtime_c.contains("int main("));
 }
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Linux ELF execution requires qemu-user; mandatory on both Linux CI runners"
+)]
+fn cranelift_e2e_scalar_f32_imul_idiv_rep_stos_matches_interpreter() {
+    // Exercises newly added iced_lower.rs scalar SSE/SSE2 f32/f64 + integer + rep stosq + repz ret:
+    //   mov eax, 7; cvtsi2ss xmm0, eax
+    //   mov ecx, 3; cvtsi2ss xmm1, ecx
+    //   mulss xmm0, xmm1         -> 21.0f
+    //   cvtss2sd xmm0, xmm0      -> 21.0d
+    //   addsd xmm0, xmm0         -> 42.0d
+    //   cvtsd2ss xmm0, xmm0      -> 42.0f
+    //   cvttss2si eax, xmm0      -> 42
+    //   imul eax, eax, 2         -> 84
+    //   neg eax                  -> -84
+    //   cdq; mov ecx, -4; idiv ecx -> 21
+    //   lea rdi, [0x402000]; mov rcx, 2; mov rdx, rax; mov eax, 9; rep stosq; mov eax, edx
+    //   add eax, [0x402008]      -> 21 + 9 = 30
+    //   repz ret
+    let code = vec![
+        0xb8, 0x07, 0x00, 0x00, 0x00, // mov eax, 7
+        0xf3, 0x0f, 0x2a, 0xc0, // cvtsi2ss xmm0, eax
+        0xb9, 0x03, 0x00, 0x00, 0x00, // mov ecx, 3
+        0xf3, 0x0f, 0x2a, 0xc9, // cvtsi2ss xmm1, ecx
+        0xf3, 0x0f, 0x59, 0xc1, // mulss xmm0, xmm1
+        0xf3, 0x0f, 0x5a, 0xc0, // cvtss2sd xmm0, xmm0
+        0xf2, 0x0f, 0x58, 0xc0, // addsd xmm0, xmm0
+        0xf2, 0x0f, 0x5a, 0xc0, // cvtsd2ss xmm0, xmm0
+        0xf3, 0x0f, 0x2c, 0xc0, // cvttss2si eax, xmm0
+        0x6b, 0xc0, 0x02, // imul eax, eax, 2
+        0xf7, 0xd8, // neg eax
+        0x99, // cdq
+        0xb9, 0xfc, 0xff, 0xff, 0xff, // mov ecx, -4
+        0xf7, 0xf9, // idiv ecx
+        0x89, 0xc2, // mov edx, eax
+        0xbf, 0x00, 0x20, 0x40, 0x00, // mov edi, 0x402000
+        0xb9, 0x02, 0x00, 0x00, 0x00, // mov ecx, 2
+        0xb8, 0x09, 0x00, 0x00, 0x00, // mov eax, 9
+        0xf3, 0x48, 0xab, // rep stosq
+        0x89, 0xd0, // mov eax, edx
+        0x03, 0x05, 0x00, 0x00, 0x00, 0x00, // dummy replaced below
+        0xf3, 0xc3, // repz ret
+    ];
+    // Fix RIP-relative disp for add eax, [0x402008] (at 0x401049, next=0x40104f) -> disp = 0x402008 - 0x40104f
+    let mut code = code;
+    let disp_pos = code.len() - 6;
+    let next_rip = 0x401000u64 + (disp_pos as u64) + 4;
+    let disp = (0x402008i64 - next_rip as i64) as i32;
+    code[disp_pos..disp_pos + 4].copy_from_slice(&disp.to_le_bytes());
+
+    let lifted = lift_image(&synthetic_image(code, vec![0; 64]), &LiftConfig::default())
+        .expect("lift star-like scalar f32/int/rep stosq");
+    let oracle = evaluate(&lifted.program, &EvalOptions::default()).expect("interp oracle");
+    assert_eq!(oracle.status, 30);
+
+    let (native_status, _) = compile_link_and_run_aarch64("star_ops", &lifted.program);
+    assert_eq!(native_status, i32::from(oracle.status));
+}

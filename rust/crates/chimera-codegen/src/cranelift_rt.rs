@@ -183,7 +183,12 @@ void chimera_rt_fault(int64_t code, uint64_t pc, const char *msg) {
     c.push_str("    NULL\n};\n");
 
     // Emit external stub table metadata.
-    writeln!(c, "#define CHIMERA_EXT_STUB_COUNT {}", program.external_stubs.len()).unwrap();
+    writeln!(
+        c,
+        "#define CHIMERA_EXT_STUB_COUNT {}",
+        program.external_stubs.len()
+    )
+    .unwrap();
     if program.external_stubs.is_empty() {
         c.push_str("static const ChimeraExtStub *const chimera_ext_stubs = NULL;\n");
     } else {
@@ -198,7 +203,10 @@ void chimera_rt_fault(int64_t code, uint64_t pc, const char *msg) {
             writeln!(
                 c,
                 "    {{ 0x{:016x}ULL, {abi_id}, {}, {}, {}, \"{lib}\", \"{sym}\" }},",
-                s.stub_va, s.arg_count, s.fp_args, u8::from(s.has_fp_ret)
+                s.stub_va,
+                s.arg_count,
+                s.fp_args,
+                u8::from(s.has_fp_ret)
             )
             .unwrap();
         }
@@ -1153,6 +1161,24 @@ int canopus_guest_run(int argc, char **argv, void *bridge_ctx) {
                 c,
                 "    memcpy(chimera_segs[{idx}].data, chimera_seg_init_{idx}, {});",
                 seg.data.len()
+            )
+            .unwrap();
+        }
+    }
+
+    // Populate guest global imports (e.g. R_X86_64_COPY for stdin/stdout/stderr).
+    for gi in &program.guest_imports {
+        let host_expr = match gi.symbol.as_str() {
+            "stdin" => Some("vm.host_stdin_va"),
+            "stdout" => Some("vm.host_stdout_va"),
+            "stderr" => Some("vm.host_stderr_va"),
+            _ => None,
+        };
+        if let Some(expr) = host_expr {
+            writeln!(
+                c,
+                "    if ({expr}) chimera_rt_store(&vm, 0x{:016x}ULL, 8, {expr}, 0);",
+                gi.guest_va
             )
             .unwrap();
         }

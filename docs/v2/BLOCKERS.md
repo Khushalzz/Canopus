@@ -22,10 +22,10 @@ Ordered by impact on real executable admission. Each entry: status, evidence, ne
 |---|---|---|---|---|
 | B1 | Archived lifter incomplete after `7010b7d` archive move (`__main__.py`, `runner.py`, `metadata.py` absent from `archive/lifter-research/chimera/`) | **Resolved** (`f1b0bbe` restored from `61113d6` into `v2/lifter/`) | `docs/v2/BASELINE.md` | Main |
 | B2 | Musl saved-register target lost across memset/joins | String probe resolved with bounded historical-target whitelist and runtime guards; argv/allocation expansion pending | evidence/v2/musl-aot-sprint2.json | Solo |
-| B3 | Conditional register definedness at joins (e.g. BSR zero-input: destination undefined, only ZF defined) | Open — Worker A | `NEXT-AGENT-HANDOFF.md` | Worker A |
-| B4 | DBT 512-block cap blocks larger guests (mini-libc argv 1566 blocks, alloc 652 blocks) | Open — design: per-block/resource limits preserved; needs verified scaling | `sprint-application-3.md` | Worker A / Main |
+| B3 | Conditional register definedness at joins (e.g. BSR zero-input: destination undefined, only ZF defined) | **Resolved in v2 lifter** (`Facts.join` strict must-defined + `maybe_defined`, `BSR`/`BSF` runtime select) | `v2/lifter/tests/test_stage2_dbt_and_joins.py` | Main |
+| B4 | DBT 512-block cap blocks larger guests (mini-libc argv 1566 blocks, alloc 652 blocks) | **Resolved in v2 lifter** (`dbt.MAX_BLOCKS = 4096` with bounded per-block/step limits) | `v2/lifter/tests/test_stage2_dbt_and_joins.py` | Main |
 | B5 | GCC emits `endbr64` | Resolved in restored v2 lifter (`b64f06f`); archive unchanged | exact encoding no-op admission | Solo |
-| B6 | TLS / static TLS loader not integrated into main admission path | Open — audit `origin/feat/static-tls-loader` | git branches | Worker A |
+| B6 | TLS / static TLS loader not integrated into main admission path | **Integrated in v2 lifter/tools** (`allow_tls_metadata=True` gated on `linux_entry and allow_linux_runtime`) | `v2/lifter/tests/test_static_tls_loader.py` | Main |
 | B7 | Windows PE loading, relocations, imports, Win64 ABI and Win32 APIs | Limited foundation integrated (`d1fccdb`); real application compatibility open | v2/lifter/chimera/{pe_loader,pe_reloc,win32_abi,win32_imports}.py | Solo |
 | B8 | Rust native ARM64 backend | Functional scalar/vector/NEON/TLS/startup runtime and executable emission; genuine musl string native parity achieved; broader instruction/runtime migration pending | rust/crates/chimera-codegen; native receipts | Solo |
 | B9 | Android NDK/Bionic executable emission | API 28 ARM64 PIE artifacts produced with official NDK r30; physical execution and broader OS compatibility open | Android ELF ident/interpreter/dependency validation | Solo |

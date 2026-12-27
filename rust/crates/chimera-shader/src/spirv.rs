@@ -1,12 +1,9 @@
 //! Strictly ordered SPIR-V 1.3 binary emitter targeting Vulkan 1.1.
 //!
-//! Emits Adreno-safe SSA patterns matching `glslc`:
-//! - No unused vector/bool/uint types or constants.
-//! - No `OpLoad` from `Output` storage-class variables (shadowed in `Function` temps).
-//! - Uses `OpCompositeInsert` / `OpCompositeExtract` + `OpCompositeConstruct` instead of
-//!   cross-vector `OpVectorShuffle` (index >= 4) for partial write masks.
-//! - Uses scalar `OpAccessChain` + `OpLoad` + `OpCompositeConstruct` for uniform broadcasts.
-//! - Uses the standard 4-member `gl_PerVertex` output block in vertex shaders.
+//! Lowers straight-line DXBC SM4/SM5 register operations directly to pure SSA values
+//! (no `Function` temp `OpVariable` loads/stores, no `OpLoad` from `Output`, no
+//! cross-vector `OpVectorShuffle`, and scalar `OpAccessChain` uniform broadcasts),
+//! matching `glslc` output patterns proven on Adreno 619 Vulkan 1.1.128.
 
 use crate::dxbc::{
     DxbcInsn, DxbcProgram, Operand, OperandKind, OperandModifier, ShaderStage, SignatureElement,
@@ -50,7 +47,6 @@ const OP_MEMBER_DECORATE: u32 = 72;
 const OP_VECTOR_SHUFFLE: u32 = 79;
 const OP_COMPOSITE_CONSTRUCT: u32 = 80;
 const OP_COMPOSITE_EXTRACT: u32 = 81;
-const OP_COMPOSITE_INSERT: u32 = 82;
 const OP_BITCAST: u32 = 124;
 const OP_FNEGATE: u32 = 127;
 const OP_FADD: u32 = 129;
@@ -83,7 +79,6 @@ const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 const SC_INPUT: u32 = 1;
 const SC_UNIFORM: u32 = 2;
 const SC_OUTPUT: u32 = 3;
-const SC_FUNCTION: u32 = 7;
 
 const DEC_BLOCK: u32 = 2;
 const DEC_ARRAY_STRIDE: u32 = 6;
@@ -118,16 +113,6 @@ fn encode_spirv_string(s: &str) -> Vec<u32> {
         .collect()
 }
 
-fn single_mask_comp(mask: u8) -> Option<u32> {
-    match mask {
-        0x1 => Some(0),
-        0x2 => Some(1),
-        0x4 => Some(2),
-        0x8 => Some(3),
-        _ => None,
-    }
-}
-
 fn broadcast_comp(swz: [u8; 4]) -> Option<u32> {
     if swz[0] == swz[1] && swz[1] == swz[2] && swz[2] == swz[3] {
         Some(swz[0] as u32)
@@ -136,26 +121,29 @@ fn broadcast_comp(swz: [u8; 4]) -> Option<u32> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RegVal {
+    Vec(u32),
+    Comps([u32; 4]),
+}
+
 struct SpirvBuilder {
     next_id: u32,
     names: Vec<u32>,
     decorations: Vec<u32>,
     types_consts_globals: Vec<u32>,
-    fn_vars: Vec<u32>,
     body: Vec<u32>,
     ext_glsl: u32,
     ty_void: u32,
     ty_fn_void: u32,
     ty_float: u32,
     ty_v4float: u32,
-    // Lazily emitted types/pointers/constants to avoid unused declarations.
     ty_bool: Option<u32>,
     ty_v4bool: Option<u32>,
     ty_int: Option<u32>,
     ty_uint: Option<u32>,
     ty_v4uint: Option<u32>,
     ty_v3float: Option<u32>,
-    ty_ptr_fn_v4: Option<u32>,
     ty_ptr_in_v4: Option<u32>,
     ty_ptr_out_v4: Option<u32>,
     ty_ptr_unif_v4: Option<u32>,
@@ -176,7 +164,6 @@ impl SpirvBuilder {
             names: Vec::new(),
             decorations: Vec::new(),
             types_consts_globals: Vec::new(),
-            fn_vars: Vec::new(),
             body: Vec::new(),
             ext_glsl: 0,
             ty_void: 0,
@@ -189,7 +176,6 @@ impl SpirvBuilder {
             ty_uint: None,
             ty_v4uint: None,
             ty_v3float: None,
-            ty_ptr_fn_v4: None,
             ty_ptr_in_v4: None,
             ty_ptr_out_v4: None,
             ty_ptr_unif_v4: None,
@@ -319,20 +305,6 @@ impl SpirvBuilder {
             &[id, self.ty_float, 3],
         );
         self.ty_v3float = Some(id);
-        id
-    }
-
-    fn get_ptr_fn_v4(&mut self) -> u32 {
-        if let Some(id) = self.ty_ptr_fn_v4 {
-            return id;
-        }
-        let id = self.alloc_id();
-        push_insn(
-            &mut self.types_consts_globals,
-            OP_TYPE_POINTER,
-            &[id, SC_FUNCTION, self.ty_v4float],
-        );
-        self.ty_ptr_fn_v4 = Some(id);
         id
     }
 
@@ -573,29 +545,56 @@ impl SpirvBuilder {
         s
     }
 
-    fn emit_merge_masked(&mut self, old: u32, val: u32, mask: u8) -> u32 {
-        if let Some(comp) = single_mask_comp(mask) {
-            let s = self.emit_extract_f32(val, comp);
-            let out = self.alloc_id();
-            push_insn(
-                &mut self.body,
-                OP_COMPOSITE_INSERT,
-                &[self.ty_v4float, out, s, old, comp],
-            );
-            return out;
+    fn materialize_vec(&mut self, rv: RegVal) -> u32 {
+        match rv {
+            RegVal::Vec(id) => id,
+            RegVal::Comps([c0, c1, c2, c3]) => {
+                let id = self.alloc_id();
+                push_insn(
+                    &mut self.body,
+                    OP_COMPOSITE_CONSTRUCT,
+                    &[self.ty_v4float, id, c0, c1, c2, c3],
+                );
+                id
+            }
+        }
+    }
+
+    fn extract_reg_comp(&mut self, rv: RegVal, comp: u32) -> u32 {
+        match rv {
+            RegVal::Comps(cs) => cs[comp as usize],
+            RegVal::Vec(id) => self.emit_extract_f32(id, comp),
+        }
+    }
+
+    fn merge_vec(&mut self, old: RegVal, val_id: u32, mask: u8) -> RegVal {
+        if mask == 0x0F {
+            return RegVal::Vec(val_id);
         }
         let mut comps = [0u32; 4];
         for i in 0..4u32 {
-            let src = if (mask & (1 << i)) != 0 { val } else { old };
-            comps[i as usize] = self.emit_extract_f32(src, i);
+            comps[i as usize] = if (mask & (1 << i)) != 0 {
+                self.emit_extract_f32(val_id, i)
+            } else {
+                self.extract_reg_comp(old, i)
+            };
         }
-        let out = self.alloc_id();
-        push_insn(
-            &mut self.body,
-            OP_COMPOSITE_CONSTRUCT,
-            &[self.ty_v4float, out, comps[0], comps[1], comps[2], comps[3]],
-        );
-        out
+        RegVal::Comps(comps)
+    }
+
+    fn merge_scalar(&mut self, old: RegVal, scalar_id: u32, mask: u8) -> RegVal {
+        if mask == 0x0F {
+            return RegVal::Vec(self.emit_splat_f32(scalar_id));
+        }
+        let mut comps = [0u32; 4];
+        for i in 0..4u32 {
+            comps[i as usize] = if (mask & (1 << i)) != 0 {
+                scalar_id
+            } else {
+                self.extract_reg_comp(old, i)
+            };
+        }
+        RegVal::Comps(comps)
     }
 }
 
@@ -617,101 +616,6 @@ pub fn emit_spirv_from_program(
     b.op_name(main_id, "main");
 
     let mut interface_ids = Vec::new();
-    let mut input_vars: BTreeMap<u32, u32> = BTreeMap::new();
-    for decl in &program.inputs {
-        if input_vars.contains_key(&decl.register) {
-            continue;
-        }
-        if decl.sys_value.is_some() {
-            return Err(MediaError::UnsupportedShader);
-        }
-        let ptr_in = b.get_ptr_in_v4();
-        let var_id = b.alloc_id();
-        push_insn(
-            &mut b.types_consts_globals,
-            OP_VARIABLE,
-            &[ptr_in, var_id, SC_INPUT],
-        );
-        b.op_name(var_id, &format!("in_v{}", decl.register));
-        b.op_decorate(var_id, DEC_LOCATION, &[decl.register]);
-        interface_ids.push(var_id);
-        input_vars.insert(decl.register, var_id);
-    }
-
-    // Track which output registers receive partial writes or are read back, so we shadow them
-    // in a Function-storage-class variable and never emit OpLoad on an Output variable.
-    let mut output_needs_shadow: BTreeMap<u32, bool> = BTreeMap::new();
-    for insn in &program.instructions {
-        let check_src_out = |op: &Operand, map: &mut BTreeMap<u32, bool>| {
-            if let OperandKind::Output(reg) = op.kind {
-                map.insert(reg, true);
-            }
-        };
-        let dst_opt = match *insn {
-            DxbcInsn::Mov { dst, src0, .. } => {
-                check_src_out(&src0, &mut output_needs_shadow);
-                Some(dst)
-            }
-            DxbcInsn::Add {
-                dst, src0, src1, ..
-            }
-            | DxbcInsn::Mul {
-                dst, src0, src1, ..
-            }
-            | DxbcInsn::Dp3 {
-                dst, src0, src1, ..
-            }
-            | DxbcInsn::Dp4 {
-                dst, src0, src1, ..
-            }
-            | DxbcInsn::Min {
-                dst, src0, src1, ..
-            }
-            | DxbcInsn::Max {
-                dst, src0, src1, ..
-            }
-            | DxbcInsn::Lt { dst, src0, src1 }
-            | DxbcInsn::Ge { dst, src0, src1 }
-            | DxbcInsn::Eq { dst, src0, src1 } => {
-                check_src_out(&src0, &mut output_needs_shadow);
-                check_src_out(&src1, &mut output_needs_shadow);
-                Some(dst)
-            }
-            DxbcInsn::Mad {
-                dst,
-                src0,
-                src1,
-                src2,
-                ..
-            } => {
-                check_src_out(&src0, &mut output_needs_shadow);
-                check_src_out(&src1, &mut output_needs_shadow);
-                check_src_out(&src2, &mut output_needs_shadow);
-                Some(dst)
-            }
-            DxbcInsn::Movc {
-                dst,
-                cond,
-                src_true,
-                src_false,
-                ..
-            } => {
-                check_src_out(&cond, &mut output_needs_shadow);
-                check_src_out(&src_true, &mut output_needs_shadow);
-                check_src_out(&src_false, &mut output_needs_shadow);
-                Some(dst)
-            }
-            DxbcInsn::Ret => None,
-        };
-        if let Some(dst) = dst_opt {
-            if let OperandKind::Output(reg) = dst.kind {
-                if dst.write_mask != 0x0F {
-                    output_needs_shadow.insert(reg, true);
-                }
-            }
-        }
-    }
-
     let mut output_vars: BTreeMap<u32, (u32, bool)> = BTreeMap::new();
     let mut pos_perv_var: Option<u32> = None;
     for decl in &program.outputs {
@@ -728,7 +632,7 @@ pub fn emit_spirv_from_program(
             let perv_var = match pos_perv_var {
                 Some(id) => id,
                 None => {
-                    // Emit standard 4-member gl_PerVertex matching glslc for maximum Adreno compat.
+                    // Emit standard 4-member gl_PerVertex matching glslc for Adreno compat.
                     let uint_1 = b.get_u32(1);
                     let arr_f1 = b.alloc_id();
                     push_insn(
@@ -789,6 +693,27 @@ pub fn emit_spirv_from_program(
             interface_ids.push(var_id);
             output_vars.insert(decl.register, (var_id, false));
         }
+    }
+
+    let mut input_vars: BTreeMap<u32, u32> = BTreeMap::new();
+    for decl in &program.inputs {
+        if input_vars.contains_key(&decl.register) {
+            continue;
+        }
+        if decl.sys_value.is_some() {
+            return Err(MediaError::UnsupportedShader);
+        }
+        let ptr_in = b.get_ptr_in_v4();
+        let var_id = b.alloc_id();
+        push_insn(
+            &mut b.types_consts_globals,
+            OP_VARIABLE,
+            &[ptr_in, var_id, SC_INPUT],
+        );
+        b.op_name(var_id, &format!("in_v{}", decl.register));
+        b.op_decorate(var_id, DEC_LOCATION, &[decl.register]);
+        interface_ids.push(var_id);
+        input_vars.insert(decl.register, var_id);
     }
 
     // Track max accessed CB element per slot so size-0 CB declarations get an exact array bound.
@@ -884,38 +809,19 @@ pub fn emit_spirv_from_program(
         cb_vars.insert(slot, var_id);
     }
 
-    // Declare function-local temporary registers r0..r(N-1) at the top of the entry block.
-    let mut temp_vars = Vec::with_capacity(program.temp_count as usize);
-    for i in 0..program.temp_count {
-        let ptr_fn = b.get_ptr_fn_v4();
-        let var_id = b.alloc_id();
-        push_insn(&mut b.fn_vars, OP_VARIABLE, &[ptr_fn, var_id, SC_FUNCTION]);
-        b.op_name(var_id, &format!("r{i}"));
-        let zero = b.get_v4f32([0.0, 0.0, 0.0, 0.0]);
-        push_insn(&mut b.body, OP_STORE, &[var_id, zero]);
-        temp_vars.push(var_id);
-    }
+    // Pure SSA register state for single-block DXBC programs.
+    let f0 = b.get_f32(0.0);
+    let zero_comps = RegVal::Comps([f0, f0, f0, f0]);
+    let mut temp_ssa: Vec<RegVal> = vec![zero_comps; program.temp_count as usize];
+    let mut output_ssa: BTreeMap<u32, RegVal> =
+        output_vars.keys().map(|&r| (r, zero_comps)).collect();
+    let mut output_written: BTreeMap<u32, bool> = BTreeMap::new();
 
-    // Shadow any partially-written or read-back output register in a Function-local variable.
-    let mut output_shadows: BTreeMap<u32, u32> = BTreeMap::new();
-    for &reg in output_vars.keys() {
-        if output_needs_shadow.get(&reg).copied().unwrap_or(false) {
-            let ptr_fn = b.get_ptr_fn_v4();
-            let shadow_id = b.alloc_id();
-            push_insn(
-                &mut b.fn_vars,
-                OP_VARIABLE,
-                &[ptr_fn, shadow_id, SC_FUNCTION],
-            );
-            b.op_name(shadow_id, &format!("o{reg}_shadow"));
-            let zero = b.get_v4f32([0.0, 0.0, 0.0, 0.0]);
-            push_insn(&mut b.body, OP_STORE, &[shadow_id, zero]);
-            output_shadows.insert(reg, shadow_id);
-        }
-    }
-
-    let load_src = |b: &mut SpirvBuilder, op: &Operand| -> Result<u32, MediaError> {
-        // Fast path matching glslc: scalar load + splat for cbN[elem].xxxx style broadcasts.
+    let load_src = |b: &mut SpirvBuilder,
+                    temp_ssa: &[RegVal],
+                    output_ssa: &BTreeMap<u32, RegVal>,
+                    op: &Operand|
+     -> Result<u32, MediaError> {
         if let OperandKind::ConstantBuffer { slot, element } = op.kind {
             if let Some(comp) = broadcast_comp(op.swizzle) {
                 let cb_var = *cb_vars.get(&slot).ok_or(MediaError::UnsupportedShader)?;
@@ -952,12 +858,10 @@ pub fn emit_spirv_from_program(
 
         let base_val = match op.kind {
             OperandKind::Temp(idx) => {
-                let ptr = *temp_vars
+                let rv = *temp_ssa
                     .get(idx as usize)
                     .ok_or(MediaError::UnsupportedShader)?;
-                let v = b.alloc_id();
-                push_insn(&mut b.body, OP_LOAD, &[b.ty_v4float, v, ptr]);
-                v
+                b.materialize_vec(rv)
             }
             OperandKind::Input(reg) => {
                 let ptr = *input_vars.get(&reg).ok_or(MediaError::UnsupportedShader)?;
@@ -966,12 +870,8 @@ pub fn emit_spirv_from_program(
                 v
             }
             OperandKind::Output(reg) => {
-                let shadow = *output_shadows
-                    .get(&reg)
-                    .ok_or(MediaError::UnsupportedShader)?;
-                let v = b.alloc_id();
-                push_insn(&mut b.body, OP_LOAD, &[b.ty_v4float, v, shadow]);
-                v
+                let rv = *output_ssa.get(&reg).ok_or(MediaError::UnsupportedShader)?;
+                b.materialize_vec(rv)
             }
             OperandKind::ConstantBuffer { slot, element } => {
                 let cb_var = *cb_vars.get(&slot).ok_or(MediaError::UnsupportedShader)?;
@@ -1036,104 +936,66 @@ pub fn emit_spirv_from_program(
         })
     };
 
-    let store_dst = |b: &mut SpirvBuilder, dst: &Operand, val: u32| -> Result<(), MediaError> {
+    let write_vec = |b: &mut SpirvBuilder,
+                     temp_ssa: &mut [RegVal],
+                     output_ssa: &mut BTreeMap<u32, RegVal>,
+                     output_written: &mut BTreeMap<u32, bool>,
+                     dst: &Operand,
+                     val: u32|
+     -> Result<(), MediaError> {
         match dst.kind {
             OperandKind::Null => Ok(()),
             OperandKind::Temp(idx) => {
-                let ptr = *temp_vars
-                    .get(idx as usize)
+                let slot = temp_ssa
+                    .get_mut(idx as usize)
                     .ok_or(MediaError::UnsupportedShader)?;
-                if dst.write_mask == 0x0F {
-                    push_insn(&mut b.body, OP_STORE, &[ptr, val]);
-                } else {
-                    let old = b.alloc_id();
-                    push_insn(&mut b.body, OP_LOAD, &[b.ty_v4float, old, ptr]);
-                    let merged = b.emit_merge_masked(old, val, dst.write_mask);
-                    push_insn(&mut b.body, OP_STORE, &[ptr, merged]);
-                }
+                *slot = b.merge_vec(*slot, val, dst.write_mask);
                 Ok(())
             }
             OperandKind::Output(reg) => {
-                if !output_vars.contains_key(&reg) {
-                    return Err(MediaError::UnsupportedShader);
-                }
-                if let Some(&shadow) = output_shadows.get(&reg) {
-                    if dst.write_mask == 0x0F {
-                        push_insn(&mut b.body, OP_STORE, &[shadow, val]);
-                    } else {
-                        let old = b.alloc_id();
-                        push_insn(&mut b.body, OP_LOAD, &[b.ty_v4float, old, shadow]);
-                        let merged = b.emit_merge_masked(old, val, dst.write_mask);
-                        push_insn(&mut b.body, OP_STORE, &[shadow, merged]);
-                    }
-                    return Ok(());
-                }
-                let &(var_id, is_pos) = &output_vars[&reg];
-                let out_ptr = if is_pos {
-                    let iz = b.get_i32(0);
-                    let ptr_out = b.get_ptr_out_v4();
-                    let p = b.alloc_id();
-                    push_insn(&mut b.body, OP_ACCESS_CHAIN, &[ptr_out, p, var_id, iz]);
-                    p
-                } else {
-                    var_id
-                };
-                push_insn(&mut b.body, OP_STORE, &[out_ptr, val]);
+                let slot = output_ssa
+                    .get_mut(&reg)
+                    .ok_or(MediaError::UnsupportedShader)?;
+                *slot = b.merge_vec(*slot, val, dst.write_mask);
+                output_written.insert(reg, true);
                 Ok(())
             }
             _ => Err(MediaError::UnsupportedShader),
         }
     };
 
-    let store_dst_scalar = |b: &mut SpirvBuilder,
-                            dst: &Operand,
-                            scalar_val: u32,
-                            saturate: bool|
+    let write_scalar = |b: &mut SpirvBuilder,
+                        temp_ssa: &mut [RegVal],
+                        output_ssa: &mut BTreeMap<u32, RegVal>,
+                        output_written: &mut BTreeMap<u32, bool>,
+                        dst: &Operand,
+                        scalar_val: u32,
+                        saturate: bool|
      -> Result<(), MediaError> {
-        let scalar = if saturate {
+        if saturate {
             let splat = b.emit_splat_f32(scalar_val);
             let clamped = b.apply_saturate(splat, true);
-            return store_dst(b, dst, clamped);
-        } else {
-            scalar_val
-        };
-        if let Some(comp) = single_mask_comp(dst.write_mask) {
-            match dst.kind {
-                OperandKind::Null => return Ok(()),
-                OperandKind::Temp(idx) => {
-                    let ptr = *temp_vars
-                        .get(idx as usize)
-                        .ok_or(MediaError::UnsupportedShader)?;
-                    let old = b.alloc_id();
-                    push_insn(&mut b.body, OP_LOAD, &[b.ty_v4float, old, ptr]);
-                    let inserted = b.alloc_id();
-                    push_insn(
-                        &mut b.body,
-                        OP_COMPOSITE_INSERT,
-                        &[b.ty_v4float, inserted, scalar, old, comp],
-                    );
-                    push_insn(&mut b.body, OP_STORE, &[ptr, inserted]);
-                    return Ok(());
-                }
-                OperandKind::Output(reg) => {
-                    if let Some(&shadow) = output_shadows.get(&reg) {
-                        let old = b.alloc_id();
-                        push_insn(&mut b.body, OP_LOAD, &[b.ty_v4float, old, shadow]);
-                        let inserted = b.alloc_id();
-                        push_insn(
-                            &mut b.body,
-                            OP_COMPOSITE_INSERT,
-                            &[b.ty_v4float, inserted, scalar, old, comp],
-                        );
-                        push_insn(&mut b.body, OP_STORE, &[shadow, inserted]);
-                        return Ok(());
-                    }
-                }
-                _ => return Err(MediaError::UnsupportedShader),
-            }
+            return write_vec(b, temp_ssa, output_ssa, output_written, dst, clamped);
         }
-        let splat = b.emit_splat_f32(scalar);
-        store_dst(b, dst, splat)
+        match dst.kind {
+            OperandKind::Null => Ok(()),
+            OperandKind::Temp(idx) => {
+                let slot = temp_ssa
+                    .get_mut(idx as usize)
+                    .ok_or(MediaError::UnsupportedShader)?;
+                *slot = b.merge_scalar(*slot, scalar_val, dst.write_mask);
+                Ok(())
+            }
+            OperandKind::Output(reg) => {
+                let slot = output_ssa
+                    .get_mut(&reg)
+                    .ok_or(MediaError::UnsupportedShader)?;
+                *slot = b.merge_scalar(*slot, scalar_val, dst.write_mask);
+                output_written.insert(reg, true);
+                Ok(())
+            }
+            _ => Err(MediaError::UnsupportedShader),
+        }
     };
 
     for insn in &program.instructions {
@@ -1143,9 +1005,16 @@ pub fn emit_spirv_from_program(
                 src0,
                 saturate,
             } => {
-                let v = load_src(&mut b, &src0)?;
+                let v = load_src(&mut b, &temp_ssa, &output_ssa, &src0)?;
                 let v = b.apply_saturate(v, saturate);
-                store_dst(&mut b, &dst, v)?;
+                write_vec(
+                    &mut b,
+                    &mut temp_ssa,
+                    &mut output_ssa,
+                    &mut output_written,
+                    &dst,
+                    v,
+                )?;
             }
             DxbcInsn::Add {
                 dst,
@@ -1153,11 +1022,18 @@ pub fn emit_spirv_from_program(
                 src1,
                 saturate,
             } => {
-                let a = load_src(&mut b, &src0)?;
-                let c = load_src(&mut b, &src1)?;
+                let a = load_src(&mut b, &temp_ssa, &output_ssa, &src0)?;
+                let c = load_src(&mut b, &temp_ssa, &output_ssa, &src1)?;
                 let r = b.emit_bin_v4(OP_FADD, a, c);
                 let r = b.apply_saturate(r, saturate);
-                store_dst(&mut b, &dst, r)?;
+                write_vec(
+                    &mut b,
+                    &mut temp_ssa,
+                    &mut output_ssa,
+                    &mut output_written,
+                    &dst,
+                    r,
+                )?;
             }
             DxbcInsn::Mul {
                 dst,
@@ -1165,11 +1041,18 @@ pub fn emit_spirv_from_program(
                 src1,
                 saturate,
             } => {
-                let a = load_src(&mut b, &src0)?;
-                let c = load_src(&mut b, &src1)?;
+                let a = load_src(&mut b, &temp_ssa, &output_ssa, &src0)?;
+                let c = load_src(&mut b, &temp_ssa, &output_ssa, &src1)?;
                 let r = b.emit_bin_v4(OP_FMUL, a, c);
                 let r = b.apply_saturate(r, saturate);
-                store_dst(&mut b, &dst, r)?;
+                write_vec(
+                    &mut b,
+                    &mut temp_ssa,
+                    &mut output_ssa,
+                    &mut output_written,
+                    &dst,
+                    r,
+                )?;
             }
             DxbcInsn::Mad {
                 dst,
@@ -1178,13 +1061,20 @@ pub fn emit_spirv_from_program(
                 src2,
                 saturate,
             } => {
-                let a = load_src(&mut b, &src0)?;
-                let c = load_src(&mut b, &src1)?;
-                let d = load_src(&mut b, &src2)?;
+                let a = load_src(&mut b, &temp_ssa, &output_ssa, &src0)?;
+                let c = load_src(&mut b, &temp_ssa, &output_ssa, &src1)?;
+                let d = load_src(&mut b, &temp_ssa, &output_ssa, &src2)?;
                 let m = b.emit_bin_v4(OP_FMUL, a, c);
                 let r = b.emit_bin_v4(OP_FADD, m, d);
                 let r = b.apply_saturate(r, saturate);
-                store_dst(&mut b, &dst, r)?;
+                write_vec(
+                    &mut b,
+                    &mut temp_ssa,
+                    &mut output_ssa,
+                    &mut output_written,
+                    &dst,
+                    r,
+                )?;
             }
             DxbcInsn::Dp3 {
                 dst,
@@ -1192,8 +1082,8 @@ pub fn emit_spirv_from_program(
                 src1,
                 saturate,
             } => {
-                let a = load_src(&mut b, &src0)?;
-                let c = load_src(&mut b, &src1)?;
+                let a = load_src(&mut b, &temp_ssa, &output_ssa, &src0)?;
+                let c = load_src(&mut b, &temp_ssa, &output_ssa, &src1)?;
                 let v3 = b.get_ty_v3float();
                 let a3 = b.alloc_id();
                 push_insn(&mut b.body, OP_VECTOR_SHUFFLE, &[v3, a3, a, a, 0, 1, 2]);
@@ -1201,7 +1091,15 @@ pub fn emit_spirv_from_program(
                 push_insn(&mut b.body, OP_VECTOR_SHUFFLE, &[v3, c3, c, c, 0, 1, 2]);
                 let dot = b.alloc_id();
                 push_insn(&mut b.body, OP_DOT, &[b.ty_float, dot, a3, c3]);
-                store_dst_scalar(&mut b, &dst, dot, saturate)?;
+                write_scalar(
+                    &mut b,
+                    &mut temp_ssa,
+                    &mut output_ssa,
+                    &mut output_written,
+                    &dst,
+                    dot,
+                    saturate,
+                )?;
             }
             DxbcInsn::Dp4 {
                 dst,
@@ -1209,11 +1107,19 @@ pub fn emit_spirv_from_program(
                 src1,
                 saturate,
             } => {
-                let a = load_src(&mut b, &src0)?;
-                let c = load_src(&mut b, &src1)?;
+                let a = load_src(&mut b, &temp_ssa, &output_ssa, &src0)?;
+                let c = load_src(&mut b, &temp_ssa, &output_ssa, &src1)?;
                 let dot = b.alloc_id();
                 push_insn(&mut b.body, OP_DOT, &[b.ty_float, dot, a, c]);
-                store_dst_scalar(&mut b, &dst, dot, saturate)?;
+                write_scalar(
+                    &mut b,
+                    &mut temp_ssa,
+                    &mut output_ssa,
+                    &mut output_written,
+                    &dst,
+                    dot,
+                    saturate,
+                )?;
             }
             DxbcInsn::Min {
                 dst,
@@ -1221,11 +1127,18 @@ pub fn emit_spirv_from_program(
                 src1,
                 saturate,
             } => {
-                let a = load_src(&mut b, &src0)?;
-                let c = load_src(&mut b, &src1)?;
+                let a = load_src(&mut b, &temp_ssa, &output_ssa, &src0)?;
+                let c = load_src(&mut b, &temp_ssa, &output_ssa, &src1)?;
                 let r = b.emit_ext_glsl(GLSL_FMIN, &[a, c]);
                 let r = b.apply_saturate(r, saturate);
-                store_dst(&mut b, &dst, r)?;
+                write_vec(
+                    &mut b,
+                    &mut temp_ssa,
+                    &mut output_ssa,
+                    &mut output_written,
+                    &dst,
+                    r,
+                )?;
             }
             DxbcInsn::Max {
                 dst,
@@ -1233,11 +1146,18 @@ pub fn emit_spirv_from_program(
                 src1,
                 saturate,
             } => {
-                let a = load_src(&mut b, &src0)?;
-                let c = load_src(&mut b, &src1)?;
+                let a = load_src(&mut b, &temp_ssa, &output_ssa, &src0)?;
+                let c = load_src(&mut b, &temp_ssa, &output_ssa, &src1)?;
                 let r = b.emit_ext_glsl(GLSL_FMAX, &[a, c]);
                 let r = b.apply_saturate(r, saturate);
-                store_dst(&mut b, &dst, r)?;
+                write_vec(
+                    &mut b,
+                    &mut temp_ssa,
+                    &mut output_ssa,
+                    &mut output_written,
+                    &dst,
+                    r,
+                )?;
             }
             DxbcInsn::Movc {
                 dst,
@@ -1246,9 +1166,9 @@ pub fn emit_spirv_from_program(
                 src_false,
                 saturate,
             } => {
-                let cv = load_src(&mut b, &cond)?;
-                let tv = load_src(&mut b, &src_true)?;
-                let fv = load_src(&mut b, &src_false)?;
+                let cv = load_src(&mut b, &temp_ssa, &output_ssa, &cond)?;
+                let tv = load_src(&mut b, &temp_ssa, &output_ssa, &src_true)?;
+                let fv = load_src(&mut b, &temp_ssa, &output_ssa, &src_false)?;
                 let v4uint = b.get_ty_v4uint();
                 let v4bool = b.get_ty_v4bool();
                 let u_zero = b.get_v4u32_zero();
@@ -1259,25 +1179,53 @@ pub fn emit_spirv_from_program(
                 let sel = b.alloc_id();
                 push_insn(&mut b.body, OP_SELECT, &[b.ty_v4float, sel, mask, tv, fv]);
                 let r = b.apply_saturate(sel, saturate);
-                store_dst(&mut b, &dst, r)?;
+                write_vec(
+                    &mut b,
+                    &mut temp_ssa,
+                    &mut output_ssa,
+                    &mut output_written,
+                    &dst,
+                    r,
+                )?;
             }
             DxbcInsn::Lt { dst, src0, src1 } => {
-                let a = load_src(&mut b, &src0)?;
-                let c = load_src(&mut b, &src1)?;
+                let a = load_src(&mut b, &temp_ssa, &output_ssa, &src0)?;
+                let c = load_src(&mut b, &temp_ssa, &output_ssa, &src1)?;
                 let r = b.emit_cmp_v4(OP_F_ORD_LESS_THAN, a, c);
-                store_dst(&mut b, &dst, r)?;
+                write_vec(
+                    &mut b,
+                    &mut temp_ssa,
+                    &mut output_ssa,
+                    &mut output_written,
+                    &dst,
+                    r,
+                )?;
             }
             DxbcInsn::Ge { dst, src0, src1 } => {
-                let a = load_src(&mut b, &src0)?;
-                let c = load_src(&mut b, &src1)?;
+                let a = load_src(&mut b, &temp_ssa, &output_ssa, &src0)?;
+                let c = load_src(&mut b, &temp_ssa, &output_ssa, &src1)?;
                 let r = b.emit_cmp_v4(OP_F_ORD_GREATER_THAN_EQUAL, a, c);
-                store_dst(&mut b, &dst, r)?;
+                write_vec(
+                    &mut b,
+                    &mut temp_ssa,
+                    &mut output_ssa,
+                    &mut output_written,
+                    &dst,
+                    r,
+                )?;
             }
             DxbcInsn::Eq { dst, src0, src1 } => {
-                let a = load_src(&mut b, &src0)?;
-                let c = load_src(&mut b, &src1)?;
+                let a = load_src(&mut b, &temp_ssa, &output_ssa, &src0)?;
+                let c = load_src(&mut b, &temp_ssa, &output_ssa, &src1)?;
                 let r = b.emit_cmp_v4(OP_F_ORD_EQUAL, a, c);
-                store_dst(&mut b, &dst, r)?;
+                write_vec(
+                    &mut b,
+                    &mut temp_ssa,
+                    &mut output_ssa,
+                    &mut output_written,
+                    &dst,
+                    r,
+                )?;
             }
             DxbcInsn::Ret => {
                 break;
@@ -1285,11 +1233,12 @@ pub fn emit_spirv_from_program(
         }
     }
 
-    // Flush shadowed Output registers once right before OpReturn.
-    for (&reg, &shadow_id) in &output_shadows {
-        let &(var_id, is_pos) = &output_vars[&reg];
-        let val = b.alloc_id();
-        push_insn(&mut b.body, OP_LOAD, &[b.ty_v4float, val, shadow_id]);
+    // Store every written Output register once right before OpReturn.
+    for (&reg, &(var_id, is_pos)) in &output_vars {
+        if !output_written.get(&reg).copied().unwrap_or(false) {
+            continue;
+        }
+        let val = b.materialize_vec(output_ssa[&reg]);
         let out_ptr = if is_pos {
             let iz = b.get_i32(0);
             let ptr_out = b.get_ptr_out_v4();
@@ -1311,20 +1260,15 @@ pub fn emit_spirv_from_program(
         b.next_id,
         0,
     ]);
-    // 1. Capabilities.
     push_insn(&mut w, OP_CAPABILITY, &[CAP_SHADER]);
-    // 2. ExtInstImport.
     let mut ext_ops = vec![b.ext_glsl];
     ext_ops.extend(encode_spirv_string("GLSL.std.450"));
     push_insn(&mut w, OP_EXT_INST_IMPORT, &ext_ops);
-    // 3. MemoryModel.
     push_insn(&mut w, OP_MEMORY_MODEL, &[ADDR_LOGICAL, MEM_GLSL450]);
-    // 4. EntryPoint (all Input & Output interface variables).
     let mut ep_ops = vec![exec_model, main_id];
     ep_ops.extend(encode_spirv_string("main"));
     ep_ops.extend(interface_ids);
     push_insn(&mut w, OP_ENTRY_POINT, &ep_ops);
-    // 5. ExecutionMode.
     match program.stage {
         ShaderStage::Fragment => {
             push_insn(
@@ -1342,16 +1286,11 @@ pub fn emit_spirv_from_program(
         }
         ShaderStage::Vertex => {}
     }
-    // 6. Debug Name annotations.
     w.extend_from_slice(&b.names);
-    // 7. Decorations.
     w.extend_from_slice(&b.decorations);
-    // 8. Types, constants, global variables.
     w.extend_from_slice(&b.types_consts_globals);
-    // 9. Entry function.
     push_insn(&mut w, OP_FUNCTION, &[b.ty_void, main_id, 0, b.ty_fn_void]);
     push_insn(&mut w, OP_LABEL, &[entry_label]);
-    w.extend_from_slice(&b.fn_vars);
     w.extend_from_slice(&b.body);
     push_insn(&mut w, OP_RETURN, &[]);
     push_insn(&mut w, OP_FUNCTION_END, &[]);

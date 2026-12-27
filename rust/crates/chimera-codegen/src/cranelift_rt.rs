@@ -1328,28 +1328,60 @@ int canopus_guest_run(int argc, char **argv, void *bridge_ctx) {
             )
             .unwrap();
             writeln!(c, "    {{").unwrap();
-            writeln!(c, "        int dargc = (argc > 0 && argc <= 128) ? argc : 1;").unwrap();
+            writeln!(
+                c,
+                "        int dargc = (argc > 0 && argc <= 128) ? argc : 1;"
+            )
+            .unwrap();
             writeln!(c, "        const char *fallback_argv[1] = {{ \"guest\" }};").unwrap();
             writeln!(c, "        const char *const *dargv = (argc > 0 && argv) ? (const char *const *)argv : fallback_argv;").unwrap();
             writeln!(c, "        uint64_t gargv[128];").unwrap();
             writeln!(c, "        uint64_t off = CHIMERA_STACK_SIZE;").unwrap();
             writeln!(c, "        for (int i = 0; i < dargc; i++) {{").unwrap();
             writeln!(c, "            size_t len = strlen(dargv[i]) + 1;").unwrap();
-            writeln!(c, "            if (len > off || len > 16384) chimera_rt_fault(125, 0, \"argv\");").unwrap();
+            writeln!(
+                c,
+                "            if (len > off || len > 16384) chimera_rt_fault(125, 0, \"argv\");"
+            )
+            .unwrap();
             writeln!(c, "            off -= len;").unwrap();
-            writeln!(c, "            memcpy(chimera_stack_mem + off, dargv[i], len);").unwrap();
+            writeln!(
+                c,
+                "            memcpy(chimera_stack_mem + off, dargv[i], len);"
+            )
+            .unwrap();
             writeln!(c, "            gargv[i] = CHIMERA_STACK_BASE + off;").unwrap();
             writeln!(c, "        }}").unwrap();
-            writeln!(c, "        uint64_t frame_bytes = (3ULL + (uint64_t)dargc) * 8ULL;").unwrap();
+            writeln!(
+                c,
+                "        uint64_t frame_bytes = (3ULL + (uint64_t)dargc) * 8ULL;"
+            )
+            .unwrap();
             writeln!(c, "        off = (off - frame_bytes) & ~15ULL;").unwrap();
-            writeln!(c, "        vm.regs[{rsp_idx}][0] = CHIMERA_STACK_BASE + off;").unwrap();
+            writeln!(
+                c,
+                "        vm.regs[{rsp_idx}][0] = CHIMERA_STACK_BASE + off;"
+            )
+            .unwrap();
             writeln!(c, "        vm.regs[{rsp_idx}][1] = ~0ULL;").unwrap();
-            writeln!(c, "        uint64_t *sp = (uint64_t *)(chimera_stack_mem + off);").unwrap();
+            writeln!(
+                c,
+                "        uint64_t *sp = (uint64_t *)(chimera_stack_mem + off);"
+            )
+            .unwrap();
             writeln!(c, "        *sp++ = (uint64_t)dargc;").unwrap();
-            writeln!(c, "        for (int i = 0; i < dargc; i++) *sp++ = gargv[i];").unwrap();
+            writeln!(
+                c,
+                "        for (int i = 0; i < dargc; i++) *sp++ = gargv[i];"
+            )
+            .unwrap();
             writeln!(c, "        *sp++ = 0ULL; /* argv NULL */").unwrap();
             writeln!(c, "        *sp++ = 0ULL; /* envp NULL */").unwrap();
-            writeln!(c, "        memset(chimera_stack_def, 1, CHIMERA_STACK_SIZE);").unwrap();
+            writeln!(
+                c,
+                "        memset(chimera_stack_def, 1, CHIMERA_STACK_SIZE);"
+            )
+            .unwrap();
             writeln!(c, "    }}").unwrap();
         }
     }

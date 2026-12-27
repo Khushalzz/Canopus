@@ -8,9 +8,7 @@ use chimera_codegen::{
     compile_aarch64_object, emit_aarch64, link_aarch64_binary_with_opts, CraneliftConfig,
     LinkOptions,
 };
-use chimera_lift::{
-    lift_image, load_binary, resolve_dyn_closure, DynLoadConfig, LiftConfig,
-};
+use chimera_lift::{lift_image, load_binary, resolve_dyn_closure, DynLoadConfig, LiftConfig};
 use chimera_opt::optimize_program;
 use goblin::elf::sym::STT_FUNC;
 use goblin::elf::Elf;
@@ -72,9 +70,9 @@ fn run() -> Result<(), String> {
             }
             "--opt" => do_opt = true,
             "--dynamic" => dynamic_elf = true,
-            "--lib-path" => {
-                lib_paths.push(PathBuf::from(args.next().ok_or("missing --lib-path value")?))
-            }
+            "--lib-path" => lib_paths.push(PathBuf::from(
+                args.next().ok_or("missing --lib-path value")?,
+            )),
             "--seed" => {
                 let s = args.next().ok_or("missing --seed value")?;
                 let val = if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
@@ -96,9 +94,9 @@ fn run() -> Result<(), String> {
                 ));
             }
             "--lib-dir" => {
-                link_opts.lib_dirs.push(PathBuf::from(
-                    args.next().ok_or("missing --lib-dir value")?,
-                ));
+                link_opts
+                    .lib_dirs
+                    .push(PathBuf::from(args.next().ok_or("missing --lib-dir value")?));
             }
             "--link-lib" => {
                 link_opts
@@ -227,7 +225,9 @@ fn run() -> Result<(), String> {
                             .map_err(|e| e.to_string())?
                             .join(out_path)
                     };
-                    link_aarch64_binary_with_opts(&artifact, &abs_out, compiler, android, &link_opts)?;
+                    link_aarch64_binary_with_opts(
+                        &artifact, &abs_out, compiler, android, &link_opts,
+                    )?;
                 } else {
                     fs::write(out_path, &artifact.object_bytes).map_err(|e| e.to_string())?;
                 }

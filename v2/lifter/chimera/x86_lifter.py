@@ -73,6 +73,8 @@ class Facts:
     stack_history:tuple[tuple[int,tuple[int,...]],...]=()
     runtime_targets:tuple[tuple[str,tuple[int,...]],...]=()
     maybe_defined:frozenset[str]=frozenset()
+    rodata_hints:tuple[tuple[str,tuple[int,...]],...]=()
+    stack_alias_values:tuple[tuple[int,int],...]=()
     def mmap_result(self,name):
         return self.track_constants and name in self.defined and name in self.mmap_results
     def stack_alias(self,name):
@@ -80,25 +82,38 @@ class Facts:
         return 0 if name=='rsp' else dict(self.stack_aliases).get(name)
     # Relative to current RSP, not an assumed absolute entry address.
     # Retain only exact qwords, bound to active nonnegative offsets.
-    def clear_stack(self):return replace(self,stack_values=())
+    def clear_stack(self):return replace(self,stack_values=(),stack_alias_values=())
     def shift_stack(self,delta):
-        if not self.track_constants or delta is None or abs(delta)>STACK_SIZE:return replace(self,stack_values=(),stack_history=(),stack_aliases=(),rsp_mod16=None)
+        if not self.track_constants or delta is None or abs(delta)>STACK_SIZE:return replace(self,stack_values=(),stack_history=(),stack_aliases=(),rsp_mod16=None,stack_alias_values=())
         return replace(self,stack_values=tuple((offset-delta,value) for offset,value in self.stack_values if 0<=offset-delta<=STACK_SIZE-8),
                        stack_history=tuple((offset-delta,values) for offset,values in self.stack_history if 0<=offset-delta<=STACK_SIZE-8),
                        stack_aliases=tuple((name,offset-delta) for name,offset in self.stack_aliases if -STACK_SIZE<=offset-delta<=STACK_SIZE),
-                       rsp_mod16=None if self.rsp_mod16 is None else (self.rsp_mod16+delta)%16)
-    def push_value(self,value):
+                       rsp_mod16=None if self.rsp_mod16 is None else (self.rsp_mod16+delta)%16,
+                       stack_alias_values=tuple((offset-delta,alias-delta) for offset,alias in self.stack_alias_values if 0<=offset-delta<=STACK_SIZE-8 and -STACK_SIZE<=alias-delta<=STACK_SIZE))
+    def push_value(self,value,*,alias=None):
         state=self.shift_stack(-8)
-        if not self.track_constants or value is None:return state
+        if not self.track_constants:return state
+        if alias is not None and -STACK_SIZE<=alias+8<=STACK_SIZE:
+            state=replace(state,stack_alias_values=((0,alias+8),)+state.stack_alias_values[:MAX_STACK_FACTS-1])
+        if value is None:return state
         return replace(state,stack_values=((0,value&MASK),)+state.stack_values[:MAX_STACK_FACTS-1],
                        stack_history=((0,(value&MASK,)),)+state.stack_history[:MAX_STACK_FACTS-1])
     def pop_value(self):
         value=dict(self.stack_values).get(0) if self.track_constants else None
         return value,self.shift_stack(8)
-    def store_relative(self,offset,width):
+    def pop_alias(self):
+        alias=dict(self.stack_alias_values).get(0) if self.track_constants else None
+        return (alias-8 if alias is not None and -STACK_SIZE<=alias-8<=STACK_SIZE else None)
+    def store_relative(self,offset,width,*,history_values=()):
         if offset is None or not -STACK_SIZE<=offset<=STACK_SIZE:return self.clear_stack()
-        return replace(self,stack_values=tuple((start,value) for start,value in self.stack_values if start+8<=offset or offset+width<=start),
-                       stack_history=tuple((start,values) for start,values in self.stack_history if start+8<=offset or offset+width<=start))
+        vals=tuple((start,value) for start,value in self.stack_values if start+8<=offset or offset+width<=start)
+        avals=tuple((start,alias) for start,alias in self.stack_alias_values if start+8<=offset or offset+width<=start)
+        hist=tuple((start,values) for start,values in self.stack_history if start+8<=offset or offset+width<=start)
+        if self.track_constants and width==8 and 0<=offset<=STACK_SIZE-8 and history_values:
+            merged=tuple(sorted(set(history_values)))
+            entry=() if len(merged)>MAX_CANDIDATES else merged
+            hist=((offset,entry),)+hist[:MAX_STACK_FACTS-1]
+        return replace(self,stack_values=vals,stack_history=hist,stack_alias_values=avals)
     def flag_value(self,name):
         return dict(self.flag_values).get(name) if self.track_constants and name in self.flags else None
     # RSP remains deliberately untracked because implicit stack operations
@@ -111,7 +126,26 @@ class Facts:
         if not self.track_constants or name not in self.defined or name=='rsp':return ()
         return dict(self.candidates).get(name,())
     def runtime_set(self,name):
-        return dict(self.runtime_targets).get(name,()) if self.track_constants and name in self.defined else ()
+        if not self.track_constants or name not in self.defined:return ()
+        return dict(self.runtime_targets).get(name,())
+    def rodata_set(self,name):
+        if not self.track_constants or name not in self.defined:return ()
+        return dict(self.rodata_hints).get(name,())
+    def with_rodata(self,name,addr):
+        if not self.track_constants or name not in self.defined or name=='rsp':return self
+        cur=dict(self.rodata_hints)
+        if addr is None:
+            if name not in cur:return self
+            cur.pop(name)
+        else:
+            prev=cur.get(name,())
+            if prev==():
+                if name in cur:return self
+                cur[name]=(addr,)
+            else:
+                merged=tuple(sorted(set(prev)|{addr}))
+                cur[name]=() if len(merged)>MAX_CANDIDATES else merged
+        return replace(self,rodata_hints=tuple((r,cur[r]) for r in REGS if r in cur))
     def hint(self,name,values):
         hints=dict(self.runtime_targets);hints.pop(name,None)
         if self.track_constants and name in self.defined and name!='rsp' and 0<len(values)<=MAX_CANDIDATES:
@@ -153,15 +187,19 @@ class Facts:
         def bounded_union(a,b):
             a,b=dict(a),dict(b);out=[]
             for key in sorted(a.keys()|b.keys()):
+                if (key in a and a[key]==()) or (key in b and b[key]==()):
+                    out.append((key,()));continue
                 values=tuple(sorted(set(a.get(key,()))|set(b.get(key,()))))
-                if 0<len(values)<=MAX_CANDIDATES:out.append((key,values))
+                out.append((key,() if len(values)>MAX_CANDIDATES else values))
             return tuple(out)
         history=bounded_union(self.stack_history,other.stack_history)[:MAX_STACK_FACTS] if track else ()
         hints=bounded_union(bounded_union(self.runtime_targets,self.candidates),
                             bounded_union(other.runtime_targets,other.candidates)) if track else ()
         hints=tuple((r,c) for r,c in hints if r in full and r!='rsp')
+        rodata=tuple((r,c) for r,c in bounded_union(self.rodata_hints,other.rodata_hints) if r in full and r!='rsp') if track else ()
         maybe=(self.defined|other.defined|self.maybe_defined|other.maybe_defined)-full
-        return Facts(full,flags,self.rax if 'rax' in self.defined and 'rax' in other.defined and self.rax==other.rax else None,partial,self.vectors&other.vectors,constants,track,values,slots,aliases,(self.mmap_results&other.mmap_results&full) if track else frozenset(),self.rsp_mod16 if track and 'rsp' in full and self.rsp_mod16==other.rsp_mod16 else None,merged,history,hints,maybe)
+        alias_vals=tuple((off,al) for off,al in self.stack_alias_values if track and (off,al) in other.stack_alias_values)
+        return Facts(full,flags,self.rax if 'rax' in self.defined and 'rax' in other.defined and self.rax==other.rax else None,partial,self.vectors&other.vectors,constants,track,values,slots,aliases,(self.mmap_results&other.mmap_results&full) if track else frozenset(),self.rsp_mod16 if track and 'rsp' in full and self.rsp_mod16==other.rsp_mod16 else None,merged,history,hints,maybe,rodata,alias_vals)
     def put(self,dst,constant=None,*,w=64,lsb=0,stack_delta=None,stack_alias=None,mmap_result=False):
         old=self.known(dst);field=ir.mask(w)<<lsb;new=MASK if w>=32 else old|field
         full=(self.defined|{dst}) if new==MASK else (self.defined-{dst})
@@ -184,7 +222,8 @@ class Facts:
         if self.track_constants and dst!='rsp' and dst in full and lsb==0 and w>=32 and value is not None:
             cands[dst]=(value&MASK,)
         result=Facts(full,self.flags,rax,tuple((r,parts[r]) for r in REGS if r in parts),self.vectors,tuple((r,constants[r]) for r in REGS if r in constants),self.track_constants,self.flag_values,self.stack_values,tuple((r,aliases[r]) for r in REGS if r in aliases),mapped,self.rsp_mod16,tuple((r,cands[r]) for r in REGS if r in cands),self.stack_history,
-                     tuple((r,c) for r,c in self.runtime_targets if r!=dst))
+                     tuple((r,c) for r,c in self.runtime_targets if r!=dst),self.maybe_defined-{dst} if dst in full else self.maybe_defined,
+                     tuple((r,c) for r,c in self.rodata_hints if r!=dst),self.stack_alias_values)
         return result.shift_stack(stack_delta if w==64 and lsb==0 else None) if dst=='rsp' else result
     def forget(self,dst):
         return replace(self,defined=self.defined-{dst},rax=None if dst=='rax' else self.rax,
@@ -196,7 +235,8 @@ class Facts:
                         rsp_mod16=None if dst=='rsp' else self.rsp_mod16,
                         candidates=tuple((r,c) for r,c in self.candidates if r!=dst),
                         stack_history=() if dst=='rsp' else self.stack_history,
-                        runtime_targets=tuple((r,c) for r,c in self.runtime_targets if r!=dst))
+                        runtime_targets=tuple((r,c) for r,c in self.runtime_targets if r!=dst),
+                        rodata_hints=tuple((r,c) for r,c in self.rodata_hints if r!=dst))
 
 
 def mmap_store_disjoint(width):
@@ -442,9 +482,9 @@ def lower(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux
         return (base+index*m.scale+m.disp)&MASK if base is not None and index is not None else None
     def disjoint_stack(address,width):
         return address is not None and width is not None and 0<=address<=MASK and 0<=width<=MASK-address+1 and (width==0 or address+width<=STACK_LO or address>=STACK_TOP)
-    def after_store(op,width):
+    def after_store(op,width,history_values=()):
         rel=relative_address(op)
-        if rel is not None:return facts.store_relative(rel,width)
+        if rel is not None:return facts.store_relative(rel,width,history_values=history_values)
         if disjoint_stack(absolute_address(op),width):return facts
         m=op.mem
         if m.base and not m.segment and not m.index and not m.disp and facts.mmap_result(ins.reg_name(m.base)) and mmap_store_disjoint(width):return facts
@@ -607,7 +647,9 @@ def lower(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux
         else:
             if op.type!=X86_OP_REG:err('unsupported push operand')
             value,known=read(op,64)
-        b.ops.append(ir.Push64('rsp',value));return go(nxt,facts.push_value(known),True)
+            pushed_alias=facts.stack_alias(ins.reg_name(op.reg))
+        if op.type==X86_OP_IMM:pushed_alias=None
+        b.ops.append(ir.Push64('rsp',value));return go(nxt,facts.push_value(known,alias=pushed_alias),True)
     if mn=='pop':
         check(1)
         if 'rsp' not in facts.defined:err('undefined guest RSP')
@@ -615,7 +657,7 @@ def lower(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux
         if w!=64 or lsb:err('only 64-bit pop supported')
         out=b.value(64);b.ops.append(ir.Pop64(out,'rsp'));b.write(dst,out)
         hints=dict(facts.stack_history).get(0,())
-        known,after=facts.pop_value();after=after.put(dst,known)
+        palias=facts.pop_alias();known,after=facts.pop_value();after=after.put(dst,known,stack_alias=palias)
         if known is None:after=after.hint(dst,hints)
         return go(nxt,after,True)
     if mn in ('mov','movabs'):
@@ -623,7 +665,16 @@ def lower(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux
         if ops[0].type==X86_OP_MEM:
             w=ops[0].size*8
             if w not in (8,16,32,64) or ops[1].type==X86_OP_MEM:err('unsupported store')
-            v,_=read(ops[1],w);b.ops.append(ir.Store(addr(ops[0]),v));return go(nxt,after_store(ops[0],w//8),True)
+            v,kv=read(ops[1],w);b.ops.append(ir.Store(addr(ops[0]),v))
+            hvals=()
+            if w==64 and allow_linux_runtime:
+                if kv is not None:hvals=(kv,)
+                elif ops[1].type==X86_OP_REG:
+                    sr=REGMAP.get(ins.reg_name(ops[1].reg))
+                    if sr:
+                        cset=facts.candidate_set(sr[0]) or facts.runtime_set(sr[0])
+                        hvals=tuple(x for x in cset if x)
+            return go(nxt,after_store(ops[0],w//8,hvals),True)
         dst,w,lsb=reg(ops[0]);v,k=read(ops[1],w);b.write(dst,v,lsb)
         alias=facts.stack_alias(ins.reg_name(ops[1].reg)) if w==64 and ops[1].type==X86_OP_REG else None
         mapped=w==64 and ops[1].type==X86_OP_REG and facts.mmap_result(ins.reg_name(ops[1].reg))
@@ -637,11 +688,29 @@ def lower(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux
                 cands=dict(after.candidates);cands[dst]=values
                 after=replace(after,candidates=tuple((r,cands[r]) for r in REGS if r in cands))
             if source:after=after.hint(dst,facts.runtime_set(source[0]))
-        if w==64 and not lsb and synth is not None and allow_linux_runtime and ops[1].type==X86_OP_MEM:
-            m=ops[1].mem
-            if not m.segment and m.scale==1 and m.base and m.base!=X86_REG_RIP:
-                after=after.hint(dst,synth.field_candidates(m.disp))
+        if w>=32 and not lsb and synth is not None and allow_linux_runtime:
+            if ops[1].type==X86_OP_MEM:
+                m=ops[1].mem
+                if not m.segment and m.scale==1 and m.base and m.base!=X86_REG_RIP:
+                    after=after.hint(dst,synth.field_candidates(m.disp))
+            elif k is not None and synth.is_rodata_ptr(k):
+                after=after.with_rodata(dst,k)
+            elif ops[1].type==X86_OP_REG:
+                src_r=REGMAP.get(ins.reg_name(ops[1].reg))
+                if src_r:
+                    for ra in facts.rodata_set(src_r[0]):after=after.with_rodata(dst,ra)
         return go(nxt,after)
+    if mn=='cdqe':
+        check(0)
+        if bytes(ins.bytes)!=b'\x48\x98':err('unsupported CDQE encoding')
+        if not facts.has('rax',32):err('undefined EAX for CDQE')
+        av=facts.value('rax')
+        b.write('rax',b.cast(b.read('rax',32),64,'sext'))
+        k=None
+        if av is not None:
+            av&=0xffffffff
+            k=(av-(1<<32) if av&(1<<31) else av)&MASK
+        return go(nxt,facts.put('rax',k,w=64))
     if mn in ('movzx','movsx','movsxd'):
         check(2);dst,w,lsb=reg(ops[0]);sw=ops[1].size*8
         if sw not in (8,16,32) or sw>=w or ops[1].type not in (X86_OP_REG,X86_OP_MEM):err('unsupported extension')
@@ -659,7 +728,10 @@ def lower(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux
             if base is not None and index is not None:k=(base+index*m.scale+m.disp)&ir.mask(w)
         delta=relative_address(ops[1]) if dst=='rsp' and w==64 and m.base and ins.reg_name(m.base)=='rsp' else None
         alias=relative_address(ops[1]) if dst!='rsp' and w==64 and (not m.index or facts.rsp_mod16 is not None) else None
-        b.write(dst,v,lsb);return go(nxt,facts.put(dst,k,w=w,lsb=lsb,stack_delta=delta,stack_alias=alias))
+        b.write(dst,v,lsb);after=facts.put(dst,k,w=w,lsb=lsb,stack_delta=delta,stack_alias=alias)
+        if w==64 and not lsb and k is not None and synth is not None and allow_linux_runtime and synth.is_rodata_ptr(k):
+            after=after.with_rodata(dst,k)
+        return go(nxt,after)
     if mn in ('adc','sbb'):
         check(2);w=ops[0].size*8
         if w not in (8,16,32,64):err('unsupported carry arithmetic width')
@@ -728,7 +800,12 @@ def lower(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux
                     aligned=lhs-((facts.rsp_mod16+lhs)%16)
                     if dst=='rsp':delta=aligned
                     else:alias=aligned
-        b.write(dst,b.binary(mn,a,c,w,True),lsb);return go(nxt,facts.put(dst,v,w=w,lsb=lsb,stack_delta=delta,stack_alias=alias).with_flags(fs))
+        ro_keep=()
+        if allow_linux_runtime and synth is not None and w==64 and not lsb and mn in ('add','sub') and cv is not None:
+            ro_keep=facts.rodata_set(dst)
+        b.write(dst,b.binary(mn,a,c,w,True),lsb);after=facts.put(dst,v,w=w,lsb=lsb,stack_delta=delta,stack_alias=alias).with_flags(fs)
+        for ra in ro_keep:after=after.with_rodata(dst,ra)
+        return go(nxt,after)
     if mn in ('inc','dec'):
         check(1);dst,w,lsb=reg(ops[0])
         # Register-only FE /0,/1 (8-bit) or FF /0,/1 (16/32/64-bit).
@@ -861,6 +938,39 @@ def lower(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux
         return go(nxt,facts.put(dst,k,w=w,lsb=lsb).with_flags(()))
     if mn in ('shl','sal','shr','sar'):
         check(2);dst,w,lsb=reg(ops[0]);a,k=read(ops[0],w)
+        if w in (8,16):
+            if ops[1].type!=X86_OP_IMM:err('only immediate 8/16-bit shifts supported')
+            count=ops[1].imm&0x1f
+            if count==0:
+                b.write(dst,a,lsb)
+                return go(nxt,facts.put(dst,k,w=w,lsb=lsb))
+            op={'shl':'shl','sal':'shl','shr':'lshr','sar':'ashr'}[mn]
+            a32=b.cast(a,32,'sext' if op=='ashr' else 'zext')
+            val32=b.binary(op,a32,b.const(count,32),32)
+            value=b.trunc(val32,w)
+            zf=b.value('bool');pf=b.value('bool')
+            b.ops.append(ir.Alu(b.value(w),'and',value,b.const(ir.mask(w),w),(('zero',zf),('parity',pf))))
+            def bit32(v,idx):
+                low=b.binary('and',b.binary('lshr',v,b.const(idx,32),32),b.const(1,32),32)
+                return equal(low,b.const(1,32),32)
+            sign=bit32(val32,w-1)
+            flags={'ZF','SF','PF'}
+            b.ops.append(ir.WriteFlag('ZF',zf));b.ops.append(ir.WriteFlag('SF',sign));b.ops.append(ir.WriteFlag('PF',pf));b.ops.append(ir.WriteFlag('AF',None))
+            if count<=w:
+                cidx=(w-count) if op=='shl' else (count-1)
+                carry=bit32(a32,cidx)
+                b.ops.append(ir.WriteFlag('CF',carry));flags.add('CF')
+                if count==1:
+                    ov=(boolxor(sign,carry) if op=='shl' else bit32(a32,w-1) if op=='lshr' else ir.Const(False,'bool'))
+                    b.ops.append(ir.WriteFlag('OF',ov));flags.add('OF')
+                else:b.ops.append(ir.WriteFlag('OF',None))
+            else:
+                b.ops.append(ir.WriteFlag('CF',None));b.ops.append(ir.WriteFlag('OF',None))
+            if k is not None:
+                if op=='ashr' and k&(1<<(w-1)):k-=1<<w
+                k=((k<<count) if op=='shl' else (k>>count))&ir.mask(w)
+            b.write(dst,value,lsb)
+            return go(nxt,facts.put(dst,k,w=w,lsb=lsb).with_flags(flags))
         if w not in (32,64):err('only 32/64-bit shifts supported')
         if ops[1].type==X86_OP_REG:
             if not allow_linux_runtime or ins.reg_name(ops[1].reg)!='cl':err('unsupported variable shift count')
@@ -952,7 +1062,8 @@ def lower(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux
                              158:('arch_prctl',('rdi','rsi')),218:('set_tid_address',('rdi',)),
                              7:('poll_stdio',('rdi','rsi','rdx')),2:('open_denied',('rdi','rsi','rdx')),
                              16:('ioctl_nontty',('rdi','rsi','rdx')),20:('writev_stdio',('rdi','rsi','rdx')),
-                             202:('futex_wait_private',('rdi','rsi','rdx')),
+                             3:('close',('rdi',)),
+                             202:('futex_wake_private' if facts.value('rsi') in (1,129) else 'futex_wait_private',('rdi','rsi','rdx')),
                              11:('munmap',('rdi','rsi')),
                              204:('sched_getaffinity',('rdi','rsi','rdx')),
                              231:('exit',('rdi',))})
@@ -1081,6 +1192,30 @@ class Synth:
         self.msg_addr=base
         return base,len(DISPATCH_FAULT_MESSAGE)
 
+    def is_rodata_ptr(self,addr):
+        return any((s.flags&PF_R) and not (s.flags&(PF_W|PF_X)) and s.vaddr<=addr<s.vaddr+s.memsz for s in self.segments)
+
+    def rodata_table_candidates(self,bases,disp):
+        """Enumerate function pointers from strided read-only dispatch tables."""
+        if not bases:return ()
+        out=[]
+        for base in bases:
+            if base==0:continue
+            for stride in (8,16,24,32):
+                d0,f0=_image_bytes(self.segments,(base+disp)&MASK,8)
+                d1,f1=_image_bytes(self.segments,(base+stride+disp)&MASK,8)
+                if d0 is None or d1 is None or (f0&PF_W) or (f1&PF_W):continue
+                v0=int.from_bytes(d0,'little');v1=int.from_bytes(d1,'little')
+                if not (_is_exec_target(self.segments,v0) and _is_exec_target(self.segments,v1)):continue
+                for i in range(MAX_TABLE_SLOTS):
+                    di,fi=_image_bytes(self.segments,(base+i*stride+disp)&MASK,8)
+                    if di is None or (fi&PF_W):break
+                    vi=int.from_bytes(di,'little')
+                    if not _is_exec_target(self.segments,vi):break
+                    if vi not in out:out.append(vi)
+                if out:return tuple(out)
+        return tuple(out)
+
 
 def _image_bytes(segments,address,length):
     for seg in segments:
@@ -1106,11 +1241,10 @@ def _table_candidates(synth,address,entry_size):
         value=int.from_bytes(data,'little')
         if not _is_exec_target(synth.segments,value):break
         if value not in out:out.append(value)
-        if len(out)==MAX_CANDIDATES:break
     return tuple(out)
 
 
-def _dispatch(ins,facts,returns,*,synth,kind):
+def _dispatch(ins,facts,returns,*,synth,kind,dynamic_calls=False):
     """Bounded runtime-checked indirect call/jmp over proven candidate targets.
 
     Returns (block, edges, needs, extras) or None when no sound candidate set
@@ -1140,10 +1274,15 @@ def _dispatch(ins,facts,returns,*,synth,kind):
         if base_name and base_name not in facts.defined:return None
         if index_name and index_name not in facts.defined:return None
         if base is None:
-            # Runtime-checked object-field dispatch: initial image pointers
-            # provide a bounded hypothesis set, never an unchecked target.
+            # Runtime-checked object-field / frame-slot / .rodata-table dispatch.
             if m.base==X86_REG_RIP or m.index or not base_name:return None
             candidates=synth.field_candidates(m.disp)
+            if not candidates:
+                rel_off=facts.stack_alias(base_name)
+                if rel_off is not None and -STACK_SIZE<=rel_off+m.disp<=STACK_SIZE:
+                    candidates=dict(facts.stack_history).get(rel_off+m.disp,())
+            if not candidates:
+                candidates=synth.rodata_table_candidates(facts.rodata_set(base_name),m.disp)
             if not candidates:return None
             data,flags=b'',0
         else:
@@ -1177,7 +1316,7 @@ def _dispatch(ins,facts,returns,*,synth,kind):
     is_call=kind=='call'
     if is_call:
         if 'rsp' not in facts.defined:return None
-        context=call_context(returns,nxt)
+        context=() if dynamic_calls else call_context(returns,nxt)
     else:
         context=returns
     dispatch_pcs=[synth.next() for _ in candidates]
@@ -1199,7 +1338,8 @@ def _dispatch(ins,facts,returns,*,synth,kind):
         # exact current register value. No calling-convention save assumption.
         matched=facts.put(name,candidate) if op.type==X86_OP_REG else facts
         if is_call:
-            extras.append((ir.Block(ir.Key(dispatch_pcs[i],returns),(),ir.Call(ir.Key(candidate,context),nxt,'rsp')),
+            term=ir.DynamicCall(ir.Key(candidate),ir.Key(nxt),'rsp') if dynamic_calls else ir.Call(ir.Key(candidate,context),nxt,'rsp')
+            extras.append((ir.Block(ir.Key(dispatch_pcs[i],returns),(),term),
                            [(candidate,context,matched.push_value(nxt))]))
         else:
             extras.append((ir.Block(ir.Key(dispatch_pcs[i],returns),(),ir.Goto(ir.Key(candidate,returns))),
@@ -1213,10 +1353,10 @@ def _dispatch(ins,facts,returns,*,synth,kind):
     return main_block,[],True,extras
 
 
-def lower_multi(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux_runtime=False,synth=None):
+def lower_multi(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux_runtime=False,synth=None,dynamic_calls=False):
     """Lower one instruction, optionally emitting bounded runtime-checked dispatch."""
     if allow_linux_runtime and synth is not None and ins.mnemonic in ('call','jmp') and len(ins.operands)==1 and ins.operands[0].type!=X86_OP_IMM:
-        result=_dispatch(ins,facts,returns,synth=synth,kind=ins.mnemonic)
+        result=_dispatch(ins,facts,returns,synth=synth,kind=ins.mnemonic,dynamic_calls=dynamic_calls)
         if result is not None:return result
     block,edges,needs=lower(ins,facts,returns,allow_read=allow_read,allow_vector=allow_vector,allow_linux_runtime=allow_linux_runtime,synth=synth)
     if (ins.mnemonic in ('shl','sal','shr','sar') and ins.operands[1].type==X86_OP_REG
@@ -1234,7 +1374,7 @@ def lower_multi(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow
     return block,edges,needs,[]
 
 
-def lift_x86_image(image,*,allow_read=False,linux_entry=False,allow_vector=False,allow_linux_runtime=False,allow_unsupported_traps=False):
+def lift_x86_image(image,*,allow_read=False,linux_entry=False,allow_vector=False,allow_linux_runtime=False,allow_unsupported_traps=False,call_mode='static'):
     if allow_unsupported_traps and not allow_linux_runtime:raise Unsupported('unsupported traps require Linux runtime')
     if getattr(image,'tls',None) is not None and not (linux_entry and allow_linux_runtime):raise Unsupported('TLS metadata requires explicit Linux runtime and entry profile')
     if (linux_entry or allow_linux_runtime) and image.machine!=62:raise Unsupported('Linux entry profile requires static x86-64 guest')
@@ -1243,20 +1383,46 @@ def lift_x86_image(image,*,allow_read=False,linux_entry=False,allow_vector=False
     if any(s.vaddr<STACK_TOP and STACK_LO<s.vaddr+s.memsz for s in image.segments):raise Unsupported('ELF overlaps synthetic stack')
     if any(s.vaddr<SYNTH_PC_LIMIT and SYNTH_PC_BASE<s.vaddr+s.memsz for s in image.segments):raise Unsupported('guest image overlaps synthetic dispatch block range')
     synth=Synth(image,cap,allow_vector=allow_vector,allow_linux_runtime=allow_linux_runtime)
+    if call_mode not in ('static','dynamic'):raise ValueError(f'invalid call_mode {call_mode!r}')
+    dynamic_mode=(call_mode=='dynamic')
     entry=(image.entry,());facts_at={entry:Facts(frozenset(r for r,_,_ in initial),rax=0 if linux_entry else None,constants=tuple((r,0) for r in LINUX_ENTRY_ZERO if r!='rax') if linux_entry and allow_linux_runtime else (),track_constants=allow_linux_runtime,rsp_mod16=0 if allow_linux_runtime and linux_entry else None)};pending=[((image.entry,),entry)];queued={entry}
     insns,owners,bodies={},{},{};has_memory=False;failed={}
-    # Keep guarded indirect-target history only for values that could be
-    # actual instruction addresses. Never use this filter for scalar facts.
     code=tuple((seg.vaddr,seg.vaddr+len(seg.data)) for seg in image.segments if seg.flags&PF_X)
     def targets(groups):
-        return tuple((name,valid) for name,values in groups
-                     if (valid:=tuple(v for v in values if any(lo<=v<hi for lo,hi in code))))
+        return tuple((name,() if values==() else valid) for name,values in groups
+                     if values==() or (valid:=tuple(v for v in values if any(lo<=v<hi for lo,hi in code))))
+    def clean_facts(f):
+        if f.track_constants:
+            candidates,hints,history=targets(f.candidates),targets(f.runtime_targets),targets(f.stack_history)
+            if (candidates,hints,history)!=(f.candidates,f.runtime_targets,f.stack_history):
+                return replace(f,candidates=candidates,runtime_targets=hints,stack_history=history)
+        return f
+    callers_of={image.entry:set()};cont_caller_cset={};out_cfg={};ret_facts_at={};ret_nodes=set()
+    def flow_edge(dest,context,f,backedge=False):
+        k=(dest,context);f=clean_facts(f);old=facts_at.get(k)
+        if old==f:return
+        new=f if old is None else old.join(f,backedge=backedge)
+        if old is None and len(facts_at)>=MAX_CONTEXTS:raise Unsupported('static context limit exceeded')
+        if old!=new:
+            facts_at[k]=new
+            if k not in queued:heappush(pending,(context+(dest,),k));queued.add(k)
+    def prop_cset(start_pc,new_cset):
+        q=deque([(start_pc,new_cset)])
+        while q:
+            p,cs=q.popleft();old=callers_of.get(p,set());merged=old|cs
+            if merged==old:continue
+            callers_of[p]=merged
+            if p in ret_nodes and p in ret_facts_at:
+                f_out=ret_facts_at[p]
+                for nxt_pc in sorted(merged-old):
+                    flow_edge(nxt_pc,(),f_out,backedge=False)
+                    ccs=cont_caller_cset.get(nxt_pc,set())
+                    if ccs:q.append((nxt_pc,ccs))
+            for d in out_cfg.get(p,()):q.append((d,merged))
     transfers=0;synthetics={}
     while pending:
         transfers+=1
         if transfers>MAX_TRANSFERS:raise Unsupported('static dataflow transfer limit exceeded')
-        # Group call paths and process forward predecessors before their
-        # join where possible. The fixed point still includes all backedges.
         _,node=heappop(pending);queued.remove(node);pc,returns=node
         if pc not in insns:
             if len(insns)>=100000:raise Unsupported('instruction limit exceeded')
@@ -1265,18 +1431,42 @@ def lift_x86_image(image,*,allow_read=False,linux_entry=False,allow_vector=False
                 if a in owners and owners[a]!=pc:raise Unsupported(f'0x{pc:x}: overlapping instruction decode')
                 owners[a]=pc
             insns[pc]=ins
+        ins=insns[pc];nxt=(pc+ins.size)&MASK;fcur=facts_at[node]
+        if dynamic_mode and ins.mnemonic=='call' and len(ins.operands)==1 and ins.operands[0].type==X86_OP_IMM:
+            if bytes(ins.bytes[:1])!=b'\xe8' or ins.size!=5:raise Unsupported('only near rel32 call supported')
+            if 'rsp' not in fcur.defined:raise Unsupported('undefined guest RSP')
+            dest=ins.operands[0].imm&MASK
+            body=ir.Block(ir.Key(pc),(),ir.DynamicCall(ir.Key(dest),ir.Key(nxt),'rsp'))
+            failed.pop(node,None)
+            cset=callers_of.get(pc,set());old_cc=cont_caller_cset.get(nxt,set())
+            if not cset.issubset(old_cc):
+                cont_caller_cset[nxt]=old_cc|cset
+                if (nxt,()) in facts_at:prop_cset(nxt,cset)
+            bodies[node]=body;has_memory=True
+            if len(bodies)>ir.MAX_BLOCKS:raise Unsupported('static block limit exceeded')
+            flow_edge(dest,(),fcur.push_value(nxt),backedge=False)
+            prop_cset(dest,{nxt})
+            continue
+        if dynamic_mode and ins.mnemonic=='ret' and not ins.operands:
+            if bytes(ins.bytes)!=b'\xc3':raise Unsupported('only plain near return supported')
+            if 'rsp' not in fcur.defined:raise Unsupported('undefined guest RSP')
+            ret_nodes.add(pc);failed.pop(node,None)
+            f_out=fcur.shift_stack(8);ret_facts_at[pc]=f_out
+            bodies[node]=ir.Block(ir.Key(pc),(),ir.DynamicRet((ir.Key(nxt),),'rsp'));has_memory=True
+            cset=callers_of.get(pc,set())
+            for nxt_pc in sorted(cset):
+                flow_edge(nxt_pc,(),f_out,backedge=False)
+                ccs=cont_caller_cset.get(nxt_pc,set())
+                if ccs:prop_cset(nxt_pc,ccs)
+            continue
         try:
-            body,edges,needs,extras=lower_multi(insns[pc],facts_at[node],returns,allow_read=allow_read,allow_vector=allow_vector,allow_linux_runtime=allow_linux_runtime,synth=synth)
+            body,edges,needs,extras=lower_multi(ins,fcur,returns,allow_read=allow_read,allow_vector=allow_vector,allow_linux_runtime=allow_linux_runtime,synth=synth,dynamic_calls=dynamic_mode)
         except Unsupported as exc:
             if allow_unsupported_traps and isinstance(exc,Unimplemented):
-                # Structured opt-in trap: distinct terminal, message and exit
-                # status; never confused with an ordinary guest HLT.
                 trap_pc=exc.pc if exc.pc is not None else pc
                 trap_text=exc.text if exc.text is not None else str(exc)
                 body,edges,needs,extras=ir.Block(ir.Key(pc,returns),(),ir.UnimplementedTrap(exc.kind,trap_pc,trap_text)),[],False,[]
             else:
-                # Revisit only on a real incoming edge, never assume a failed
-                # instruction falls through with its pre-instruction state.
                 failed[node]=exc
                 continue
         failed.pop(node,None)
@@ -1290,23 +1480,39 @@ def lift_x86_image(image,*,allow_read=False,linux_entry=False,allow_vector=False
                 bodies[ekey]=eblock;has_memory=True;synth_keys.add(ekey)
                 edges.extend(eedges)
             synthetics[node]=synth_keys
-            # Synthetic blocks are already materialized; never lift them as
-            # guest instructions.
             edges=[edge for edge in edges if (edge[0],tuple(edge[1])) not in synth_keys]
         if len(bodies)>ir.MAX_BLOCKS:raise Unsupported('static block limit exceeded')
+        if dynamic_mode and ins.mnemonic=='call':
+            cset=callers_of.get(pc,set());old_cc=cont_caller_cset.get(nxt,set())
+            if not cset.issubset(old_cc):
+                cont_caller_cset[nxt]=old_cc|cset
+                if (nxt,()) in facts_at:prop_cset(nxt,cset)
+            for dest,context,f in edges:
+                flow_edge(dest,(),f,backedge=False)
+                prop_cset(dest,{nxt})
+            continue
+        dsts=[]
         for dest,context,f in edges:
-            k=(dest,context);old=facts_at.get(k)
-            if f.track_constants:
-                candidates,hints,history=targets(f.candidates),targets(f.runtime_targets),targets(f.stack_history)
-                if (candidates,hints,history)!=(f.candidates,f.runtime_targets,f.stack_history):
-                    f=replace(f,candidates=candidates,runtime_targets=hints,stack_history=history)
-            if old==f:continue
             backedge=type(body.terminator) in (ir.Branch,ir.Goto) and dest<=pc
-            new=f if old is None else old.join(f,backedge=backedge)
-            if old is None and len(facts_at)>=MAX_CONTEXTS:raise Unsupported('static context limit exceeded')
-            if old!=new:
-                facts_at[k]=new
-                if k not in queued:heappush(pending,(context+(dest,),k));queued.add(k)
+            flow_edge(dest,context,f,backedge=backedge)
+            if dynamic_mode:dsts.append(dest)
+        if dynamic_mode and dsts:
+            out_cfg.setdefault(pc,set()).update(dsts)
+            cset=callers_of.get(pc,set())
+            if cset:
+                for d in dsts:prop_cset(d,cset)
+    if dynamic_mode:
+        for rpc in ret_nodes:
+            cset=callers_of.get(rpc,set())
+            if not cset:raise Unsupported(f'0x{rpc:x}: dynamic return without discovered caller')
+            bodies[(rpc,())]=ir.Block(ir.Key(rpc),(),ir.DynamicRet(tuple(ir.Key(p) for p in sorted(cset)),'rsp'))
+        for body in list(bodies.values()):
+            t=body.terminator
+            if type(t) is ir.DynamicCall:
+                ck=(t.continuation.pc,tuple(t.continuation.context))
+                if ck not in bodies:
+                    fallback=ir.GuestTrap() if allow_linux_runtime else ir.Exit(ir.Const(125,64))
+                    bodies[ck]=ir.Block(t.continuation,(),fallback)
     if failed:
         raise failed[min(failed)]
     # Preserve prior emitter's 4 MiB active-memory limit exactly.

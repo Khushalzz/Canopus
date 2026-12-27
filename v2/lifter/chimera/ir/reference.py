@@ -287,6 +287,11 @@ def evaluate(p:Program,*,max_steps:int=1000000,output_limit:int=4*1024*1024,stdi
                     current=int.from_bytes(mem_read(addr,4),'little')
                     if current!=expected&0xffffffff:result=-11
                     else:raise IRFault('unsupported blocking futex wait in single-thread runtime')
+                elif t.service=='futex_wake_private':
+                    addr,op,val=args
+                    if op not in (1,129) or addr%4:raise IRFault('unsupported futex wake operation or alignment')
+                    mem_read(addr,4)
+                    result=0
                 elif t.service=='writev_stdio':
                     result,data=writev_stdio(mem,*args,output_limit-len(out)-len(err),read_bytes=mem_read)
                     if result>=0:(out if args[0]==1 else err).extend(data)

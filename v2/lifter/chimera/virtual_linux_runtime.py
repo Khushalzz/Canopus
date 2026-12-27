@@ -13,7 +13,7 @@ class VirtualLinuxRuntime(VirtualLinuxTLS):
         # executable or file-backed mappings, no privileged host operation.
         if any(type(x) is not int for x in (addr,length,prot,flags,fd,offset)):
             return EINVAL
-        if (addr,prot,flags,fd,offset)!=(0,3,0x22,(1<<64)-1,0) or not 0<length<=VIRTUAL_ARENA_SIZE:
+        if (prot,flags,fd,offset)!=(3,0x22,(1<<64)-1,0) or not 0<length<=VIRTUAL_ARENA_SIZE:
             return EINVAL
         size=(length+PAGE_SIZE-1)&~(PAGE_SIZE-1)
         if self._next+size>VIRTUAL_ARENA_LO+VIRTUAL_ARENA_SIZE:return ENOMEM

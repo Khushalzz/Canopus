@@ -490,7 +490,7 @@ def validate(p:Program)->None:
             for target in t.allowed:edge(target,())
         elif type(t) is Syscall:
             services={'write':3,'read':3}
-            if p.linux_runtime:services.update(arch_prctl=2,set_tid_address=1,mmap_anon=6,munmap=2,poll_stdio=3,open_denied=3,ioctl_nontty=3,writev_stdio=3,sched_getaffinity=3,futex_wait_private=3,lseek=3,open_permitted=3,close=1,readv=3,fstat=2,fadvise_nop=4)
+            if p.linux_runtime:services.update(arch_prctl=2,set_tid_address=1,mmap_anon=6,munmap=2,poll_stdio=3,open_denied=3,ioctl_nontty=3,writev_stdio=3,sched_getaffinity=3,futex_wait_private=3,futex_wake_private=3,lseek=3,open_permitted=3,close=1,readv=3,fstat=2,fadvise_nop=4)
             need(type(t.service) is str and t.service in services and type(t.args) is tuple and len(t.args)==services[t.service] and regs.get(t.result_reg)==64,'unsupported syscall')
             if t.service=='open_permitted':need(bool(p.permitted_dirs),'open_permitted requires permitted directories')
             for a in t.args:atom(a,64)

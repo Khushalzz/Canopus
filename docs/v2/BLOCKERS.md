@@ -27,10 +27,10 @@ Ordered by impact on real executable admission. Each entry: status, evidence, ne
 | B5 | GCC emits `endbr64` | Resolved in restored v2 lifter (`b64f06f`); archive unchanged | exact encoding no-op admission | Solo |
 | B6 | TLS / static TLS loader not integrated into main admission path | **Integrated in v2 lifter/tools** (`allow_tls_metadata=True` gated on `linux_entry and allow_linux_runtime`) | `v2/lifter/tests/test_static_tls_loader.py` | Main |
 | B7 | Windows PE loading, relocations, imports, Win64 ABI and Win32 APIs | Limited foundation integrated (`d1fccdb`); real application compatibility open | v2/lifter/chimera/{pe_loader,pe_reloc,win32_abi,win32_imports}.py | Solo |
-| B8 | Rust native ARM64 backend | Functional scalar/vector/NEON/TLS/startup runtime and executable emission; genuine musl string native parity achieved; broader instruction/runtime migration pending | rust/crates/chimera-codegen; native receipts | Solo |
-| B9 | Android NDK/Bionic executable emission | API 28 ARM64 PIE artifacts produced with official NDK r30; physical execution and broader OS compatibility open | Android ELF ident/interpreter/dependency validation | Solo |
-| B10 | Physical ARM64 Android device / Termux hardware evidence unavailable in this environment (no ADB device attached) | **External blocker** — must not be claimed as verified | environment audit | Main |
-| B11 | `v2.0.0-preview.1` release acceptance criteria cannot be fully satisfied without B10 (physical device execution) | Blocked by B10 | — | Main |
+| B8 | Rust native ARM64 backend | Scalar/vector/NEON/TLS/startup runtime, `DynamicCall`/`DynamicRet` shadow stack, `close`/`futex_wake_private`/`mmap_anon` hint, `100M` step budget, and full native `sbase tr` parity achieved; broader instruction/file runtime migration continues in `v2.1+` | `rust/crates/chimera-codegen`; `evidence/v2/sprint4/apps/tr-android-receipt.json` | Main |
+| B9 | Android NDK/Bionic executable emission | API 28 ARM64 PIE emission (`16KB` `PT_LOAD` align, `/system/bin/linker64`) verified natively on Android 12 hardware for `sbase tr` | `tr-arm64-android` SHA-256 `6ccc8549...`; `tr-android-receipt.json` | Main |
+| B10 | Physical ARM64 Android device hardware execution of an independently sourced CLI | **Verified for `sbase tr` on `moto g51 5G` (`ZD2224M2ZX`, Android 12 / SDK 31, `arm64-v8a`)**: `34/34` native cases passed | `evidence/v2/sprint4/apps/tr-android-receipt.json` | Main |
+| B11 | `v2.0.0` release readiness & scope gate | Experimental `v2.0` real-CLI physical Android gate met via `--dynamic-calls --allow-unsupported-traps` (unexecuted x87/`lseek`/`syscall 19` branches trapped `124`); strict non-trap `x87` (`v2.1`), Win32 PE real-app (`v2.2`), and explicit user authorization required before merging to `main` / tagging `v2.0.0` | `docs/roadmap/README.md`; `tr-android-receipt.json` | Main |
 
 ## Latest semantic milestone
 

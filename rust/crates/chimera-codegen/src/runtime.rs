@@ -3,12 +3,11 @@
 pub fn arity(service: &str) -> Option<usize> {
     match service {
         "arch_prctl" | "munmap" => Some(2),
-        "set_tid_address" => Some(1),
+        "set_tid_address" | "close" => Some(1),
         "mmap_anon" => Some(6),
         "sched_getaffinity" => Some(3),
-        "writev_stdio" | "poll_stdio" | "open_denied" | "ioctl_nontty" | "futex_wait_private" => {
-            Some(3)
-        }
+        "writev_stdio" | "poll_stdio" | "open_denied" | "ioctl_nontty" | "futex_wait_private"
+        | "futex_wake_private" => Some(3),
         _ => None,
     }
 }
@@ -35,7 +34,6 @@ ret
 mov x0, #-22
 ret
 .service_mmap_anon:
-cbnz x0, .mmap_invalid
 cbnz x5, .mmap_invalid
 cmp x2, #3
 b.ne .mmap_invalid
@@ -357,6 +355,28 @@ b .poll_return
 .poll_invalid:
 mov x0, #-22
 .poll_return:
+ldr x30, [sp], #16
+ret
+.service_close:
+cmp x0, #2
+b.hi .close_badfd
+mov x0, #0
+ret
+.close_badfd:
+mov x0, #-9
+ret
+.service_futex_wake_private:
+cmp x1, #1
+b.eq .futex_wake_ok
+cmp x1, #129
+b.ne .fault
+.futex_wake_ok:
+tst x0, #3
+b.ne .fault
+str x30, [sp, #-16]!
+mov x1, #4
+bl .map_read
+mov x0, #0
 ldr x30, [sp], #16
 ret
 "#

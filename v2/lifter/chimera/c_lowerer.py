@@ -137,7 +137,7 @@ def runtime_memory_lines(p):
       '}',
       'static uint64_t guest_set_tid_address(uint64_t addr){if(addr>=USER_LIMIT || (addr&&!valid_user(addr,4,2u)))return (uint64_t)-14;guest_tid_address=addr;return 1;}',
       'static uint64_t guest_mmap_anon(uint64_t addr,uint64_t length,uint64_t prot,uint64_t flags,uint64_t fd,uint64_t offset){',
-      '  if(addr||!length||length>ARENA_SIZE||prot!=3||flags!=UINT64_C(0x22)||fd!=UINT64_MAX||offset)return (uint64_t)-22;',
+      '  if(!length||length>ARENA_SIZE||prot!=3||flags!=UINT64_C(0x22)||fd!=UINT64_MAX||offset)return (uint64_t)-22;',
       '  uint64_t size=(length+PAGE_BYTES-1)&~(PAGE_BYTES-1);',
       '  if(size>ARENA_SIZE-arena_used || size>MAX_MAPPED-mapped_total)return (uint64_t)-12;',
       '  uint64_t result=ARENA_LO+arena_used;arena_used+=size;mapped_total+=size;',
@@ -488,6 +488,13 @@ def emit_c(p:ir.Program,*,freestanding=False)->str:
                 addr,op,expected=map(atom,t.args)
                 body.append(f'if ({op}!=128 || ({addr}&3) || guest_load({addr},4,{pc})==(uint32_t){expected}) ir_undefined();')
                 expr='(uint64_t)-11'
+            elif p.linux_runtime and t.service=='futex_wake_private':
+                addr,op,val=map(atom,t.args)
+                body.append(f'if ((({op}!=1 && {op}!=129)) || ({addr}&3)) ir_undefined(); (void)guest_load({addr},4,{pc});')
+                expr='UINT64_C(0)'
+            elif p.linux_runtime and t.service=='close':
+                fd_arg,=map(atom,t.args)
+                expr=f'({fd_arg}<=2 ? UINT64_C(0) : (uint64_t)-9)'
             elif p.linux_runtime and t.service=='poll_stdio':expr=f'guest_poll_stdio({args},{pc})'
             elif p.linux_runtime and t.service in ('open_denied','ioctl_nontty','writev_stdio'):expr=f'guest_{t.service}({args})'
             else:raise ir.InvalidIR('unsupported AOT syscall service')

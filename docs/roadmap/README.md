@@ -26,6 +26,7 @@ These are scope targets, not promised dates or a claim that all components are c
 - The merged F80 representation uses the shared Python/Rust contract; the interpreter currently admits exact integer/f64 conversions and comparisons only. Full rounding, state and exception semantics, strict x87 lifting, and native lowering remain open. Rust code generation rejects permitted guest directories until its checked native file runtime is implemented.
 - Preserve the Python reference implementation, all historical evidence and stable v1.7 behavior. Never silently lower unsupported instructions to guesses. Use QEMU only as an independent execution oracle, not in the final native execution path.
 - Previously recorded receipts apply to their original commits and environment; rerun the unified branch before claiming new parity. No release until milestone gates have passed.
+- Verified `develop/v2` application checkpoint: independently compiled x86-64 `sbase tr` translated to ARM64 (`--dynamic-calls --allow-unsupported-traps`; unexecuted `vfprintf` `fld`/`movsd` and `lseek`/`syscall 19` branches explicitly trapped exit `124`) passed `34/34` test cases natively on physical Android (`moto g51 5G` `ZD2224M2ZX`, `evidence/v2/sprint4/apps/tr-android-receipt.json`).
 
 ## Historical design specifications
 

@@ -959,8 +959,6 @@ class AndroidHarness:
 
         record["actual"].update(
             {
-                "stdout": streams["stdout"],
-                "stderr": streams["stderr"],
                 "stdout_bytes": len(streams["stdout"]),
                 "stdout_hex": bytes_to_hex(streams["stdout"]),
                 "stdout_b64": bytes_to_b64(streams["stdout"]),
@@ -969,9 +967,14 @@ class AndroidHarness:
                 "stderr_b64": bytes_to_b64(streams["stderr"]),
             }
         )
+        actual_for_compare = {
+            "exit": exit_status,
+            "stdout": streams["stdout"],
+            "stderr": streams["stderr"],
+        }
         expected = case["expect"]
         record["expected"] = None if expected is None else expected_to_receipt(expected)
-        passed, mismatches = compare_case(expected, record["actual"])
+        passed, mismatches = compare_case(expected, actual_for_compare)
         record["pass"] = passed
         record["mismatches"] = mismatches
 

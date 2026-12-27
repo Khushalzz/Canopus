@@ -202,8 +202,8 @@ pub fn evaluate(program: &Program, options: &EvalOptions) -> Result<EvalResult, 
                     if state.shadow.len() >= 128 {
                         return Err(Fault::DynamicDepth);
                     }
-                    let sp = state.read_reg(stack_reg, 0, 64)?;
                     state.push64(stack_reg, continuation.pc, key.pc)?;
+                    let sp = state.read_reg(stack_reg, 0, 64)?;
                     state.shadow.push((continuation.pc, sp));
                     key = target.clone();
                 }

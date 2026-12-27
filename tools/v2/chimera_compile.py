@@ -294,6 +294,7 @@ def compile_binary(
     allow_vector: bool = True,
     linux_runtime: bool = True,
     allow_unsupported_traps: bool = False,
+    dynamic_calls: bool = False,
     permitted_dirs: tuple[str, ...] = (),
     emit_ir: Path | None = None,
     emit_asm: Path | None = None,
@@ -348,6 +349,7 @@ def compile_binary(
                 allow_linux_runtime=linux_runtime,
                 guest_argv=guest_argv,
                 allow_unsupported_traps=allow_unsupported_traps,
+                call_mode="dynamic" if dynamic_calls else "static",
             )
             # Read-only host directories are a translation-time capability of the output binary.
             program = dataclasses.replace(program, permitted_dirs=tuple(permitted_dirs))
@@ -468,6 +470,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-vector", action="store_true", help="Disallow vector/NEON IR admission")
     parser.add_argument("--no-linux-runtime", action="store_true", help="Disable virtual Linux runtime services")
     parser.add_argument(
+        "--dynamic-calls",
+        action="store_true",
+        help="Use bounded context-insensitive DynamicCall/DynamicRet shadow-stack lifting",
+    )
+    parser.add_argument(
         "--allow-unsupported-traps",
         action="store_true",
         help="Experimental: emit terminal guest traps (exit 125) for unimplemented instructions/services",
@@ -504,6 +511,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_vector=not args.no_vector,
             linux_runtime=not args.no_linux_runtime,
             allow_unsupported_traps=args.allow_unsupported_traps,
+            dynamic_calls=args.dynamic_calls,
             permitted_dirs=tuple(args.allow_dir),
             emit_ir=args.emit_ir,
             emit_asm=args.emit_asm,

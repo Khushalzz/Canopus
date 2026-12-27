@@ -485,6 +485,49 @@ class TestReceiptHelpers(unittest.TestCase):
         self.assertEqual(r["stdout_hex"], "6869")
         self.assertEqual(base64.b64decode(r["stdout_b64"]), b"hi")
 
+    def test_harness_run_case_receipt_is_json_serializable(self):
+        import json
+
+        class FakeAdb:
+            def shell(self, cmd, timeout=None):
+                return 0, "__CHIMERA_EXIT__=0\n", ""
+
+            def exec_out(self, cmd, timeout=None):
+                if "stdout" in cmd:
+                    return 0, b"\x00hi\xff", b""
+                return 0, b"", b""
+
+        args = type(
+            "Args",
+            (),
+            {
+                "adb": "/bin/sh",
+                "device_root": "/data/local/tmp",
+                "run_name": "chimera-test",
+                "push_tmp": "/tmp",
+                "transfer": "cat",
+                "host_watchdog": 5,
+            },
+        )()
+        harness = ar.AndroidHarness(args)
+        harness.adb = FakeAdb()
+        case = {
+            "name": "t1",
+            "bin": "tr",
+            "argv": [],
+            "stdin": None,
+            "files": [],
+            "cwd": None,
+            "env": {},
+            "timeout": 5,
+            "expect": {"exit": 0, "stdout": b"\x00hi\xff", "stderr": b""},
+        }
+        record = {"files": []}
+        harness._run_case_inner(case, record)
+        self.assertTrue(record["pass"])
+        encoded = json.dumps(record)
+        self.assertIn("006869ff", encoded)
+
     def test_summary_shape(self):
         # The summary dict keys are stable contract for the recheck receipt.
         summary_keys = {

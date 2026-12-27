@@ -55,8 +55,17 @@ cd ~/chimera/v2/lifter
 PYTHONPATH=.:tests ~/venvs/lifter/bin/python -m unittest discover -s tests -v
 ```
 
-## Immediate Priorities Toward `v2.0.0`
+## Latest Application & Physical-Device Milestone (`develop/v2`)
 
-1. Keep CI green on `develop/v2` (`ci.yml` and `rust.yml`).
-2. Advance CPU translation & real-application parity (`tools/v2/chimera_compile.py`, `v2/lifter`, `rust/crates/chimera-codegen`) toward independent Linux musl & Windows PE utilities.
-3. Physical ARM64 Android/Termux execution (`B10`/`B11` via `tools/v2/android_run.py`) — **mandatory before tagging or publishing `v2.0.0`**.
+- **Target binary:** Independently sourced Linux x86-64 `sbase tr` (upstream commit `52f075d1fbaea818ae220cf90f800cde38d7fe44`, MIT, compiled statically with `zig cc -target x86_64-linux-musl -static -fno-pie -no-pie -O2`, SHA-256 `439140a9c524665307500708f5ec907075882c843d1e068a4d950567c7b4592b` per `evidence/v2/sprint4/apps/tr-provenance.json`).
+- **Compiler pipeline & generalizations (`v2/lifter`, `rust/crates/chimera-codegen`, `tools/v2`):**
+  - Trace-guided generalization (zero source-code recompilation of `tr` for ARM64): added `cdqe`, 8/16-bit immediate shifts (`shl`/`sal`/`shr`/`sar`), `.rodata` strided callback table dispatch (`rodata_table_candidates`), stack-slot history across `push`/`pop`/`store_relative`, opt-in `--dynamic-calls` (`Terminator::DynamicCall`/`DynamicRet` with runtime shadow-stack validation), bounded `100_000_000` step budget, non-NULL `mmap_anon` hint without `MAP_FIXED`, and `close` / `futex_wake_private` services.
+  - Built reproducible ARM64 executables (`5576` IR blocks, `23411` effects) for both `aarch64-linux-musl` and `aarch64-linux-android` (`tools/v2/chimera_compile.py ... --dynamic-calls --allow-unsupported-traps`). Unexecuted `vfprintf`/stdio branches (`fld`, `movsd`, `syscall 8 (lseek)`, `syscall 19`) remain explicitly trap-guarded (`exit 124`).
+- **Parity & Physical Android Receipt:**
+  - `qemu-aarch64` differential oracle (`tr-arm64-musl` vs `tr-x86`): `44/44` cases matched (`24` structured including `4KB`/`16KB`/`32KB` + `20` randomized).
+  - Physical Android ADB run (`moto g51 5G`, `ZD2224M2ZX`, Android 12 / SDK 31, `arm64-v8a`) via `tools/v2/android_run.py`: **`34/34` passed (`0` failed)**, recorded in `evidence/v2/sprint4/apps/tr-android-receipt.json` (`tr-arm64-android` SHA-256 `6ccc8549fac3e0c5855c5d694223bf69b65c1027880237baf4f1b3432a4c5e13` verified on-device).
+
+## Immediate Priorities Toward `v2.0.0` Release
+
+1. Keep CI green on `develop/v2` (`ci.yml` and `rust.yml`) with pre-release metadata `2.0.0a0` / `2.0.0-alpha.0` until explicit release signoff; keep `main` (`v1.7.0`) untouched.
+2. Expand strict admission beyond `--allow-unsupported-traps` (strict x87/F80 lowering, remaining stdio/lseek syscalls) and advance real Windows PE / Linux utility parity (`v2.1`/`v2.2`).

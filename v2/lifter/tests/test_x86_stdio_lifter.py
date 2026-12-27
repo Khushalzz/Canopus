@@ -36,7 +36,7 @@ class StdioLifterTests(unittest.TestCase):
         self.assertEqual(len(exits),1)
         self.assertEqual(exits[0].effects,(ir.ReadReg(ir.Value(0,64),'rdi'),))
         self.assertNotIn(exits[0].key.pc+2,{b.key.pc for b in p.blocks})
-        for code in ('31ff 31f6 31d2 '+mov_eax(3)+' 0f05','31ff 31f6 31d2 '+mov_eax(257)+' 0f05',
+        for code in ('31ff 31f6 31d2 '+mov_eax(4)+' 0f05',mov_eax(3)+' 0f05','31ff 31f6 31d2 '+mov_eax(257)+' 0f05',
                      mov_eax(231)+' 0f05','31ff 31f6 31d2 '+mov_eax(7)+' 480f05'):
             with self.subTest(code=code),self.assertRaises(Unsupported):
                 lift_image(image(code),allow_linux_runtime=True)

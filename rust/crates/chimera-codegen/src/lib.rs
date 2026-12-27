@@ -889,10 +889,42 @@ sub x1, x1, x4",
                 }
                 self.jump(next)?;
             }
-            _ => {
-                return Err(
-                    "dynamic shadow-stack terminators not yet supported by native backend".into(),
-                )
+            Terminator::DynamicCall {
+                target,
+                continuation,
+                stack_reg,
+            } => {
+                if !self.blocks.contains_key(continuation) {
+                    return Err(format!(
+                        "missing dynamic call continuation {continuation:?}"
+                    ));
+                }
+                self.imm(0, continuation.pc);
+                self.stack_push(stack_reg)?;
+                self.read_reg(stack_reg, 0, 64, 0)?;
+                self.line("adrp x14, .shadow_depth\nadd x14, x14, :lo12:.shadow_depth\nldr w15, [x14]\ncmp w15, #128\nb.hs .fault\nadd w16, w15, #1\nstr w16, [x14]\nadrp x14, .shadow_entries\nadd x14, x14, :lo12:.shadow_entries\nadd x14, x14, x15, lsl #4");
+                self.imm(16, continuation.pc);
+                self.line("stp x16, x0, [x14]");
+                self.jump(target)?;
+            }
+            Terminator::DynamicRet { allowed, stack_reg } => {
+                if allowed.is_empty() {
+                    return Err("dynamic return requires non-empty allowed targets".into());
+                }
+                self.line("adrp x14, .shadow_depth\nadd x14, x14, :lo12:.shadow_depth\nldr w15, [x14]\ncbz w15, .fault\nsub w15, w15, #1\nstr w15, [x14]\nadrp x14, .shadow_entries\nadd x14, x14, :lo12:.shadow_entries\nadd x14, x14, x15, lsl #4\nldp x17, x15, [x14]");
+                self.read_reg(stack_reg, 0, 64, 0)?;
+                self.line("cmp x0, x15\nb.ne .fault");
+                self.stack_pop(stack_reg, None)?;
+                self.line("cmp x0, x17\nb.ne .fault");
+                for k in allowed {
+                    let idx = *self
+                        .blocks
+                        .get(k)
+                        .ok_or_else(|| format!("missing dynamic return target {k:?}"))?;
+                    self.imm(10, k.pc);
+                    self.line(format!("cmp x0, x10\nb.ne 1f\nb .block_{idx}\n1:"));
+                }
+                self.line("b .fault");
             }
         }
         Ok(())
@@ -924,7 +956,7 @@ pub fn emit_aarch64(p: &Program, android: bool) -> Result<String, String> {
     if android && p.process_entry.is_some() {
         e.line("mov w19, w0\nmov x29, x1");
     }
-    e.imm(22, 1_000_000);
+    e.imm(22, 100_000_000);
     e.imm(23, 0);
     e.line("adrp x24, .vstate\nadd x24, x24, :lo12:.vstate\nadrp x25, .vscratch\nadd x25, x25, :lo12:.vscratch\nmov x26, #0\nmov x27, #0\nmov x28, #0");
     if p.vector_registers.len() > 128 {
@@ -1125,6 +1157,14 @@ ret"
             (runtime::ARENA_SIZE >> 12) * 4
         ));
     }
+    if p.blocks.iter().any(|b| {
+        matches!(
+            b.terminator,
+            Terminator::DynamicCall { .. } | Terminator::DynamicRet { .. }
+        )
+    }) {
+        e.line(".p2align 4\n.shadow_depth: .zero 4\n.p2align 4\n.shadow_entries: .zero 2048");
+    }
     e.line(".data\n.p2align 4");
     for (i, s) in p.segments.iter().enumerate() {
         e.line(format!(".segment_{i}:"));
@@ -1268,5 +1308,65 @@ mod tests {
             2
         ];
         assert!(emit_aarch64(&p, false).is_err());
+    }
+
+    #[test]
+    fn emits_dynamic_call_and_ret_shadow_stack() {
+        let mut p = minimal();
+        p.registers.push(chimera_ir::ir::RegDecl {
+            name: "rsp".into(),
+            width: 64,
+        });
+        p.stack = Some(chimera_ir::Stack {
+            base: 0x3000,
+            size: 4096,
+            initial: vec![],
+        });
+        p.initial_regs = vec![("rsp".into(), 0x4000, u64::MAX)];
+        let k1 = Key {
+            pc: 1,
+            context: vec![],
+        };
+        let k2 = Key {
+            pc: 2,
+            context: vec![],
+        };
+        let k3 = Key {
+            pc: 3,
+            context: vec![],
+        };
+        p.blocks = vec![
+            chimera_ir::Block {
+                key: k1.clone(),
+                effects: vec![],
+                terminator: Terminator::DynamicCall {
+                    target: k2.clone(),
+                    continuation: k3.clone(),
+                    stack_reg: "rsp".into(),
+                },
+            },
+            chimera_ir::Block {
+                key: k2,
+                effects: vec![],
+                terminator: Terminator::DynamicRet {
+                    allowed: vec![k3.clone()],
+                    stack_reg: "rsp".into(),
+                },
+            },
+            chimera_ir::Block {
+                key: k3,
+                effects: vec![],
+                terminator: Terminator::Exit {
+                    status: Atom::Const {
+                        value: ConstValue::Int(42),
+                        ty: Ty::Bits(64),
+                    },
+                },
+            },
+        ];
+        let asm = emit_aarch64(&p, false).expect("dynamic emit");
+        assert!(asm.contains(".shadow_depth: .zero 4"));
+        assert!(asm.contains(".shadow_entries: .zero 2048"));
+        assert!(asm.contains("ldp x17, x15, [x14]"));
     }
 }

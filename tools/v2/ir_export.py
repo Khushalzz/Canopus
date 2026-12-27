@@ -205,13 +205,13 @@ def runtime_payload(program, image):
     return payload
 
 
-def lift_elf_to_program(elf_path, *, allow_vector=False, allow_linux_runtime=False, guest_argv=None, allow_unsupported_traps=False):
+def lift_elf_to_program(elf_path, *, allow_vector=False, allow_linux_runtime=False, guest_argv=None, allow_unsupported_traps=False, call_mode='static'):
     from chimera.elf import load_supported_elf
     from chimera.lift import lift_image
     image = load_supported_elf(elf_path, allow_tls_metadata=guest_argv is not None and allow_linux_runtime)
     if guest_argv is not None:
         from chimera.linux_guest_abi import lift_x86_process
-        return lift_x86_process(image, guest_argv, allow_unsupported_traps=allow_unsupported_traps, allow_vector=allow_vector, allow_linux_runtime=allow_linux_runtime)
+        return lift_x86_process(image, guest_argv, allow_unsupported_traps=allow_unsupported_traps, allow_vector=allow_vector, allow_linux_runtime=allow_linux_runtime, call_mode=call_mode)
     return lift_image(image, allow_vector=allow_vector, allow_linux_runtime=allow_linux_runtime)
 
 
@@ -234,6 +234,7 @@ def main(argv=None) -> int:
     parser.add_argument("--allow-vector", action="store_true")
     parser.add_argument("--allow-unsupported-traps", action="store_true")
     parser.add_argument("--linux-runtime", action="store_true")
+    parser.add_argument("--dynamic-calls", action="store_true")
     args = parser.parse_args(argv)
     if args.pe:
         if args.guest_entry or args.guest_arg:
@@ -244,7 +245,8 @@ def main(argv=None) -> int:
         guest_argv = tuple(os.fsencode(a) for a in (args.elf, *args.guest_arg)) if args.guest_entry else None
         program = lift_elf_to_program(
             args.elf, allow_vector=args.allow_vector, allow_linux_runtime=args.linux_runtime,
-            guest_argv=guest_argv, allow_unsupported_traps=args.allow_unsupported_traps
+            guest_argv=guest_argv, allow_unsupported_traps=args.allow_unsupported_traps,
+            call_mode="dynamic" if args.dynamic_calls else "static",
         )
     if args.guest_entry and args.linux_runtime and not args.specialize_argv:
         from chimera.elf import load_supported_elf

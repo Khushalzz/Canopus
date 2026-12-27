@@ -48,17 +48,6 @@ fn find_zig() -> Option<String> {
     None
 }
 
-fn find_win_inc(zig: &str) -> Option<PathBuf> {
-    let canon = fs::canonicalize(zig).ok()?;
-    for parent in canon.ancestors() {
-        let cand = parent.join("lib/libc/include/any-windows-any");
-        if cand.join("windows.h").exists() {
-            return Some(cand);
-        }
-    }
-    None
-}
-
 fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../tools/v2/fixtures")
 }
@@ -116,15 +105,12 @@ fn loads_real_pe32_plus_fixtures_and_helper_dll() {
 
     for name in ["win_fnv1a", "win_crc32_rle", "win_adler32_xtea"] {
         let exe = dir.join(format!("{name}.exe"));
-        let mut extra = vec!["-ffreestanding"];
-        let inc_storage: String;
-        if name == "win_fnv1a" {
-            let inc = find_win_inc(&zig).expect("zig any-windows-any include dir");
-            inc_storage = inc.to_string_lossy().into_owned();
-            extra.push("-isystem");
-            extra.push(&inc_storage);
-        }
-        compile_pe_exe(&zig, &fx.join(format!("{name}.c")), &exe, &extra);
+        compile_pe_exe(
+            &zig,
+            &fx.join(format!("{name}.c")),
+            &exe,
+            &["-ffreestanding"],
+        );
         let raw = fs::read(&exe).unwrap();
         let loaded = load_pe32_plus(&raw).expect("load fixture PE32+");
         assert_eq!(loaded.image.format, BinaryFormat::Pe32PlusX86_64);

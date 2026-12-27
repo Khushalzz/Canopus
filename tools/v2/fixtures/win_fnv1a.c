@@ -3,7 +3,21 @@
  * "fnv1a=<8-hex> len=<dec>\n" to Win32 stdout using only kernel32.dll.
  */
 #include <stdint.h>
-#include <windows.h>
+#include <stddef.h>
+
+/* Minimal Win64 ABI declarations, matching the other freestanding fixtures.
+ * Linking kernel32 still produces real PE import entries. */
+typedef void *HANDLE;
+typedef uint32_t DWORD;
+typedef int BOOL;
+
+#define STD_INPUT_HANDLE  ((DWORD)-10)
+#define STD_OUTPUT_HANDLE ((DWORD)-11)
+
+__declspec(dllimport) HANDLE __stdcall GetStdHandle(DWORD nStdHandle);
+__declspec(dllimport) BOOL __stdcall ReadFile(HANDLE h, void *buf, DWORD len, DWORD *read, void *ov);
+__declspec(dllimport) BOOL __stdcall WriteFile(HANDLE h, const void *buf, DWORD len, DWORD *written, void *ov);
+__declspec(dllimport) void __stdcall ExitProcess(uint32_t code);
 
 static void hex32(uint32_t v, char *out) {
     static const char HEX[16] = "0123456789abcdef";

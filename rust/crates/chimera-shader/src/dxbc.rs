@@ -587,12 +587,12 @@ fn decode_operand(words: &[u32], cur: &mut usize) -> Result<Operand, MediaError>
         }
         OP_TYPE_TEMP | OP_TYPE_INPUT | OP_TYPE_OUTPUT | OP_TYPE_CONSTANT_BUFFER => {
             let mut indices = [0u32; 3];
-            for d in 0..(index_dim as usize) {
+            for (d, index) in indices.iter_mut().enumerate().take(index_dim as usize) {
                 let repr = (op_tok >> (22 + 3 * d)) & 0x7;
                 if repr != IDX_REPR_IMMEDIATE32 {
                     return Err(MediaError::UnsupportedShader);
                 }
-                indices[d] = *words.get(*cur).ok_or(MediaError::UnsupportedShader)?;
+                *index = *words.get(*cur).ok_or(MediaError::UnsupportedShader)?;
                 *cur += 1;
             }
             match op_type {

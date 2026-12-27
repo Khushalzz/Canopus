@@ -13,12 +13,14 @@
 #![forbid(unsafe_code)]
 
 pub mod abi;
+pub mod cpuid;
 pub mod f80;
 pub mod interp;
 pub mod ir;
 pub mod state;
 
 pub use abi::CallingConvention;
+pub use cpuid::{eval_cpuid, eval_xgetbv, VIRTUAL_XCR0};
 pub use f80::{F80Cmp, F80};
 pub use interp::{evaluate, EvalOptions, EvalResult};
 pub use ir::{

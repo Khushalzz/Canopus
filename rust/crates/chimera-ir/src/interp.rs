@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::cpuid::{eval_cpuid, eval_xgetbv};
 use crate::f80::{F80Cmp, F80};
 use crate::ir::{Atom, ConstValue, Effect, Key, Program, Terminator, Ty, VValue};
 use crate::state::{mask, ArchState, Fault, Flag, GuestMemory, WritePolicy};
@@ -51,6 +52,7 @@ pub struct EvalResult {
 struct Frame {
     temps: HashMap<u16, u64>,
     vtemps: HashMap<u16, [u8; 16]>,
+    vtemps_hi: HashMap<u16, [u8; 16]>,
     key: Key,
 }
 
@@ -92,6 +94,7 @@ pub fn evaluate(program: &Program, options: &EvalOptions) -> Result<EvalResult, 
         return Err(Fault::InvalidIr("entry block missing".into()));
     }
     let mut vectors: HashMap<String, Option<[u8; 16]>> = HashMap::new();
+    let mut vectors_hi: HashMap<String, [u8; 16]> = HashMap::new();
     for decl in &program.vector_registers {
         vectors.insert(decl.name.clone(), None);
     }
@@ -125,6 +128,7 @@ pub fn evaluate(program: &Program, options: &EvalOptions) -> Result<EvalResult, 
             let mut frame = Frame {
                 temps: HashMap::new(),
                 vtemps: HashMap::new(),
+                vtemps_hi: HashMap::new(),
                 key: key.clone(),
             };
             for effect in &block.effects {
@@ -137,6 +141,7 @@ pub fn evaluate(program: &Program, options: &EvalOptions) -> Result<EvalResult, 
                     &mut state,
                     &mut frame,
                     &mut vectors,
+                    &mut vectors_hi,
                     program,
                     &mut out,
                     &mut err,
@@ -412,6 +417,62 @@ fn const_value(a: &Atom) -> Result<ConstValue, Fault> {
     }
 }
 
+fn vreg_alias(reg: &str) -> (String, bool) {
+    if let Some(rest) = reg.strip_prefix("ymm") {
+        (format!("xmm{rest}"), true)
+    } else {
+        (reg.to_string(), false)
+    }
+}
+
+fn vatom256(v: &VValue, frame: &Frame) -> Result<[u8; 32], Fault> {
+    let lo = vatom(v, frame)?;
+    let hi = frame.vtemps_hi.get(&v.id).copied().unwrap_or([0u8; 16]);
+    let mut out = [0u8; 32];
+    out[..16].copy_from_slice(&lo);
+    out[16..].copy_from_slice(&hi);
+    Ok(out)
+}
+
+fn vstore256(v: &VValue, data: [u8; 32], frame: &mut Frame) {
+    let mut lo = [0u8; 16];
+    let mut hi = [0u8; 16];
+    lo.copy_from_slice(&data[..16]);
+    hi.copy_from_slice(&data[16..]);
+    frame.vtemps.insert(v.id, lo);
+    frame.vtemps_hi.insert(v.id, hi);
+}
+
+fn pdep_u64(src: u64, mask_val: u64) -> u64 {
+    let mut res = 0u64;
+    let mut m = mask_val;
+    let mut k = 0u32;
+    while m != 0 {
+        let lowest = m & m.wrapping_neg();
+        if (src >> k) & 1 != 0 {
+            res |= lowest;
+        }
+        m &= m - 1;
+        k += 1;
+    }
+    res
+}
+
+fn pext_u64(src: u64, mask_val: u64) -> u64 {
+    let mut res = 0u64;
+    let mut m = mask_val;
+    let mut k = 0u32;
+    while m != 0 {
+        let lowest = m & m.wrapping_neg();
+        if (src & lowest) != 0 {
+            res |= 1u64 << k;
+        }
+        m &= m - 1;
+        k += 1;
+    }
+    res
+}
+
 fn vatom(v: &VValue, frame: &Frame) -> Result<[u8; 16], Fault> {
     frame
         .vtemps
@@ -502,6 +563,7 @@ fn apply_effect(
     state: &mut ArchState,
     frame: &mut Frame,
     vectors: &mut HashMap<String, Option<[u8; 16]>>,
+    vectors_hi: &mut HashMap<String, [u8; 16]>,
     program: &Program,
     out: &mut Vec<u8>,
     err: &mut Vec<u8>,
@@ -566,13 +628,34 @@ fn apply_effect(
             };
             state.write_flag(flag, value);
         }
-        Effect::MulHigh { out, lhs, rhs } => {
+        Effect::MulHigh {
+            out,
+            lhs,
+            rhs,
+            signed,
+        } => {
             let w = bits_of(out.ty)?;
             if !matches!(w, 32 | 64) || lhs.ty() != out.ty || rhs.ty() != out.ty {
                 return Err(Fault::InvalidIr("invalid MUL high width".into()));
             }
-            let product = u128::from(atom(lhs, frame)?) * u128::from(atom(rhs, frame)?);
-            frame.temps.insert(out.id, (product >> w) as u64);
+            let lv = atom(lhs, frame)?;
+            let rv = atom(rhs, frame)?;
+            let hi = if *signed {
+                let s_l = if w == 32 {
+                    i128::from(lv as i32)
+                } else {
+                    i128::from(lv as i64)
+                };
+                let s_r = if w == 32 {
+                    i128::from(rv as i32)
+                } else {
+                    i128::from(rv as i64)
+                };
+                ((s_l * s_r) >> w) as u64 & mask(w)
+            } else {
+                ((u128::from(lv) * u128::from(rv)) >> w) as u64 & mask(w)
+            };
+            frame.temps.insert(out.id, hi);
         }
         Effect::Div {
             out,
@@ -692,17 +775,44 @@ fn apply_effect(
             frame.temps.insert(v.id, value);
         }
         Effect::VReadReg { out: v, reg } => {
-            let data = vectors.get(reg).copied().flatten().ok_or_else(|| {
-                Fault::InvalidIr(format!("undefined guest vector register {reg}"))
-            })?;
+            let (base, is_ymm) = vreg_alias(reg);
+            let data = vectors
+                .get(reg)
+                .or_else(|| vectors.get(&base))
+                .copied()
+                .flatten()
+                .ok_or_else(|| {
+                    Fault::InvalidIr(format!("undefined guest vector register {reg}"))
+                })?;
             frame.vtemps.insert(v.id, data);
+            if is_ymm {
+                let hi = vectors_hi.get(&base).copied().unwrap_or([0u8; 16]);
+                frame.vtemps_hi.insert(v.id, hi);
+            }
         }
         Effect::VWriteReg { reg, src } => {
-            let value = match src {
-                None => None,
-                Some(v) => Some(vatom(v, frame)?),
+            let (base, is_ymm) = vreg_alias(reg);
+            let key = if vectors.contains_key(reg) {
+                reg.clone()
+            } else {
+                base.clone()
             };
-            vectors.insert(reg.clone(), value);
+            match src {
+                None => {
+                    vectors.insert(key, None);
+                    if is_ymm {
+                        vectors_hi.remove(&base);
+                    }
+                }
+                Some(v) => {
+                    let lo = vatom(v, frame)?;
+                    vectors.insert(key, Some(lo));
+                    if is_ymm {
+                        let hi = frame.vtemps_hi.get(&v.id).copied().unwrap_or([0u8; 16]);
+                        vectors_hi.insert(base, hi);
+                    }
+                }
+            }
         }
         Effect::VConst { out: v, data } => {
             if data.len() != 16 {
@@ -1291,11 +1401,11 @@ fn apply_effect(
             state.memory.write(address, &data, pc)?;
         }
         Effect::F80 { f80_op, outs, ins } => {
-            // Only exact conversions/comparisons are admitted under the shared
-            // contract. Arithmetic kernels alone do not model RC or exception outputs.
+            // Only exact conversions/comparisons are admitted in the interpreter until
+            // full x87 RC rounding modes and exception flag outputs are wired.
             let (input_widths, output_widths): (&[u8], &[u8]) = match f80_op.as_str() {
                 "from_i16" => (&[16], &[16, 64]),
-                "from_i32" => (&[32], &[16, 64]),
+                "from_i32" | "from_f32" => (&[32], &[16, 64]),
                 "from_i64" | "from_f64" => (&[64], &[16, 64]),
                 "cmp" => (&[16, 64, 16, 64], &[8]),
                 _ => {
@@ -1335,11 +1445,48 @@ fn apply_effect(
                     };
                     vec![code]
                 }
+                "add" | "sub" | "mul" | "div" => {
+                    let a = F80::new(args[0] as u16, args[1]);
+                    let b = F80::new(args[2] as u16, args[3]);
+                    let r = match f80_op.as_str() {
+                        "add" => a.f80_add(b),
+                        "sub" => a.f80_sub(b),
+                        "mul" => a.f80_mul(b),
+                        _ => a.f80_div(b),
+                    };
+                    vec![r.se as u64, r.sig, 0]
+                }
+                "sqrt" => {
+                    let a = F80::new(args[0] as u16, args[1]);
+                    let r = a.sqrt();
+                    vec![r.se as u64, r.sig, 0]
+                }
+                "to_f32" => {
+                    let a = F80::new(args[0] as u16, args[1]);
+                    vec![a.to_f32_bits() as u64, 0]
+                }
+                "to_f64" => {
+                    let a = F80::new(args[0] as u16, args[1]);
+                    vec![a.to_f64_bits(), 0]
+                }
+                "to_i16" => {
+                    let a = F80::new(args[0] as u16, args[1]);
+                    vec![(a.to_i64_trunc() as i16 as u16) as u64, 0]
+                }
+                "to_i32" => {
+                    let a = F80::new(args[0] as u16, args[1]);
+                    vec![(a.to_i64_trunc() as i32 as u32) as u64, 0]
+                }
+                "to_i64" => {
+                    let a = F80::new(args[0] as u16, args[1]);
+                    vec![a.to_i64_trunc() as u64, 0]
+                }
                 _ => {
                     let r = match f80_op.as_str() {
                         "from_i16" => F80::from_i64(args[0] as i16 as i64),
                         "from_i32" => F80::from_i64(args[0] as i32 as i64),
                         "from_i64" => F80::from_i64(args[0] as i64),
+                        "from_f32" => F80::from_f32_bits(args[0] as u32),
                         _ => F80::from_f64_bits(args[0]),
                     };
                     vec![r.se as u64, r.sig]
@@ -1348,6 +1495,590 @@ fn apply_effect(
             for (out, result) in outs.iter().zip(results) {
                 frame.temps.insert(out.id, result);
             }
+        }
+        Effect::BitOp { out, bit_op, src } => {
+            let w = bits_of(out.ty)?;
+            let v = atom(src, frame)? & mask(w);
+            let res = match bit_op.as_str() {
+                "ctz" => {
+                    if v == 0 {
+                        u64::from(w)
+                    } else {
+                        u64::from(v.trailing_zeros())
+                    }
+                }
+                "clz" => {
+                    if v == 0 {
+                        u64::from(w)
+                    } else {
+                        u64::from(v.leading_zeros() - (64 - u32::from(w)))
+                    }
+                }
+                "popcnt" => u64::from(v.count_ones()),
+                "bswap" => match w {
+                    16 => u64::from((v as u16).swap_bytes()),
+                    32 => u64::from((v as u32).swap_bytes()),
+                    64 => v.swap_bytes(),
+                    _ => return Err(Fault::InvalidIr("invalid bswap width".into())),
+                },
+                _ => return Err(Fault::InvalidIr(format!("unknown bit_op {bit_op}"))),
+            };
+            frame.temps.insert(out.id, res & mask(w));
+        }
+        Effect::BitDeposit {
+            out,
+            dep_op: op,
+            src,
+            mask: m,
+        } => {
+            let w = bits_of(out.ty)?;
+            if !matches!(w, 32 | 64) {
+                return Err(Fault::InvalidIr("pdep/pext require 32 or 64 bits".into()));
+            }
+            let sv = atom(src, frame)? & mask(w);
+            let mv = atom(m, frame)? & mask(w);
+            let res = match op.as_str() {
+                "pdep" => pdep_u64(sv, mv),
+                "pext" => pext_u64(sv, mv),
+                _ => return Err(Fault::InvalidIr(format!("unknown bit_deposit op {op}"))),
+            };
+            frame.temps.insert(out.id, res & mask(w));
+        }
+        Effect::AluCarry {
+            out,
+            alu,
+            lhs,
+            rhs,
+            carry_in,
+            flags,
+        } => {
+            let w = bits_of(out.ty)?;
+            let m = mask(w);
+            let l = atom(lhs, frame)? & m;
+            let r = atom(rhs, frame)? & m;
+            let c = u64::from(truthy(atom(carry_in, frame)?));
+            let sign_bit = 1u64 << (w - 1);
+            let (res, carry, overflow, aux) = match alu.as_str() {
+                "adc" => {
+                    let full = u128::from(l) + u128::from(r) + u128::from(c);
+                    let res = (full as u64) & m;
+                    let carry = (full >> w) != 0;
+                    let overflow = ((!(l ^ r)) & (l ^ res) & sign_bit) != 0;
+                    let aux = ((l & 0xf) + (r & 0xf) + c) > 0xf;
+                    (res, carry, overflow, aux)
+                }
+                "sbb" => {
+                    let sub_rhs = u128::from(r) + u128::from(c);
+                    let res = (u128::from(l).wrapping_sub(sub_rhs) as u64) & m;
+                    let borrow = u128::from(l) < sub_rhs;
+                    let overflow = (((l ^ r) & (l ^ res)) & sign_bit) != 0;
+                    let aux = (l & 0xf) < ((r & 0xf) + c);
+                    (res, borrow, overflow, aux)
+                }
+                _ => return Err(Fault::InvalidIr(format!("unknown alu_carry op {alu}"))),
+            };
+            frame.temps.insert(out.id, res);
+            for (fname, fv) in flags {
+                let b = match fname.as_str() {
+                    "zero" => res == 0,
+                    "sign" => (res & sign_bit) != 0,
+                    "parity" => ((res as u8).count_ones() & 1) == 0,
+                    "carry" | "borrow" => carry,
+                    "overflow" => overflow,
+                    "aux" => aux,
+                    _ => return Err(Fault::InvalidIr(format!("unknown alu_carry flag {fname}"))),
+                };
+                frame.temps.insert(fv.id, u64::from(b));
+            }
+        }
+        Effect::GsLoad { out, disp } => {
+            let width = bits_of(out.ty)?;
+            let addr = (state.gs_base as i64).wrapping_add(*disp) as u64;
+            let value = state.memory.read_le(addr, (width / 8) as usize, pc)?;
+            frame.temps.insert(out.id, value);
+        }
+        Effect::GsStore { disp, src } => {
+            let width = bits_of(src.ty())?;
+            let addr = (state.gs_base as i64).wrapping_add(*disp) as u64;
+            state
+                .memory
+                .write_le(addr, (width / 8) as usize, atom(src, frame)?, pc)?;
+        }
+        Effect::Fence { .. } => {
+            // Single-threaded deterministic reference interpreter: fence is a no-op barrier.
+        }
+        Effect::AtomicRmw {
+            out,
+            rmw_op,
+            addr,
+            src,
+        } => {
+            let w = bits_of(out.ty)?;
+            let a = atom(addr, frame)?;
+            let sv = atom(src, frame)? & mask(w);
+            let old = state.memory.read_le(a, (w / 8) as usize, pc)? & mask(w);
+            let new = match rmw_op.as_str() {
+                "xchg" => sv,
+                "add" => old.wrapping_add(sv),
+                "sub" => old.wrapping_sub(sv),
+                "and" => old & sv,
+                "or" => old | sv,
+                "xor" => old ^ sv,
+                _ => return Err(Fault::InvalidIr(format!("unknown atomic_rmw op {rmw_op}"))),
+            } & mask(w);
+            state.memory.write_le(a, (w / 8) as usize, new, pc)?;
+            frame.temps.insert(out.id, old);
+        }
+        Effect::CmpXchg {
+            out,
+            exchanged,
+            addr,
+            expected,
+            desired,
+        } => {
+            let w = bits_of(out.ty)?;
+            let a = atom(addr, frame)?;
+            let exp = atom(expected, frame)? & mask(w);
+            let des = atom(desired, frame)? & mask(w);
+            let cur = state.memory.read_le(a, (w / 8) as usize, pc)? & mask(w);
+            let ok = cur == exp;
+            if ok {
+                state.memory.write_le(a, (w / 8) as usize, des, pc)?;
+            }
+            frame.temps.insert(out.id, cur);
+            frame.temps.insert(exchanged.id, u64::from(ok));
+        }
+        Effect::CmpXchg128 {
+            out_lo,
+            out_hi,
+            exchanged,
+            addr,
+            exp_lo,
+            exp_hi,
+            des_lo,
+            des_hi,
+        } => {
+            let a = atom(addr, frame)?;
+            if a & 15 != 0 {
+                return Err(Fault::Memory {
+                    pc,
+                    message: "cmpxchg16b requires 16-byte alignment".into(),
+                });
+            }
+            let cur_lo = state.memory.read_le(a, 8, pc)?;
+            let cur_hi = state.memory.read_le(a.wrapping_add(8), 8, pc)?;
+            let ok = cur_lo == atom(exp_lo, frame)? && cur_hi == atom(exp_hi, frame)?;
+            if ok {
+                state.memory.write_le(a, 8, atom(des_lo, frame)?, pc)?;
+                state
+                    .memory
+                    .write_le(a.wrapping_add(8), 8, atom(des_hi, frame)?, pc)?;
+            }
+            frame.temps.insert(out_lo.id, cur_lo);
+            frame.temps.insert(out_hi.id, cur_hi);
+            frame.temps.insert(exchanged.id, u64::from(ok));
+        }
+        Effect::Cpuid {
+            eax_out,
+            ebx_out,
+            ecx_out,
+            edx_out,
+            leaf,
+            subleaf,
+        } => {
+            let (eax, ebx, ecx, edx) =
+                eval_cpuid(atom(leaf, frame)? as u32, atom(subleaf, frame)? as u32);
+            frame.temps.insert(eax_out.id, u64::from(eax));
+            frame.temps.insert(ebx_out.id, u64::from(ebx));
+            frame.temps.insert(ecx_out.id, u64::from(ecx));
+            frame.temps.insert(edx_out.id, u64::from(edx));
+        }
+        Effect::Xgetbv {
+            eax_out,
+            edx_out,
+            xcr,
+        } => {
+            let xcr_val = atom(xcr, frame)? as u32;
+            let (eax, edx) = eval_xgetbv(xcr_val)
+                .ok_or_else(|| Fault::Unsupported(format!("unsupported xgetbv XCR{xcr_val}")))?;
+            frame.temps.insert(eax_out.id, u64::from(eax));
+            frame.temps.insert(edx_out.id, u64::from(edx));
+        }
+        Effect::ReadMxcsr { out } => {
+            frame.temps.insert(out.id, u64::from(state.mxcsr));
+        }
+        Effect::WriteMxcsr { src } => {
+            state.mxcsr = atom(src, frame)? as u32;
+        }
+        Effect::VZeroUpper => {
+            for hi in vectors_hi.values_mut() {
+                *hi = [0u8; 16];
+            }
+        }
+        Effect::VZeroHigh { out, src } => {
+            let lo = vatom(src, frame)?;
+            frame.vtemps.insert(out.id, lo);
+            frame.vtemps_hi.insert(out.id, [0u8; 16]);
+        }
+        Effect::VLoad256 {
+            out,
+            addr,
+            alignment,
+        } => {
+            let a = atom(addr, frame)?;
+            if *alignment == 32 && (a & 31) != 0 {
+                return Err(Fault::Memory {
+                    pc,
+                    message: "unaligned 32-byte vector load".into(),
+                });
+            }
+            let bytes = state.memory.read(a, 32, pc)?;
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&bytes);
+            vstore256(out, arr, frame);
+        }
+        Effect::VStore256 {
+            addr,
+            src,
+            alignment,
+        } => {
+            let a = atom(addr, frame)?;
+            if *alignment == 32 && (a & 31) != 0 {
+                return Err(Fault::Memory {
+                    pc,
+                    message: "unaligned 32-byte vector store".into(),
+                });
+            }
+            let arr = vatom256(src, frame)?;
+            state.memory.write(a, &arr, pc)?;
+        }
+        Effect::VIntBin {
+            out,
+            iop,
+            elem_bits,
+            width,
+            lhs,
+            rhs,
+        } => {
+            let l = vatom256(lhs, frame)?;
+            let r = vatom256(rhs, frame)?;
+            let nbytes = match *width {
+                128 => 16usize,
+                256 => 32usize,
+                _ => return Err(Fault::InvalidIr("invalid vector width".into())),
+            };
+            let eb = (*elem_bits / 8) as usize;
+            if !matches!(*elem_bits, 8 | 16 | 32 | 64) {
+                return Err(Fault::InvalidIr("invalid vector elem_bits".into()));
+            }
+            let mut res = [0u8; 32];
+            for off in (0..nbytes).step_by(eb) {
+                let mut lb = [0u8; 8];
+                let mut rb = [0u8; 8];
+                lb[..eb].copy_from_slice(&l[off..off + eb]);
+                rb[..eb].copy_from_slice(&r[off..off + eb]);
+                let lv = u64::from_le_bytes(lb);
+                let rv = u64::from_le_bytes(rb);
+                let sign_ext = |x: u64| -> i64 {
+                    let sh = 64 - u32::from(*elem_bits);
+                    ((x << sh) as i64) >> sh
+                };
+                let ov = match iop.as_str() {
+                    "add" => lv.wrapping_add(rv),
+                    "sub" => lv.wrapping_sub(rv),
+                    "mul_lo" => lv.wrapping_mul(rv),
+                    "and" => lv & rv,
+                    "or" => lv | rv,
+                    "xor" => lv ^ rv,
+                    "andn" => (!lv) & rv,
+                    "min_u" => lv.min(rv),
+                    "max_u" => lv.max(rv),
+                    "min_s" => sign_ext(lv).min(sign_ext(rv)) as u64,
+                    "max_s" => sign_ext(lv).max(sign_ext(rv)) as u64,
+                    "cmpeq" => {
+                        if lv == rv {
+                            u64::MAX
+                        } else {
+                            0
+                        }
+                    }
+                    "cmpgt_s" => {
+                        if sign_ext(lv) > sign_ext(rv) {
+                            u64::MAX
+                        } else {
+                            0
+                        }
+                    }
+                    _ => return Err(Fault::InvalidIr(format!("unknown v_int_bin iop {iop}"))),
+                };
+                let ob = ov.to_le_bytes();
+                res[off..off + eb].copy_from_slice(&ob[..eb]);
+            }
+            vstore256(out, res, frame);
+        }
+        Effect::VIntShift {
+            out,
+            sop,
+            elem_bits,
+            width,
+            src,
+            count,
+        } => {
+            let s = vatom256(src, frame)?;
+            let cnt = atom(count, frame)?;
+            let nbytes = match *width {
+                128 => 16usize,
+                256 => 32usize,
+                _ => return Err(Fault::InvalidIr("invalid vector width".into())),
+            };
+            let eb = (*elem_bits / 8) as usize;
+            if !matches!(*elem_bits, 16 | 32 | 64) {
+                return Err(Fault::InvalidIr("invalid vector shift elem_bits".into()));
+            }
+            let mut res = [0u8; 32];
+            for off in (0..nbytes).step_by(eb) {
+                let mut sb = [0u8; 8];
+                sb[..eb].copy_from_slice(&s[off..off + eb]);
+                let sv = u64::from_le_bytes(sb);
+                let ov = if cnt >= u64::from(*elem_bits) {
+                    if sop == "ashr" {
+                        let sh = 64 - u32::from(*elem_bits);
+                        if (((sv << sh) as i64) >> sh) < 0 {
+                            u64::MAX
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    }
+                } else {
+                    let c = cnt as u32;
+                    match sop.as_str() {
+                        "shl" => sv.wrapping_shl(c),
+                        "lshr" => sv.wrapping_shr(c),
+                        "ashr" => {
+                            let sh = 64 - u32::from(*elem_bits);
+                            ((((sv << sh) as i64) >> sh) >> c) as u64
+                        }
+                        _ => {
+                            return Err(Fault::InvalidIr(format!("unknown v_int_shift sop {sop}")))
+                        }
+                    }
+                };
+                let ob = ov.to_le_bytes();
+                res[off..off + eb].copy_from_slice(&ob[..eb]);
+            }
+            vstore256(out, res, frame);
+        }
+        Effect::VFpBin {
+            out,
+            fop,
+            elem_bits,
+            width,
+            lhs,
+            rhs,
+        } => {
+            let l = vatom256(lhs, frame)?;
+            let r = vatom256(rhs, frame)?;
+            let nbytes = match *width {
+                128 => 16usize,
+                256 => 32usize,
+                _ => return Err(Fault::InvalidIr("invalid vector width".into())),
+            };
+            let mut res = [0u8; 32];
+            match *elem_bits {
+                32 => {
+                    for off in (0..nbytes).step_by(4) {
+                        let a = f32::from_le_bytes(l[off..off + 4].try_into().unwrap());
+                        let b = f32::from_le_bytes(r[off..off + 4].try_into().unwrap());
+                        let c = match fop.as_str() {
+                            "add" => a + b,
+                            "sub" => a - b,
+                            "mul" => a * b,
+                            "div" => a / b,
+                            "min" => {
+                                if a < b {
+                                    a
+                                } else {
+                                    b
+                                }
+                            }
+                            "max" => {
+                                if a > b {
+                                    a
+                                } else {
+                                    b
+                                }
+                            }
+                            _ => {
+                                return Err(Fault::InvalidIr(format!("unknown v_fp_bin fop {fop}")))
+                            }
+                        };
+                        res[off..off + 4].copy_from_slice(&c.to_le_bytes());
+                    }
+                }
+                64 => {
+                    for off in (0..nbytes).step_by(8) {
+                        let a = f64::from_le_bytes(l[off..off + 8].try_into().unwrap());
+                        let b = f64::from_le_bytes(r[off..off + 8].try_into().unwrap());
+                        let c = match fop.as_str() {
+                            "add" => a + b,
+                            "sub" => a - b,
+                            "mul" => a * b,
+                            "div" => a / b,
+                            "min" => {
+                                if a < b {
+                                    a
+                                } else {
+                                    b
+                                }
+                            }
+                            "max" => {
+                                if a > b {
+                                    a
+                                } else {
+                                    b
+                                }
+                            }
+                            _ => {
+                                return Err(Fault::InvalidIr(format!("unknown v_fp_bin fop {fop}")))
+                            }
+                        };
+                        res[off..off + 8].copy_from_slice(&c.to_le_bytes());
+                    }
+                }
+                _ => return Err(Fault::InvalidIr("invalid v_fp_bin elem_bits".into())),
+            }
+            vstore256(out, res, frame);
+        }
+        Effect::VFma {
+            out,
+            fma_op,
+            elem_bits,
+            width,
+            a,
+            b,
+            c,
+        } => {
+            let va = vatom256(a, frame)?;
+            let vb = vatom256(b, frame)?;
+            let vc = vatom256(c, frame)?;
+            let nbytes = match *width {
+                32 => 4usize,
+                64 => 8usize,
+                128 => 16usize,
+                256 => 32usize,
+                _ => return Err(Fault::InvalidIr("invalid v_fma width".into())),
+            };
+            let mut res = if *width <= 64 { va } else { [0u8; 32] };
+            match *elem_bits {
+                32 => {
+                    for off in (0..nbytes).step_by(4) {
+                        let fa = f32::from_le_bytes(va[off..off + 4].try_into().unwrap());
+                        let fb = f32::from_le_bytes(vb[off..off + 4].try_into().unwrap());
+                        let fc = f32::from_le_bytes(vc[off..off + 4].try_into().unwrap());
+                        let r = match fma_op.as_str() {
+                            "fmadd" => fa.mul_add(fb, fc),
+                            "fmsub" => fa.mul_add(fb, -fc),
+                            "fnmadd" => (-fa).mul_add(fb, fc),
+                            "fnmsub" => (-fa).mul_add(fb, -fc),
+                            _ => {
+                                return Err(Fault::InvalidIr(format!("unknown v_fma op {fma_op}")))
+                            }
+                        };
+                        res[off..off + 4].copy_from_slice(&r.to_le_bytes());
+                    }
+                }
+                64 => {
+                    for off in (0..nbytes).step_by(8) {
+                        let fa = f64::from_le_bytes(va[off..off + 8].try_into().unwrap());
+                        let fb = f64::from_le_bytes(vb[off..off + 8].try_into().unwrap());
+                        let fc = f64::from_le_bytes(vc[off..off + 8].try_into().unwrap());
+                        let r = match fma_op.as_str() {
+                            "fmadd" => fa.mul_add(fb, fc),
+                            "fmsub" => fa.mul_add(fb, -fc),
+                            "fnmadd" => (-fa).mul_add(fb, fc),
+                            "fnmsub" => (-fa).mul_add(fb, -fc),
+                            _ => {
+                                return Err(Fault::InvalidIr(format!("unknown v_fma op {fma_op}")))
+                            }
+                        };
+                        res[off..off + 8].copy_from_slice(&r.to_le_bytes());
+                    }
+                }
+                _ => return Err(Fault::InvalidIr("invalid v_fma elem_bits".into())),
+            }
+            vstore256(out, res, frame);
+        }
+        Effect::VShuffle {
+            out,
+            kind,
+            width,
+            lhs,
+            rhs,
+            imm8,
+        } => {
+            let l = vatom256(lhs, frame)?;
+            let r = vatom256(rhs, frame)?;
+            let nbytes = match *width {
+                128 => 16usize,
+                256 => 32usize,
+                _ => return Err(Fault::InvalidIr("invalid v_shuffle width".into())),
+            };
+            let mut res = [0u8; 32];
+            match kind.as_str() {
+                "pshufd" => {
+                    for lane128 in (0..nbytes).step_by(16) {
+                        for i in 0..4 {
+                            let sel = ((imm8 >> (i * 2)) & 3) as usize;
+                            res[lane128 + i * 4..lane128 + i * 4 + 4]
+                                .copy_from_slice(&l[lane128 + sel * 4..lane128 + sel * 4 + 4]);
+                        }
+                    }
+                }
+                "pshufb" => {
+                    for lane128 in (0..nbytes).step_by(16) {
+                        for i in 0..16 {
+                            let ctrl = r[lane128 + i];
+                            res[lane128 + i] = if (ctrl & 0x80) != 0 {
+                                0
+                            } else {
+                                l[lane128 + ((ctrl & 0x0f) as usize)]
+                            };
+                        }
+                    }
+                }
+                "broadcast_32" => {
+                    for off in (0..nbytes).step_by(4) {
+                        res[off..off + 4].copy_from_slice(&l[0..4]);
+                    }
+                }
+                "broadcast_64" => {
+                    for off in (0..nbytes).step_by(8) {
+                        res[off..off + 8].copy_from_slice(&l[0..8]);
+                    }
+                }
+                "perm2i128" => {
+                    let pick = |sel: u8| -> [u8; 16] {
+                        if (sel & 0x08) != 0 {
+                            [0u8; 16]
+                        } else {
+                            let mut tmp = [0u8; 16];
+                            match sel & 3 {
+                                0 => tmp.copy_from_slice(&l[0..16]),
+                                1 => tmp.copy_from_slice(&l[16..32]),
+                                2 => tmp.copy_from_slice(&r[0..16]),
+                                _ => tmp.copy_from_slice(&r[16..32]),
+                            }
+                            tmp
+                        }
+                    };
+                    res[0..16].copy_from_slice(&pick(imm8 & 0x0f));
+                    res[16..32].copy_from_slice(&pick((imm8 >> 4) & 0x0f));
+                }
+                _ => return Err(Fault::InvalidIr(format!("unknown v_shuffle kind {kind}"))),
+            }
+            vstore256(out, res, frame);
         }
     }
     let _ = (program, out, err, options, stdin_buf, stdin_cursor);

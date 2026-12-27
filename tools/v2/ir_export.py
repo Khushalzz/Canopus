@@ -62,7 +62,7 @@ def _effect(op):
         return {"op": "write_flag_select", "name": op.name, "cond": _atom(op.cond),
                 "yes": None if op.yes is None else _atom(op.yes), "no": None if op.no is None else _atom(op.no)}
     if name == "MulHigh":
-        return {"op": "mul_high", "out": _val(op.out), "lhs": _atom(op.lhs), "rhs": _atom(op.rhs)}
+        return {"op": "mul_high", "out": _val(op.out), "lhs": _atom(op.lhs), "rhs": _atom(op.rhs), "signed": bool(op.signed)}
     if name == "Div":
         return {"op": "div", "out": _val(op.out), "lhs": _atom(op.lhs), "high": _atom(op.high), "rhs": _atom(op.rhs),
                 "signed": op.signed, "remainder": op.remainder}
@@ -167,6 +167,50 @@ def _effect(op):
         return {"op": "v_store", "addr": _atom(op.addr), "src": _vval(op.src), "alignment": int(op.alignment)}
     if name == "F80":
         return {"op": "f80", "f80": op.op, "outs": [_val(v) for v in op.outs], "ins": [_atom(a) for a in op.ins]}
+    if name == "BitOp":
+        return {"op": "bit_op", "out": _val(op.out), "bit_op": op.bit_op, "src": _atom(op.src)}
+    if name == "BitDeposit":
+        return {"op": "bit_deposit", "out": _val(op.out), "dep_op": op.dep_op, "src": _atom(op.src), "mask": _atom(op.mask)}
+    if name == "AluCarry":
+        return {"op": "alu_carry", "out": _val(op.out), "alu": op.op, "lhs": _atom(op.lhs), "rhs": _atom(op.rhs), "carry_in": _atom(op.carry_in), "flags": [[n, _val(v)] for n, v in op.flags]}
+    if name == "GSLoad":
+        return {"op": "gs_load", "out": _val(op.out), "disp": int(op.disp)}
+    if name == "GSStore":
+        return {"op": "gs_store", "disp": int(op.disp), "src": _atom(op.src)}
+    if name == "Fence":
+        return {"op": "fence", "ordering": op.ordering}
+    if name == "AtomicRmw":
+        return {"op": "atomic_rmw", "out": _val(op.out), "rmw_op": op.rmw_op, "addr": _atom(op.addr), "src": _atom(op.src)}
+    if name == "CmpXchg":
+        return {"op": "cmp_xchg", "out": _val(op.out), "exchanged": _val(op.exchanged), "addr": _atom(op.addr), "expected": _atom(op.expected), "desired": _atom(op.desired)}
+    if name == "CmpXchg128":
+        return {"op": "cmp_xchg128", "out_lo": _val(op.out_lo), "out_hi": _val(op.out_hi), "exchanged": _val(op.exchanged), "addr": _atom(op.addr), "exp_lo": _atom(op.exp_lo), "exp_hi": _atom(op.exp_hi), "des_lo": _atom(op.des_lo), "des_hi": _atom(op.des_hi)}
+    if name == "Cpuid":
+        return {"op": "cpuid", "eax_out": _val(op.eax_out), "ebx_out": _val(op.ebx_out), "ecx_out": _val(op.ecx_out), "edx_out": _val(op.edx_out), "leaf": _atom(op.leaf), "subleaf": _atom(op.subleaf)}
+    if name == "Xgetbv":
+        return {"op": "xgetbv", "eax_out": _val(op.eax_out), "edx_out": _val(op.edx_out), "xcr": _atom(op.xcr)}
+    if name == "ReadMxcsr":
+        return {"op": "read_mxcsr", "out": _val(op.out)}
+    if name == "WriteMxcsr":
+        return {"op": "write_mxcsr", "src": _atom(op.src)}
+    if name == "VZeroUpper":
+        return {"op": "v_zero_upper"}
+    if name == "VZeroHigh":
+        return {"op": "v_zero_high", "out": _vval(op.out), "src": _vval(op.src)}
+    if name == "VLoad256":
+        return {"op": "v_load256", "out": _vval(op.out), "addr": _atom(op.addr), "alignment": int(op.alignment)}
+    if name == "VStore256":
+        return {"op": "v_store256", "addr": _atom(op.addr), "src": _vval(op.src), "alignment": int(op.alignment)}
+    if name == "VIntBin":
+        return {"op": "v_int_bin", "out": _vval(op.out), "iop": op.iop, "elem_bits": int(op.elem_bits), "width": int(op.width), "lhs": _vval(op.lhs), "rhs": _vval(op.rhs)}
+    if name == "VIntShift":
+        return {"op": "v_int_shift", "out": _vval(op.out), "sop": op.sop, "elem_bits": int(op.elem_bits), "width": int(op.width), "src": _vval(op.src), "count": _atom(op.count)}
+    if name == "VFpBin":
+        return {"op": "v_fp_bin", "out": _vval(op.out), "fop": op.fop, "elem_bits": int(op.elem_bits), "width": int(op.width), "lhs": _vval(op.lhs), "rhs": _vval(op.rhs)}
+    if name == "VFma":
+        return {"op": "v_fma", "out": _vval(op.out), "fma_op": op.fma_op, "elem_bits": int(op.elem_bits), "width": int(op.width), "a": _vval(op.a), "b": _vval(op.b), "c": _vval(op.c)}
+    if name == "VShuffle":
+        return {"op": "v_shuffle", "out": _vval(op.out), "kind": op.kind, "width": int(op.width), "lhs": _vval(op.lhs), "rhs": _vval(op.rhs), "imm8": int(op.imm8)}
     raise TypeError(f"unsupported effect {name}")
 
 

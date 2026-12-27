@@ -467,6 +467,12 @@ pub struct ArchState {
     pub memory: GuestMemory,
     /// Dynamic call shadow stack: (continuation pc, stack pointer at call).
     pub shadow: Vec<(u64, u64)>,
+    /// Thread-local FS segment base (Linux TLS).
+    pub fs_base: u64,
+    /// Thread-local GS segment base (Windows TEB/PEB).
+    pub gs_base: u64,
+    /// SSE/AVX MXCSR control/status register (default 0x1F80).
+    pub mxcsr: u32,
 }
 
 impl ArchState {
@@ -506,6 +512,9 @@ impl ArchState {
             flags,
             memory,
             shadow: Vec::new(),
+            fs_base: 0,
+            gs_base: 0,
+            mxcsr: 0x1F80,
         }
     }
 

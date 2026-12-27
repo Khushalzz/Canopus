@@ -168,6 +168,63 @@ fn fold_constants_in_block(block: &mut Block, stats: &mut OptStats) {
                     substitute_atom(a, &consts);
                 }
             }
+            Effect::BitOp { src, .. }
+            | Effect::GsStore { src, .. }
+            | Effect::WriteMxcsr { src } => {
+                substitute_atom(src, &consts);
+            }
+            Effect::BitDeposit { src, mask, .. } => {
+                substitute_atom(src, &consts);
+                substitute_atom(mask, &consts);
+            }
+            Effect::AluCarry {
+                lhs, rhs, carry_in, ..
+            } => {
+                substitute_atom(lhs, &consts);
+                substitute_atom(rhs, &consts);
+                substitute_atom(carry_in, &consts);
+            }
+            Effect::AtomicRmw { addr, src, .. } => {
+                substitute_atom(addr, &consts);
+                substitute_atom(src, &consts);
+            }
+            Effect::CmpXchg {
+                addr,
+                expected,
+                desired,
+                ..
+            } => {
+                substitute_atom(addr, &consts);
+                substitute_atom(expected, &consts);
+                substitute_atom(desired, &consts);
+            }
+            Effect::CmpXchg128 {
+                addr,
+                exp_lo,
+                exp_hi,
+                des_lo,
+                des_hi,
+                ..
+            } => {
+                substitute_atom(addr, &consts);
+                substitute_atom(exp_lo, &consts);
+                substitute_atom(exp_hi, &consts);
+                substitute_atom(des_lo, &consts);
+                substitute_atom(des_hi, &consts);
+            }
+            Effect::Cpuid { leaf, subleaf, .. } => {
+                substitute_atom(leaf, &consts);
+                substitute_atom(subleaf, &consts);
+            }
+            Effect::Xgetbv { xcr, .. } => {
+                substitute_atom(xcr, &consts);
+            }
+            Effect::VLoad256 { addr, .. } | Effect::VStore256 { addr, .. } => {
+                substitute_atom(addr, &consts);
+            }
+            Effect::VIntShift { count, .. } => {
+                substitute_atom(count, &consts);
+            }
             _ => {}
         }
     }
@@ -260,7 +317,12 @@ fn eliminate_dead_ssa_effects(block: &mut Block, stats: &mut OptStats) {
             Effect::BoolNot { out, .. }
             | Effect::Cast { out, .. }
             | Effect::Select { out, .. }
-            | Effect::MulHigh { out, .. } => !used.contains(&out.id),
+            | Effect::MulHigh { out, .. }
+            | Effect::BitOp { out, .. }
+            | Effect::BitDeposit { out, .. } => !used.contains(&out.id),
+            Effect::AluCarry { out, flags, .. } => {
+                !used.contains(&out.id) && flags.iter().all(|(_, f)| !used.contains(&f.id))
+            }
             _ => false,
         };
         if is_pure_dead {
@@ -319,6 +381,57 @@ fn eliminate_dead_ssa_effects(block: &mut Block, stats: &mut OptStats) {
                     collect_atom_uses(a, &mut used);
                 }
             }
+            Effect::BitOp { src, .. }
+            | Effect::GsStore { src, .. }
+            | Effect::WriteMxcsr { src } => collect_atom_uses(src, &mut used),
+            Effect::BitDeposit { src, mask, .. } => {
+                collect_atom_uses(src, &mut used);
+                collect_atom_uses(mask, &mut used);
+            }
+            Effect::AluCarry {
+                lhs, rhs, carry_in, ..
+            } => {
+                collect_atom_uses(lhs, &mut used);
+                collect_atom_uses(rhs, &mut used);
+                collect_atom_uses(carry_in, &mut used);
+            }
+            Effect::AtomicRmw { addr, src, .. } => {
+                collect_atom_uses(addr, &mut used);
+                collect_atom_uses(src, &mut used);
+            }
+            Effect::CmpXchg {
+                addr,
+                expected,
+                desired,
+                ..
+            } => {
+                collect_atom_uses(addr, &mut used);
+                collect_atom_uses(expected, &mut used);
+                collect_atom_uses(desired, &mut used);
+            }
+            Effect::CmpXchg128 {
+                addr,
+                exp_lo,
+                exp_hi,
+                des_lo,
+                des_hi,
+                ..
+            } => {
+                collect_atom_uses(addr, &mut used);
+                collect_atom_uses(exp_lo, &mut used);
+                collect_atom_uses(exp_hi, &mut used);
+                collect_atom_uses(des_lo, &mut used);
+                collect_atom_uses(des_hi, &mut used);
+            }
+            Effect::Cpuid { leaf, subleaf, .. } => {
+                collect_atom_uses(leaf, &mut used);
+                collect_atom_uses(subleaf, &mut used);
+            }
+            Effect::Xgetbv { xcr, .. } => collect_atom_uses(xcr, &mut used),
+            Effect::VLoad256 { addr, .. } | Effect::VStore256 { addr, .. } => {
+                collect_atom_uses(addr, &mut used);
+            }
+            Effect::VIntShift { count, .. } => collect_atom_uses(count, &mut used),
             _ => {}
         }
     }

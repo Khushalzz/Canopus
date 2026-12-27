@@ -145,6 +145,14 @@ impl F80 {
         }
     }
 
+    pub fn from_f32_bits(bits: u32) -> Self {
+        Self::from_f64_bits((f32::from_bits(bits) as f64).to_bits())
+    }
+
+    pub fn to_f32_bits(self) -> u32 {
+        (f64::from_bits(self.to_f64_bits()) as f32).to_bits()
+    }
+
     pub fn from_f64_bits(bits: u64) -> Self {
         let sign = ((bits >> 63) & 1) as u8;
         let exp = ((bits >> 52) & 0x7FF) as i32;

@@ -162,6 +162,13 @@ pub struct RegDecl {
 pub struct VRegDecl {
     /// Vector register name.
     pub name: String,
+    /// Vector register width in bits (`128` for XMM, `256` for YMM).
+    #[serde(default = "default_vwidth")]
+    pub width: u16,
+}
+
+fn default_vwidth() -> u16 {
+    128
 }
 
 fn default_width() -> u8 {
@@ -225,8 +232,14 @@ pub enum Effect {
         yes: Option<Atom>,
         no: Option<Atom>,
     },
-    /// Upper half of an unsigned 32- or 64-bit multiplication.
-    MulHigh { out: Value, lhs: Atom, rhs: Atom },
+    /// Upper half of an unsigned or signed 32- or 64-bit multiplication.
+    MulHigh {
+        out: Value,
+        lhs: Atom,
+        rhs: Atom,
+        #[serde(default)]
+        signed: bool,
+    },
     /// Whole high:low division; zero divisor and overflow trap.
     Div {
         out: Value,
@@ -686,6 +699,145 @@ pub enum Effect {
         outs: Vec<Value>,
         /// Operands, in signature order.
         ins: Vec<Atom>,
+    },
+    /// Scalar bit-manipulation unary op (`ctz`, `clz`, `popcnt`, `bswap`).
+    BitOp {
+        out: Value,
+        bit_op: String,
+        src: Atom,
+    },
+    /// BMI2 parallel bit deposit / extract (`pdep`, `pext`).
+    BitDeposit {
+        out: Value,
+        dep_op: String,
+        src: Atom,
+        mask: Atom,
+    },
+    /// Carry-in / borrow-in ALU op (`adc`, `sbb`) with optional flag outputs.
+    AluCarry {
+        out: Value,
+        #[serde(rename = "alu")]
+        alu: String,
+        lhs: Atom,
+        rhs: Atom,
+        carry_in: Atom,
+        #[serde(default)]
+        flags: Vec<(String, Value)>,
+    },
+    /// Windows x86-64 GS-relative (TEB/PEB) load.
+    GsLoad { out: Value, disp: i64 },
+    /// Windows x86-64 GS-relative (TEB/PEB) store.
+    GsStore { disp: i64, src: Atom },
+    /// Memory ordering fence (`acquire`, `release`, `acq_rel`, `seq_cst`).
+    Fence { ordering: String },
+    /// Atomic read-modify-write (`xchg`, `add`, `sub`, `and`, `or`, `xor`), returns old value.
+    AtomicRmw {
+        out: Value,
+        rmw_op: String,
+        addr: Atom,
+        src: Atom,
+    },
+    /// Atomic compare-and-exchange (8/16/32/64-bit).
+    CmpXchg {
+        out: Value,
+        exchanged: Value,
+        addr: Atom,
+        expected: Atom,
+        desired: Atom,
+    },
+    /// Atomic 128-bit compare-and-exchange (`LOCK CMPXCHG16B`, 16-byte aligned).
+    CmpXchg128 {
+        out_lo: Value,
+        out_hi: Value,
+        exchanged: Value,
+        addr: Atom,
+        exp_lo: Atom,
+        exp_hi: Atom,
+        des_lo: Atom,
+        des_hi: Atom,
+    },
+    /// Deterministic virtual CPUID query (Comet Lake / i5-10400 feature profile).
+    Cpuid {
+        eax_out: Value,
+        ebx_out: Value,
+        ecx_out: Value,
+        edx_out: Value,
+        leaf: Atom,
+        subleaf: Atom,
+    },
+    /// Deterministic virtual XGETBV query (XCR0).
+    Xgetbv {
+        eax_out: Value,
+        edx_out: Value,
+        xcr: Atom,
+    },
+    /// Read 32-bit MXCSR register.
+    ReadMxcsr { out: Value },
+    /// Write 32-bit MXCSR register.
+    WriteMxcsr { src: Atom },
+    /// Zero upper 128 bits of all 256-bit YMM registers (`vzeroupper`).
+    VZeroUpper,
+    /// Zero upper 128 bits of a 256-bit vector value (VEX 128-bit destination zeroing).
+    VZeroHigh { out: VValue, src: VValue },
+    /// 32-byte (256-bit YMM) vector load.
+    VLoad256 {
+        out: VValue,
+        addr: Atom,
+        #[serde(default = "default_one")]
+        alignment: u8,
+    },
+    /// 32-byte (256-bit YMM) vector store.
+    VStore256 {
+        addr: Atom,
+        src: VValue,
+        #[serde(default = "default_one")]
+        alignment: u8,
+    },
+    /// Typed reusable packed integer binary op (`add|sub|mul_lo|and|or|xor|andn|min_s|min_u|max_s|max_u|cmpeq|cmpgt_s`).
+    VIntBin {
+        out: VValue,
+        iop: String,
+        elem_bits: u8,
+        width: u16,
+        lhs: VValue,
+        rhs: VValue,
+    },
+    /// Typed reusable packed integer shift (`shl|lshr|ashr`) by scalar count.
+    VIntShift {
+        out: VValue,
+        sop: String,
+        elem_bits: u8,
+        width: u16,
+        src: VValue,
+        count: Atom,
+    },
+    /// Typed reusable packed IEEE-754 float binary op (`add|sub|mul|div|min|max`), 128 or 256-bit.
+    VFpBin {
+        out: VValue,
+        fop: String,
+        elem_bits: u8,
+        width: u16,
+        lhs: VValue,
+        rhs: VValue,
+    },
+    /// Typed IEEE-754 fused multiply-add (`fmadd|fmsub|fnmadd|fnmsub`), scalar or 128/256-bit packed.
+    VFma {
+        out: VValue,
+        fma_op: String,
+        elem_bits: u8,
+        width: u16,
+        a: VValue,
+        b: VValue,
+        c: VValue,
+    },
+    /// Typed reusable vector shuffle/permute/broadcast (`pshufd|pshufb|shufps|shufpd|perm2i128|broadcast_32|broadcast_64`).
+    VShuffle {
+        out: VValue,
+        kind: String,
+        width: u16,
+        lhs: VValue,
+        rhs: VValue,
+        imm8: u8,
     },
 }
 

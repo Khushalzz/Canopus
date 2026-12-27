@@ -374,7 +374,7 @@ sub x1, x1, x4",
                     off + 8
                 ));
             }
-            Effect::MulHigh { out, lhs, rhs } => {
+            Effect::MulHigh { out, lhs, rhs, .. } => {
                 if lhs.ty() != out.ty || rhs.ty() != out.ty {
                     return Err("MUL high operand type mismatch".into());
                 }
@@ -1104,6 +1104,30 @@ ins v2.d[0], x0"
             Effect::F80 { f80_op: op, .. } => {
                 return Err(format!("f80 effect {op:?} is not lowered yet"))
             }
+            Effect::BitOp { .. }
+            | Effect::BitDeposit { .. }
+            | Effect::AluCarry { .. }
+            | Effect::GsLoad { .. }
+            | Effect::GsStore { .. }
+            | Effect::Fence { .. }
+            | Effect::AtomicRmw { .. }
+            | Effect::CmpXchg { .. }
+            | Effect::CmpXchg128 { .. }
+            | Effect::Cpuid { .. }
+            | Effect::Xgetbv { .. }
+            | Effect::ReadMxcsr { .. }
+            | Effect::WriteMxcsr { .. }
+            | Effect::VZeroUpper
+            | Effect::VZeroHigh { .. }
+            | Effect::VLoad256 { .. }
+            | Effect::VStore256 { .. }
+            | Effect::VIntBin { .. }
+            | Effect::VIntShift { .. }
+            | Effect::VFpBin { .. }
+            | Effect::VFma { .. }
+            | Effect::VShuffle { .. } => {
+                return Err("expanded IR effect requires Cranelift backend".into());
+            }
         }
         Ok(())
     }
@@ -1816,9 +1840,11 @@ mod tests {
         let mut p = minimal();
         p.vector_registers.push(chimera_ir::ir::VRegDecl {
             name: "xmm0".into(),
+            width: 128,
         });
         p.vector_registers.push(chimera_ir::ir::VRegDecl {
             name: "xmm1".into(),
+            width: 128,
         });
         let v0 = VValue { id: 1 };
         let v1 = VValue { id: 2 };

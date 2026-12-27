@@ -65,6 +65,7 @@ class MulHigh:
     out:Value
     lhs:Atom
     rhs:Atom
+    signed:bool=False
 @dataclass(frozen=True,slots=True)
 class Div:
     """Whole-dividend division; zero divisor/overflow are guest traps."""
@@ -134,6 +135,7 @@ class VValue:
 @dataclass(frozen=True,slots=True)
 class VRegDecl:
     name:str
+    width:int=128
 @dataclass(frozen=True,slots=True)
 class VReadReg:
     out:VValue
@@ -405,7 +407,137 @@ class F80:
     op:str
     outs:tuple[Value,...]
     ins:tuple[Atom,...]
-Effect=ReadReg|WriteReg|ReadFlag|WriteFlag|WriteFlagSelect|Alu|MulHigh|Div|Cast|BoolNot|Select|Load|FSLoad|FSStore|CheckTarget|Store|Push64|Pop64|VectorEffect|F80
+@dataclass(frozen=True,slots=True)
+class BitOp:
+    out:Value
+    bit_op:Literal['ctz','clz','popcnt','bswap']
+    src:Atom
+@dataclass(frozen=True,slots=True)
+class BitDeposit:
+    out:Value
+    dep_op:Literal['pdep','pext']
+    src:Atom
+    mask:Atom
+@dataclass(frozen=True,slots=True)
+class AluCarry:
+    out:Value
+    op:Literal['adc','sbb']
+    lhs:Atom
+    rhs:Atom
+    carry_in:Atom
+    flags:tuple[tuple[str,Value],...]=()
+@dataclass(frozen=True,slots=True)
+class GSLoad:
+    out:Value
+    disp:int
+@dataclass(frozen=True,slots=True)
+class GSStore:
+    disp:int
+    src:Atom
+@dataclass(frozen=True,slots=True)
+class Fence:
+    ordering:Literal['acquire','release','acq_rel','seq_cst']
+@dataclass(frozen=True,slots=True)
+class AtomicRmw:
+    out:Value
+    rmw_op:Literal['xchg','add','sub','and','or','xor']
+    addr:Atom
+    src:Atom
+@dataclass(frozen=True,slots=True)
+class CmpXchg:
+    out:Value
+    exchanged:Value
+    addr:Atom
+    expected:Atom
+    desired:Atom
+@dataclass(frozen=True,slots=True)
+class CmpXchg128:
+    out_lo:Value
+    out_hi:Value
+    exchanged:Value
+    addr:Atom
+    exp_lo:Atom
+    exp_hi:Atom
+    des_lo:Atom
+    des_hi:Atom
+@dataclass(frozen=True,slots=True)
+class Cpuid:
+    eax_out:Value
+    ebx_out:Value
+    ecx_out:Value
+    edx_out:Value
+    leaf:Atom
+    subleaf:Atom
+@dataclass(frozen=True,slots=True)
+class Xgetbv:
+    eax_out:Value
+    edx_out:Value
+    xcr:Atom
+@dataclass(frozen=True,slots=True)
+class ReadMxcsr:
+    out:Value
+@dataclass(frozen=True,slots=True)
+class WriteMxcsr:
+    src:Atom
+@dataclass(frozen=True,slots=True)
+class VZeroUpper:
+    pass
+@dataclass(frozen=True,slots=True)
+class VZeroHigh:
+    out:VValue
+    src:VValue
+@dataclass(frozen=True,slots=True)
+class VLoad256:
+    out:VValue
+    addr:Atom
+    alignment:Literal[1,32]=1
+@dataclass(frozen=True,slots=True)
+class VStore256:
+    addr:Atom
+    src:VValue
+    alignment:Literal[1,32]=1
+@dataclass(frozen=True,slots=True)
+class VIntBin:
+    out:VValue
+    iop:str
+    elem_bits:int
+    width:int
+    lhs:VValue
+    rhs:VValue
+@dataclass(frozen=True,slots=True)
+class VIntShift:
+    out:VValue
+    sop:str
+    elem_bits:int
+    width:int
+    src:VValue
+    count:Atom
+@dataclass(frozen=True,slots=True)
+class VFpBin:
+    out:VValue
+    fop:str
+    elem_bits:int
+    width:int
+    lhs:VValue
+    rhs:VValue
+@dataclass(frozen=True,slots=True)
+class VFma:
+    out:VValue
+    fma_op:str
+    elem_bits:int
+    width:int
+    a:VValue
+    b:VValue
+    c:VValue
+@dataclass(frozen=True,slots=True)
+class VShuffle:
+    out:VValue
+    kind:str
+    width:int
+    lhs:VValue
+    rhs:VValue
+    imm8:int
+Effect=ReadReg|WriteReg|ReadFlag|WriteFlag|WriteFlagSelect|Alu|MulHigh|Div|Cast|BoolNot|Select|Load|FSLoad|FSStore|GSLoad|GSStore|CheckTarget|Store|Push64|Pop64|VectorEffect|F80|BitOp|BitDeposit|AluCarry|Fence|AtomicRmw|CmpXchg|CmpXchg128|Cpuid|Xgetbv|ReadMxcsr|WriteMxcsr|VZeroUpper|VZeroHigh|VLoad256|VStore256|VIntBin|VIntShift|VFpBin|VFma|VShuffle
 @dataclass(frozen=True,slots=True)
 class Goto:
     target:Key
@@ -655,6 +787,45 @@ def validate(p:Program)->None:
                 need(len(op.outs)==len(signature[0]) and len(op.ins)==len(signature[1]),'invalid f80 arity')
                 for v,bits in zip(op.outs,signature[0]):define(v,bits)
                 for a,bits in zip(op.ins,signature[1]):atom(a,bits)
+            elif type(op) is BitOp:
+                need(op.bit_op in ('ctz','clz','popcnt','bswap') and is_bits(op.out.ty),'invalid bit op');atom(op.src,op.out.ty);define(op.out)
+            elif type(op) is BitDeposit:
+                need(op.dep_op in ('pdep','pext') and op.out.ty in (32,64),'invalid bit deposit op');atom(op.src,op.out.ty);atom(op.mask,op.out.ty);define(op.out)
+            elif type(op) is AluCarry:
+                need(op.op in ('adc','sbb') and is_bits(op.out.ty),'invalid alu carry op');atom(op.lhs,op.out.ty);atom(op.rhs,op.out.ty);atom(op.carry_in,'bool');define(op.out)
+                for name,v in op.flags:define(v,'bool')
+            elif type(op) is GSLoad:
+                need(type(op.disp) is int and -(1<<63)<=op.disp<(1<<63) and is_bits(op.out.ty),'invalid GS load');define(op.out)
+            elif type(op) is GSStore:
+                need(type(op.disp) is int and -(1<<63)<=op.disp<(1<<63),'invalid GS store');atom(op.src)
+            elif type(op) is Fence:
+                need(op.ordering in ('acquire','release','acq_rel','seq_cst'),'invalid fence ordering')
+            elif type(op) is AtomicRmw:
+                need(op.rmw_op in ('xchg','add','sub','and','or','xor') and is_bits(op.out.ty),'invalid atomic rmw');atom(op.addr,64);atom(op.src,op.out.ty);define(op.out)
+            elif type(op) is CmpXchg:
+                need(is_bits(op.out.ty),'invalid cmpxchg');atom(op.addr,64);atom(op.expected,op.out.ty);atom(op.desired,op.out.ty);define(op.out);define(op.exchanged,'bool')
+            elif type(op) is CmpXchg128:
+                atom(op.addr,64);atom(op.exp_lo,64);atom(op.exp_hi,64);atom(op.des_lo,64);atom(op.des_hi,64);define(op.out_lo,64);define(op.out_hi,64);define(op.exchanged,'bool')
+            elif type(op) is Cpuid:
+                atom(op.leaf,32);atom(op.subleaf,32);define(op.eax_out,32);define(op.ebx_out,32);define(op.ecx_out,32);define(op.edx_out,32)
+            elif type(op) is Xgetbv:
+                atom(op.xcr,32);define(op.eax_out,32);define(op.edx_out,32)
+            elif type(op) is ReadMxcsr:define(op.out,32)
+            elif type(op) is WriteMxcsr:atom(op.src,32)
+            elif type(op) is VZeroUpper:pass
+            elif type(op) is VZeroHigh:vatom(op.src);vdefine(op.out)
+            elif type(op) is VLoad256:atom(op.addr,64);need(op.alignment in (1,32),'invalid v256 alignment');vdefine(op.out)
+            elif type(op) is VStore256:atom(op.addr,64);vatom(op.src);need(op.alignment in (1,32),'invalid v256 alignment')
+            elif type(op) is VIntBin:
+                need(op.elem_bits in (8,16,32,64) and op.width in (128,256),'invalid v_int_bin');vatom(op.lhs);vatom(op.rhs);vdefine(op.out)
+            elif type(op) is VIntShift:
+                need(op.elem_bits in (16,32,64) and op.width in (128,256),'invalid v_int_shift');vatom(op.src);atom(op.count);vdefine(op.out)
+            elif type(op) is VFpBin:
+                need(op.fop in FP_BIN_OPS and op.elem_bits in (32,64) and op.width in (128,256),'invalid v_fp_bin');vatom(op.lhs);vatom(op.rhs);vdefine(op.out)
+            elif type(op) is VFma:
+                need(op.fma_op in ('fmadd','fmsub','fnmadd','fnmsub') and op.elem_bits in (32,64) and op.width in (32,64,128,256),'invalid v_fma');vatom(op.a);vatom(op.b);vatom(op.c);vdefine(op.out)
+            elif type(op) is VShuffle:
+                need(op.width in (128,256) and uint(op.imm8,8),'invalid v_shuffle');vatom(op.lhs);vatom(op.rhs);vdefine(op.out)
             else:raise InvalidIR('unknown effect')
         t=b.terminator;ctx=b.key.context
         if type(t) is Goto:edge(t.target,ctx)

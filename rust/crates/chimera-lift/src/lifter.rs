@@ -100,6 +100,7 @@ fn all_vreg_decls() -> Vec<VRegDecl> {
     (0..16)
         .map(|i| VRegDecl {
             name: format!("xmm{i}"),
+            width: 128,
         })
         .collect()
 }

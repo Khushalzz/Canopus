@@ -69,3 +69,20 @@ PYTHONPATH=.:tests ~/venvs/lifter/bin/python -m unittest discover -s tests -v
 
 1. Keep CI green on `develop/v2` (`ci.yml` and `rust.yml`) with release-candidate metadata `2.0.0` until packaging and publication complete; keep `main` (`v1.7.0`) untouched.
 2. After experimental v2.0 publication, expand strict admission beyond `--allow-unsupported-traps` (strict x87/F80 lowering, remaining stdio/lseek syscalls) and advance real Windows PE / Linux utility parity (`v2.1`/`v2.2`).
+
+## Chimera v2.1–v2.2 Progress — Lua 5.4.7 (`agent/agent-lua-rust-20261227-0944-e3a9`)
+
+- **Pinned upstream Lua 5.4.7 guest inputs** (`evidence/v2/lua/lua-provenance.json`, MIT `LICENSE`):
+  - Linux x86-64 static ELF `build/lua/lua-x86` (`zig 0.17.1`, `-O2`, SHA-256 `fab1c12fa1077e049fe0060d406239cb619f84861a25a909b246e07e02de5a70`).
+  - Windows x86-64 PE32+ `build/lua/lua-x86.exe` (`x86_64-w64-mingw32-gcc`, `-O2 -s`, 108 imports across `KERNEL32.dll` + `msvcrt.dll`, SHA-256 `21df00126663a1c6797d430555cf5f1f0f0711369255c53d5ee81af9f550c094`).
+- **Rust compiler pipeline advances (`chimera-ir`, `chimera-opt`, `chimera-codegen`, `chimera-abi`, `chimera-lift`):**
+  - Wired `chimera-opt` directly into `chimera-native`.
+  - Added scalar IEEE-754 `f64`/`f32` IR effects and ARM64 lowering, plus SSE2/NEON SIMD ops (`VPcmpeqB`, `VPmovmskb`, `VUnpackLo16`, `VUnpackLo64`, `VF64CmpMask`, `VPaddD`, `VPminUB`, `VPminSW`, `VPsllDImm`, `VPsraDImm`, `VPsrlDImm`, `VAddPD`, `VMulPD`, `VSubPD`, `VPextrW`).
+  - Added `Terminator::IndirectCall` & `Terminator::IndirectJump` with Android-PIE-safe zero-relocation O(log N) binary-search `.dispatch_indirect_target` and shadow-stack downward unwinding for `setjmp`/`longjmp`.
+  - Added bounded `--allow-dir` checked Linux file runtime (`openat`/`open`/`read`/`readv`/`lseek`/`fstat`/`close`/`ioctl`/`brk`/`rt_sigaction`/`rt_sigprocmask`/`clock_gettime`/`getpid`).
+  - Resolved 108/108 `lua-x86.exe` `KERNEL32.dll` + `msvcrt.dll` imports in `chimera-abi/src/thunk.rs` and expanded `chimera-lift` (SIB, 16 conditions, scalar SSE2, `DynamicCall`, `.rodata` jump targets).
+  - Bounded abstract-state widening (`widen_dynamic` after 3 visits/PC) + stderr progress logging reduced `lua-x86` lifting from >6 minutes (non-convergent) to **~27–28s** (`71,437` IR blocks, `281,638` effects; **53–56s** total end-to-end compile+link).
+- **Live differential verification (`qemu-aarch64 7.2.22` vs native `lua-x86`, `evidence/v2/lua/parity-report.json`):**
+  - `11/12` corpus & CLI differential cases passed identically (`-v`, arithmetic/bitwise, loops/Fibonacci, `hello_sort.lua`, `coroutines_pcall.lua`, strings/patterns, `math.sqrt`/`math.floor`/`math.ceil`, GC stress, stdin script, unseen quicksort, and `--allow-dir` sandbox EACCES denial on `/etc/hosts`), plus `2/2` fail-closed `124` boundaries verified (`unpckhpd` in `math.sin`, x87 `fild` in musl `strtod`). `closures_mt.lua` passes via `-e` (`37\t20`) and hits a `125` fault on file load (tracked in `BLOCKERS.md`).
+- **Android PIE build (`lua-arm64-android`, `evidence/v2/lua/android-manifest.json`):**
+  - Linked with official Android NDK r30 `aarch64-linux-android28-clang`: `ET_DYN`, `/system/bin/linker64`, `16 KiB` `PT_LOAD` alignment, `BIND_NOW` + `PIE`, zero `DT_TEXTREL`, `--allow-dir /data/local/tmp/chimera-lua`. Physical Android hardware verification pending via `adb` on `ZD2224M2ZX`.

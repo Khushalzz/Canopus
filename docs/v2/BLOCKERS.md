@@ -49,3 +49,9 @@ Ordered by impact on real executable admission. Each entry: status, evidence, ne
 - Never drop admission/validation checks to make unsupported binaries appear compatible.
 - Unknown indirect targets, unknown states and violated resource limits fail explicitly.
 - QEMU-user on x86 host is an independent observation oracle only; never the translation mechanism, never Android evidence.
+
+## Lua 5.4.7 (`v2.1`–`v2.2`) Open Boundaries
+- **x87 `fld`/`fild`/`fstp` in musl `strtod`/`printf`:** Floating-point literals (`2.5`) and `%f` formatting trap fail-closed with exit `124` until `Effect::F80` native lowering is implemented in `chimera-codegen`.
+- **Remaining SSE2 packed-double ops (`unpckhpd`, `shufpd`, `cvttpd2dq`):** Hit in musl `libm` (`math.sin`); trap fail-closed with exit `124`.
+- **`closures_mt.lua` file-load fault (`125`):** Passes identically via `-e`, faults via file load; investigate uninitialized shadow-tag boundary in musl `stdio` `readv` buffer.
+- **Windows PE32+ `lua-x86.exe`:** 108/108 `KERNEL32.dll` + `msvcrt.dll` imports resolve in `chimera-abi/src/thunk.rs`, but `v2/lifter` PE admission currently rejects MinGW's `.tls` data directory (`unsupported tls data directory is present`) and `--allow-unsupported-traps` is not yet enabled for PE inputs.

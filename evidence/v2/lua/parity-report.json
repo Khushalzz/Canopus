@@ -1,0 +1,166 @@
+{
+  "guest_elf": {
+    "path": "build/lua/lua-x86",
+    "sha256": "fab1c12fa1077e049fe0060d406239cb619f84861a25a909b246e07e02de5a70",
+    "size_bytes": 2984568
+  },
+  "translated_musl": {
+    "path": "/working_dir/c_ec311ed6c35c2d0d/agent-state/agent-lua-rust-20261227-0944-e3a9/out/lua-arm64-musl",
+    "sha256": "1c6e8eb3c7b1a6a8fbb13957dd0bf1b26aa4fcc8f33998493363a1906823ab3e",
+    "size_bytes": 18852720
+  },
+  "translated_android_pie": {
+    "path": "/working_dir/c_ec311ed6c35c2d0d/agent-state/agent-lua-rust-20261227-0944-e3a9/out/lua-arm64-android",
+    "sha256": "48329a4b0f4ece921d656811e9643cf20cebab36582e2de1b363d0eb7dded49f",
+    "size_bytes": 14216376,
+    "elf_type": "ET_DYN",
+    "interpreter": "/system/bin/linker64",
+    "load_alignment": 16384,
+    "dt_textrel": false,
+    "android_hardware_verified": false
+  },
+  "oracle": "qemu-aarch64 7.2.22 vs native x86-64 build/lua/lua-x86",
+  "functional_parity": "11/12",
+  "cases": [
+    {
+      "name": "version",
+      "mode": "exact",
+      "ok": true,
+      "x86_rc": 0,
+      "arm_rc": 0,
+      "stdout_match": true,
+      "arm_stdout": "Lua 5.4.7  Copyright (C) 1994-2024 Lua.org, PUC-Rio",
+      "arm_stderr": ""
+    },
+    {
+      "name": "arith_bitwise",
+      "mode": "exact",
+      "ok": true,
+      "x86_rc": 0,
+      "arm_rc": 0,
+      "stdout_match": true,
+      "arm_stdout": "14\t14\t2\t271\t-1",
+      "arm_stderr": ""
+    },
+    {
+      "name": "loops_fib",
+      "mode": "exact",
+      "ok": true,
+      "x86_rc": 0,
+      "arm_rc": 0,
+      "stdout_match": true,
+      "arm_stdout": "832040",
+      "arm_stderr": ""
+    },
+    {
+      "name": "closures_mt_file",
+      "mode": "exact",
+      "ok": false,
+      "x86_rc": 0,
+      "arm_rc": 125,
+      "stdout_match": false,
+      "arm_stdout": "",
+      "arm_stderr": "CHIMERA: native runtime fault"
+    },
+    {
+      "name": "table_sort_file",
+      "mode": "exact",
+      "ok": true,
+      "x86_rc": 0,
+      "arm_rc": 0,
+      "stdout_match": true,
+      "arm_stdout": "1,1,2,3,4,5,6,9",
+      "arm_stderr": ""
+    },
+    {
+      "name": "coroutines_pcall_file",
+      "mode": "exact",
+      "ok": true,
+      "x86_rc": 0,
+      "arm_rc": 0,
+      "stdout_match": true,
+      "arm_stdout": "1,4,9,16,25\tfalse\tCAUGHT:...-rust-20261227-0944-e3a9/tmp/corpus/coroutines_pcall.lua:10: boom",
+      "arm_stderr": ""
+    },
+    {
+      "name": "strings_pat",
+      "mode": "exact",
+      "ok": true,
+      "x86_rc": 0,
+      "arm_rc": 0,
+      "stdout_match": true,
+      "arm_stdout": "LUA 5.4.7 ROCKS\t5.4.7\tLua 5.4.7 runs\t1",
+      "arm_stderr": ""
+    },
+    {
+      "name": "fp_sqrt_floor",
+      "mode": "exact",
+      "ok": true,
+      "x86_rc": 0,
+      "arm_rc": 0,
+      "stdout_match": true,
+      "arm_stdout": "1414213\t1414214\ttrue\ttrue",
+      "arm_stderr": ""
+    },
+    {
+      "name": "gc_stress",
+      "mode": "exact",
+      "ok": true,
+      "x86_rc": 0,
+      "arm_rc": 0,
+      "stdout_match": true,
+      "arm_stdout": "500\t500",
+      "arm_stderr": ""
+    },
+    {
+      "name": "stdin_script",
+      "mode": "exact",
+      "ok": true,
+      "x86_rc": 0,
+      "arm_rc": 0,
+      "stdout_match": true,
+      "arm_stdout": "stdin_sum=42925",
+      "arm_stderr": ""
+    },
+    {
+      "name": "unseen_quicksort",
+      "mode": "exact",
+      "ok": true,
+      "x86_rc": 0,
+      "arm_rc": 0,
+      "stdout_match": true,
+      "arm_stdout": "1-2-3-4-5-6-7-8-9",
+      "arm_stderr": ""
+    },
+    {
+      "name": "sandbox_denied_etc_hosts",
+      "mode": "sandbox_eacces",
+      "ok": true,
+      "x86_rc": 1,
+      "arm_rc": 1,
+      "stdout_match": true,
+      "arm_stdout": "",
+      "arm_stderr": "/working_dir/c_ec311ed6c35c2d0d/agent-state/agent-lua-rust-20261227-0944-e3a9/out/lua-arm64-musl: cannot open /etc/hosts: Permission denied"
+    },
+    {
+      "name": "fp_trig_unpckhpd_boundary",
+      "mode": "expected_trap_124",
+      "ok": true,
+      "x86_rc": 0,
+      "arm_rc": 124,
+      "stdout_match": false,
+      "arm_stdout": "",
+      "arm_stderr": "CHIMERA: unimplemented instruction at guest 0x10557bc: unpckhpd xmm3, xmm4"
+    },
+    {
+      "name": "fp_strtod_x87_boundary",
+      "mode": "expected_trap_124",
+      "ok": true,
+      "x86_rc": 0,
+      "arm_rc": 124,
+      "stdout_match": false,
+      "arm_stdout": "",
+      "arm_stderr": "CHIMERA: unimplemented instruction at guest 0x104c914: fild dword ptr [rbp - 0xe8]"
+    }
+  ]
+}

@@ -57,9 +57,19 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap apparmor-profiles
+          sudo apt-get install -y bubblewrap apparmor-profiles qemu-user
           sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
           bwrap --ro-bind / / --unshare-net /usr/bin/true
+
+      - name: Install Cranelift native execution test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          # Use the same pinned Zig release as the recorded application builds.
+          python -m pip install 'ziglang==0.17.1'
+          zig_dir="$(python -c 'import ziglang; from pathlib import Path; print(Path(ziglang.__file__).resolve().parent)')"
+          "$zig_dir/zig" version
+          echo "$zig_dir" >> "$GITHUB_PATH"
+          qemu-aarch64 --version
 
       - name: Rust checks
         working-directory: rust

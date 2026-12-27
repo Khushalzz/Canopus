@@ -113,6 +113,10 @@ fn compile_link_and_run_aarch64(name: &str, prog: &Program) -> (i32, Vec<u8>) {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Linux ELF execution requires qemu-user; mandatory on both Linux CI runners"
+)]
 fn cranelift_e2e_loop_and_call_matches_interpreter() {
     // x86-64:
     //   0x401000: mov edi, 10        (bf 0a 00 00 00)
@@ -145,6 +149,10 @@ fn cranelift_e2e_loop_and_call_matches_interpreter() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Linux ELF execution requires qemu-user; mandatory on both Linux CI runners"
+)]
 fn cranelift_e2e_bmi_adc_cpuid_xgetbv_matches_interpreter() {
     // x86-64:
     //   mov eax, 0xb5                -> popcnt = 5
@@ -189,6 +197,10 @@ fn cranelift_e2e_bmi_adc_cpuid_xgetbv_matches_interpreter() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Linux ELF execution requires qemu-user; mandatory on both Linux CI runners"
+)]
 fn cranelift_e2e_avx2_256bit_and_vzeroupper_matches_interpreter() {
     // rw_data at 0x402000:
     //   [0..32]  = [1, 2, 3, 4, 5, 6, 7, 8] (u32 LE)
@@ -223,6 +235,10 @@ fn cranelift_e2e_avx2_256bit_and_vzeroupper_matches_interpreter() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Linux ELF execution requires qemu-user; mandatory on both Linux CI runners"
+)]
 fn cranelift_e2e_linux_syscall_write_and_exit() {
     use chimera_ir::{Atom, Block, ConstValue, Key, RegDecl, Terminator, Ty};
 

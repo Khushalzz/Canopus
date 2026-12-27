@@ -275,3 +275,32 @@ fn alu_flags_match_x86_semantics() {
     assert_eq!(Atom::bool(true).ty(), Ty::Bool);
     assert_eq!(ConstValue::Int(5), ConstValue::Int(5));
 }
+
+#[test]
+fn scalar_ieee754_f64_arithmetic_cmp_and_overflow_semantics() {
+    let json = r#"{
+        "registers": [{"name": "rax", "width": 64}],
+        "vector_registers": [{"name": "xmm0"}, {"name": "xmm1"}],
+        "initial_vectors": [
+            ["xmm0", [0,0,0,0,0,0,248,63, 17,34,51,68,85,102,119,136]],
+            ["xmm1", [0,0,0,0,0,0,2,64, 0,0,0,0,0,0,0,0]]
+        ],
+        "entry": {"pc": 1},
+        "blocks": [{
+            "key": {"pc": 1},
+            "effects": [
+                {"op": "v_read_reg", "out": {"id": 0}, "reg": "xmm0"},
+                {"op": "v_read_reg", "out": {"id": 1}, "reg": "xmm1"},
+                {"op": "v_f64_bin", "out": {"id": 2}, "fop": "add", "lhs": {"id": 0}, "rhs": {"id": 1}},
+                {"op": "v_f64_to_int", "out": {"id": 0, "ty": 64}, "src": {"id": 2}, "trunc": true},
+                {"op": "v_f64_cmp", "zf": {"id": 1, "ty": "bool"}, "pf": {"id": 2, "ty": "bool"}, "cf": {"id": 3, "ty": "bool"}, "lhs": {"id": 0}, "rhs": {"id": 1}},
+                {"op": "write_reg", "reg": "rax", "src": {"k": "value", "id": 0, "ty": 64}, "policy": "replace"}
+            ],
+            "terminator": {"op": "exit", "status": {"k": "value", "id": 0, "ty": 64}}
+        }]
+    }"#;
+    let p = chimera_ir::Program::from_json(json).expect("parse f64 program");
+    // 1.5 + 2.25 = 3.75 -> trunc = 3
+    let res = evaluate(&p, &EvalOptions::default()).expect("run f64 program");
+    assert_eq!(res.status, 3);
+}

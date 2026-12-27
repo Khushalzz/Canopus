@@ -805,6 +805,263 @@ fn apply_effect(
             let value = u64::from_le_bytes(vatom(src, frame)?[..8].try_into().unwrap());
             frame.temps.insert(out.id, value & mask(width));
         }
+        Effect::VLoadD { out, addr } => {
+            let data = state.memory.read(atom(addr, frame)?, 4, frame.key.pc)?;
+            let mut arr = [0u8; 16];
+            arr[..4].copy_from_slice(&data);
+            frame.vtemps.insert(out.id, arr);
+        }
+        Effect::VMovSD { out, dst, src } => {
+            let mut arr = vatom(dst, frame)?;
+            let s = vatom(src, frame)?;
+            arr[..8].copy_from_slice(&s[..8]);
+            frame.vtemps.insert(out.id, arr);
+        }
+        Effect::VMovSS { out, dst, src } => {
+            let mut arr = vatom(dst, frame)?;
+            let s = vatom(src, frame)?;
+            arr[..4].copy_from_slice(&s[..4]);
+            frame.vtemps.insert(out.id, arr);
+        }
+        Effect::VF64Bin { out, fop, lhs, rhs } => {
+            let mut arr = vatom(lhs, frame)?;
+            let r = vatom(rhs, frame)?;
+            let a = f64::from_le_bytes(arr[..8].try_into().unwrap());
+            let b = f64::from_le_bytes(r[..8].try_into().unwrap());
+            let res = match fop.as_str() {
+                "add" => a + b,
+                "sub" => a - b,
+                "mul" => a * b,
+                "div" => a / b,
+                "min" => {
+                    if a < b {
+                        a
+                    } else {
+                        b
+                    }
+                }
+                "max" => {
+                    if a > b {
+                        a
+                    } else {
+                        b
+                    }
+                }
+                _ => return Err(Fault::InvalidIr(format!("unknown f64 op {fop}"))),
+            };
+            arr[..8].copy_from_slice(&res.to_le_bytes());
+            frame.vtemps.insert(out.id, arr);
+        }
+        Effect::VF64Sqrt { out, dst, src } => {
+            let mut arr = vatom(dst, frame)?;
+            let s = vatom(src, frame)?;
+            let a = f64::from_le_bytes(s[..8].try_into().unwrap());
+            arr[..8].copy_from_slice(&a.sqrt().to_le_bytes());
+            frame.vtemps.insert(out.id, arr);
+        }
+        Effect::VF64Cmp {
+            zf,
+            pf,
+            cf,
+            lhs,
+            rhs,
+        } => {
+            let a = f64::from_le_bytes(vatom(lhs, frame)?[..8].try_into().unwrap());
+            let b = f64::from_le_bytes(vatom(rhs, frame)?[..8].try_into().unwrap());
+            let (zv, pv, cv) = if a.is_nan() || b.is_nan() {
+                (1u64, 1u64, 1u64)
+            } else if a < b {
+                (0, 0, 1)
+            } else if a == b {
+                (1, 0, 0)
+            } else {
+                (0, 0, 0)
+            };
+            frame.temps.insert(zf.id, zv);
+            frame.temps.insert(pf.id, pv);
+            frame.temps.insert(cf.id, cv);
+        }
+        Effect::VF64FromInt { out, dst, src } => {
+            let mut arr = vatom(dst, frame)?;
+            let w = bits_of(src.ty())?;
+            let raw = atom(src, frame)?;
+            let f = match w {
+                32 => (raw as u32 as i32) as f64,
+                64 => (raw as i64) as f64,
+                _ => {
+                    return Err(Fault::InvalidIr(
+                        "VF64FromInt requires 32 or 64 bit int".into(),
+                    ))
+                }
+            };
+            arr[..8].copy_from_slice(&f.to_le_bytes());
+            frame.vtemps.insert(out.id, arr);
+        }
+        Effect::VF64ToInt { out, src, trunc } => {
+            let w = bits_of(out.ty)?;
+            let a = f64::from_le_bytes(vatom(src, frame)?[..8].try_into().unwrap());
+            let r = if *trunc {
+                a.trunc()
+            } else {
+                a.round_ties_even()
+            };
+            let val: u64 = match w {
+                32 => {
+                    if !(-2147483648.0..2147483648.0).contains(&r) {
+                        0x8000_0000u64
+                    } else {
+                        (r as i32 as u32) as u64
+                    }
+                }
+                64 => {
+                    if !(-9223372036854775808.0..9223372036854775808.0).contains(&r) {
+                        0x8000_0000_0000_0000u64
+                    } else {
+                        (r as i64) as u64
+                    }
+                }
+                _ => {
+                    return Err(Fault::InvalidIr(
+                        "VF64ToInt requires 32 or 64 bit output".into(),
+                    ))
+                }
+            };
+            frame.temps.insert(out.id, val & mask(w));
+        }
+        Effect::VF32Bin { out, fop, lhs, rhs } => {
+            let mut arr = vatom(lhs, frame)?;
+            let r = vatom(rhs, frame)?;
+            let a = f32::from_le_bytes(arr[..4].try_into().unwrap());
+            let b = f32::from_le_bytes(r[..4].try_into().unwrap());
+            let res = match fop.as_str() {
+                "add" => a + b,
+                "sub" => a - b,
+                "mul" => a * b,
+                "div" => a / b,
+                "min" => {
+                    if a < b {
+                        a
+                    } else {
+                        b
+                    }
+                }
+                "max" => {
+                    if a > b {
+                        a
+                    } else {
+                        b
+                    }
+                }
+                _ => return Err(Fault::InvalidIr(format!("unknown f32 op {fop}"))),
+            };
+            arr[..4].copy_from_slice(&res.to_le_bytes());
+            frame.vtemps.insert(out.id, arr);
+        }
+        Effect::VF32Sqrt { out, dst, src } => {
+            let mut arr = vatom(dst, frame)?;
+            let s = vatom(src, frame)?;
+            let a = f32::from_le_bytes(s[..4].try_into().unwrap());
+            arr[..4].copy_from_slice(&a.sqrt().to_le_bytes());
+            frame.vtemps.insert(out.id, arr);
+        }
+        Effect::VF32Cmp {
+            zf,
+            pf,
+            cf,
+            lhs,
+            rhs,
+        } => {
+            let a = f32::from_le_bytes(vatom(lhs, frame)?[..4].try_into().unwrap());
+            let b = f32::from_le_bytes(vatom(rhs, frame)?[..4].try_into().unwrap());
+            let (zv, pv, cv) = if a.is_nan() || b.is_nan() {
+                (1u64, 1u64, 1u64)
+            } else if a < b {
+                (0, 0, 1)
+            } else if a == b {
+                (1, 0, 0)
+            } else {
+                (0, 0, 0)
+            };
+            frame.temps.insert(zf.id, zv);
+            frame.temps.insert(pf.id, pv);
+            frame.temps.insert(cf.id, cv);
+        }
+        Effect::VF32FromInt { out, dst, src } => {
+            let mut arr = vatom(dst, frame)?;
+            let w = bits_of(src.ty())?;
+            let raw = atom(src, frame)?;
+            let f = match w {
+                32 => (raw as u32 as i32) as f32,
+                64 => (raw as i64) as f32,
+                _ => {
+                    return Err(Fault::InvalidIr(
+                        "VF32FromInt requires 32 or 64 bit int".into(),
+                    ))
+                }
+            };
+            arr[..4].copy_from_slice(&f.to_le_bytes());
+            frame.vtemps.insert(out.id, arr);
+        }
+        Effect::VF32ToInt { out, src, trunc } => {
+            let w = bits_of(out.ty)?;
+            let a = f32::from_le_bytes(vatom(src, frame)?[..4].try_into().unwrap());
+            let r = if *trunc {
+                a.trunc()
+            } else {
+                a.round_ties_even()
+            };
+            let val: u64 = match w {
+                32 => {
+                    if !(-2147483648.0f32..2147483648.0f32).contains(&r) {
+                        0x8000_0000u64
+                    } else {
+                        (r as i32 as u32) as u64
+                    }
+                }
+                64 => {
+                    if !(-9223372036854775808.0f32..9223372036854775808.0f32).contains(&r) {
+                        0x8000_0000_0000_0000u64
+                    } else {
+                        (r as i64) as u64
+                    }
+                }
+                _ => {
+                    return Err(Fault::InvalidIr(
+                        "VF32ToInt requires 32 or 64 bit output".into(),
+                    ))
+                }
+            };
+            frame.temps.insert(out.id, val & mask(w));
+        }
+        Effect::VF64ToF32 { out, dst, src } => {
+            let mut arr = vatom(dst, frame)?;
+            let a = f64::from_le_bytes(vatom(src, frame)?[..8].try_into().unwrap());
+            arr[..4].copy_from_slice(&(a as f32).to_le_bytes());
+            frame.vtemps.insert(out.id, arr);
+        }
+        Effect::VF32ToF64 { out, dst, src } => {
+            let mut arr = vatom(dst, frame)?;
+            let a = f32::from_le_bytes(vatom(src, frame)?[..4].try_into().unwrap());
+            arr[..8].copy_from_slice(&(a as f64).to_le_bytes());
+            frame.vtemps.insert(out.id, arr);
+        }
+        Effect::VF64Round {
+            out,
+            dst,
+            src,
+            mode,
+        } => {
+            let mut arr = vatom(dst, frame)?;
+            let a = f64::from_le_bytes(vatom(src, frame)?[..8].try_into().unwrap());
+            let r = match mode & 3 {
+                0 => a.round_ties_even(),
+                1 => a.floor(),
+                2 => a.ceil(),
+                _ => a.trunc(),
+            };
+            arr[..8].copy_from_slice(&r.to_le_bytes());
+            frame.vtemps.insert(out.id, arr);
+        }
         Effect::VLoadQ { out, addr } => {
             let data = state.memory.read(atom(addr, frame)?, 8, frame.key.pc)?;
             let mut arr = [0u8; 16];

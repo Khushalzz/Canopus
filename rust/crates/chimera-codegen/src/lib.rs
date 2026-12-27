@@ -9,7 +9,7 @@ mod startup;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
-const LIMIT: u64 = 4 * 1024 * 1024;
+const LIMIT: u64 = 16 * 1024 * 1024;
 const FLAGS: [&str; 6] = ["CF", "ZF", "SF", "OF", "PF", "AF"];
 
 #[derive(Default)]
@@ -684,6 +684,214 @@ sub x1, x1, x4",
                 self.line("bl .map_read\nldr q0, [x0]");
                 self.vsave(*out, 0)?;
             }
+            Effect::VLoadD { out, addr } => {
+                if addr.ty() != Ty::Bits(64) {
+                    return Err("invalid vector dword load".into());
+                }
+                self.atom(addr, 0)?;
+                self.imm(1, 4);
+                self.line("bl .map_read\nldr s0, [x0]");
+                self.vsave(*out, 0)?;
+            }
+            Effect::VMovSD { out, dst, src } => {
+                self.vread(*dst, 2)?;
+                self.vread(*src, 0)?;
+                self.line("ins v2.d[0], v0.d[0]");
+                self.vsave(*out, 2)?;
+            }
+            Effect::VMovSS { out, dst, src } => {
+                self.vread(*dst, 2)?;
+                self.vread(*src, 0)?;
+                self.line("ins v2.s[0], v0.s[0]");
+                self.vsave(*out, 2)?;
+            }
+            Effect::VF64Bin { out, fop, lhs, rhs } => {
+                self.vread(*lhs, 2)?;
+                self.vread(*rhs, 1)?;
+                self.line("fmov d0, d2");
+                match fop.as_str() {
+                    "add" => self.line("fadd d0, d0, d1"),
+                    "sub" => self.line("fsub d0, d0, d1"),
+                    "mul" => self.line("fmul d0, d0, d1"),
+                    "div" => self.line("fdiv d0, d0, d1"),
+                    "min" => self.line("fcmp d0, d1\nfcsel d0, d0, d1, mi"),
+                    "max" => self.line("fcmp d0, d1\nfcsel d0, d0, d1, gt"),
+                    _ => return Err(format!("unsupported f64 op {fop}")),
+                }
+                self.line("ins v2.d[0], v0.d[0]");
+                self.vsave(*out, 2)?;
+            }
+            Effect::VF64Sqrt { out, dst, src } => {
+                self.vread(*dst, 2)?;
+                self.vread(*src, 1)?;
+                self.line("fsqrt d0, d1\nins v2.d[0], v0.d[0]");
+                self.vsave(*out, 2)?;
+            }
+            Effect::VF64Cmp {
+                zf,
+                pf,
+                cf,
+                lhs,
+                rhs,
+            } => {
+                self.vread(*lhs, 0)?;
+                self.vread(*rhs, 1)?;
+                self.line("fcmp d0, d1\ncset x0, vs\ncset x1, eq\norr x1, x1, x0\ncset x2, mi\norr x2, x2, x0");
+                self.save(*zf, 1)?;
+                self.save(*pf, 0)?;
+                self.save(*cf, 2)?;
+            }
+            Effect::VF64FromInt { out, dst, src } => {
+                self.vread(*dst, 2)?;
+                self.atom(src, 0)?;
+                match src.ty() {
+                    Ty::Bits(32) => self.line("scvtf d0, w0"),
+                    Ty::Bits(64) => self.line("scvtf d0, x0"),
+                    _ => return Err("VF64FromInt requires i32 or i64".into()),
+                }
+                self.line("ins v2.d[0], v0.d[0]");
+                self.vsave(*out, 2)?;
+            }
+            Effect::VF64ToInt { out, src, trunc } => {
+                self.vread(*src, 0)?;
+                if !*trunc {
+                    self.line("frintn d0, d0");
+                }
+                let invalid = self.label();
+                let done = self.label();
+                match out.ty {
+                    Ty::Bits(32) => {
+                        self.line(format!("fcmp d0, d0\nb.vs {invalid}"));
+                        self.imm(10, 0x41e0_0000_0000_0000);
+                        self.line(format!("fmov d1, x10\nfcmp d0, d1\nb.ge {invalid}"));
+                        self.imm(10, 0xc1e0_0000_0000_0000);
+                        self.line(format!("fmov d1, x10\nfcmp d0, d1\nb.lt {invalid}"));
+                        self.line(format!("fcvtzs w0, d0\nb {done}\n{invalid}:"));
+                        self.imm(0, 0x8000_0000);
+                        self.line(format!("{done}:"));
+                    }
+                    Ty::Bits(64) => {
+                        self.line(format!("fcmp d0, d0\nb.vs {invalid}"));
+                        self.imm(10, 0x43e0_0000_0000_0000);
+                        self.line(format!("fmov d1, x10\nfcmp d0, d1\nb.ge {invalid}"));
+                        self.imm(10, 0xc3e0_0000_0000_0000);
+                        self.line(format!("fmov d1, x10\nfcmp d0, d1\nb.lt {invalid}"));
+                        self.line(format!("fcvtzs x0, d0\nb {done}\n{invalid}:"));
+                        self.imm(0, 0x8000_0000_0000_0000);
+                        self.line(format!("{done}:"));
+                    }
+                    _ => return Err("VF64ToInt requires i32 or i64 output".into()),
+                }
+                self.save(*out, 0)?;
+            }
+            Effect::VF32Bin { out, fop, lhs, rhs } => {
+                self.vread(*lhs, 2)?;
+                self.vread(*rhs, 1)?;
+                self.line("fmov s0, s2");
+                match fop.as_str() {
+                    "add" => self.line("fadd s0, s0, s1"),
+                    "sub" => self.line("fsub s0, s0, s1"),
+                    "mul" => self.line("fmul s0, s0, s1"),
+                    "div" => self.line("fdiv s0, s0, s1"),
+                    "min" => self.line("fcmp s0, s1\nfcsel s0, s0, s1, mi"),
+                    "max" => self.line("fcmp s0, s1\nfcsel s0, s0, s1, gt"),
+                    _ => return Err(format!("unsupported f32 op {fop}")),
+                }
+                self.line("ins v2.s[0], v0.s[0]");
+                self.vsave(*out, 2)?;
+            }
+            Effect::VF32Sqrt { out, dst, src } => {
+                self.vread(*dst, 2)?;
+                self.vread(*src, 1)?;
+                self.line("fsqrt s0, s1\nins v2.s[0], v0.s[0]");
+                self.vsave(*out, 2)?;
+            }
+            Effect::VF32Cmp {
+                zf,
+                pf,
+                cf,
+                lhs,
+                rhs,
+            } => {
+                self.vread(*lhs, 0)?;
+                self.vread(*rhs, 1)?;
+                self.line("fcmp s0, s1\ncset x0, vs\ncset x1, eq\norr x1, x1, x0\ncset x2, mi\norr x2, x2, x0");
+                self.save(*zf, 1)?;
+                self.save(*pf, 0)?;
+                self.save(*cf, 2)?;
+            }
+            Effect::VF32FromInt { out, dst, src } => {
+                self.vread(*dst, 2)?;
+                self.atom(src, 0)?;
+                match src.ty() {
+                    Ty::Bits(32) => self.line("scvtf s0, w0"),
+                    Ty::Bits(64) => self.line("scvtf s0, x0"),
+                    _ => return Err("VF32FromInt requires i32 or i64".into()),
+                }
+                self.line("ins v2.s[0], v0.s[0]");
+                self.vsave(*out, 2)?;
+            }
+            Effect::VF32ToInt { out, src, trunc } => {
+                self.vread(*src, 0)?;
+                if !*trunc {
+                    self.line("frintn s0, s0");
+                }
+                let invalid = self.label();
+                let done = self.label();
+                match out.ty {
+                    Ty::Bits(32) => {
+                        self.line(format!("fcmp s0, s0\nb.vs {invalid}"));
+                        self.imm(10, 0x4f00_0000);
+                        self.line(format!("fmov s1, w10\nfcmp s0, s1\nb.ge {invalid}"));
+                        self.imm(10, 0xcf00_0000);
+                        self.line(format!("fmov s1, w10\nfcmp s0, s1\nb.lt {invalid}"));
+                        self.line(format!("fcvtzs w0, s0\nb {done}\n{invalid}:"));
+                        self.imm(0, 0x8000_0000);
+                        self.line(format!("{done}:"));
+                    }
+                    Ty::Bits(64) => {
+                        self.line(format!("fcmp s0, s0\nb.vs {invalid}"));
+                        self.imm(10, 0x5f00_0000);
+                        self.line(format!("fmov s1, w10\nfcmp s0, s1\nb.ge {invalid}"));
+                        self.imm(10, 0xdf00_0000);
+                        self.line(format!("fmov s1, w10\nfcmp s0, s1\nb.lt {invalid}"));
+                        self.line(format!("fcvtzs x0, s0\nb {done}\n{invalid}:"));
+                        self.imm(0, 0x8000_0000_0000_0000);
+                        self.line(format!("{done}:"));
+                    }
+                    _ => return Err("VF32ToInt requires i32 or i64 output".into()),
+                }
+                self.save(*out, 0)?;
+            }
+            Effect::VF64ToF32 { out, dst, src } => {
+                self.vread(*dst, 2)?;
+                self.vread(*src, 1)?;
+                self.line("fcvt s0, d1\nins v2.s[0], v0.s[0]");
+                self.vsave(*out, 2)?;
+            }
+            Effect::VF32ToF64 { out, dst, src } => {
+                self.vread(*dst, 2)?;
+                self.vread(*src, 1)?;
+                self.line("fcvt d0, s1\nins v2.d[0], v0.d[0]");
+                self.vsave(*out, 2)?;
+            }
+            Effect::VF64Round {
+                out,
+                dst,
+                src,
+                mode,
+            } => {
+                self.vread(*dst, 2)?;
+                self.vread(*src, 1)?;
+                let insn = match mode & 3 {
+                    0 => "frintn",
+                    1 => "frintm",
+                    2 => "frintp",
+                    _ => "frintz",
+                };
+                self.line(format!("{insn} d0, d1\nins v2.d[0], v0.d[0]"));
+                self.vsave(*out, 2)?;
+            }
             Effect::VLoadQ { out, addr } => {
                 if addr.ty() != Ty::Bits(64) {
                     return Err("invalid vector qword load".into());
@@ -869,9 +1077,12 @@ sub x1, x1, x4",
                         self.imm(11, LIMIT);
                         self.line("cmp x10, x11\nb.hi .fault\nbl .map_read\nmov x1, x0\nmov x0, x14\nmov x2, x15\nmov x8, #64\nsvc #0\ncmp x0, #0\nb.lt .fault\nadd x23, x23, x0");
                     } else {
-                        self.line("cbnz x14, .fault\nmov x16, x0\nbl .map_probe_write\ncbz x0, .fault\nmov x1, x0\nmov x0, #0\nmov x2, x15\nmov x8, #63\nsvc #0");
+                        let read_go = self.label();
+                        let read_badfd = self.label();
                         let done = self.label();
-                        self.line(format!("cmp x0, #0\nb.le {done}\nmov x17, x0\nmov x1, x0\nmov x0, x16\nbl .map_write\nmov x0, x17\n{done}:"));
+                        self.line(format!(
+                            "mov x16, x0\ncbz x14, {read_go}\ncmp x14, #3\nb.lo {read_badfd}\ncmp x14, #18\nb.hi {read_badfd}\nsub x10, x14, #3\nadrp x11, .guest_fds\nadd x11, x11, :lo12:.guest_fds\nldr w14, [x11, x10, lsl #2]\ncbz w14, {read_badfd}\nsub x14, x14, #1\n{read_go}:\nmov x0, x16\nmov x1, x15\nbl .map_probe_write\ncbz x0, .fault\nmov x1, x0\nmov x0, x14\nmov x2, x15\nmov x8, #63\nsvc #0\ncmp x0, #0\nb.le {done}\nmov x17, x0\nmov x1, x0\nmov x0, x16\nbl .map_write\nmov x0, x17\nb {done}\n{read_badfd}:\nmov x0, #-9\n{done}:"
+                        ));
                     }
                 }
                 self.write_reg(result_reg, 0, 64, 0, "replace")?;
@@ -902,7 +1113,7 @@ sub x1, x1, x4",
                 self.imm(0, continuation.pc);
                 self.stack_push(stack_reg)?;
                 self.read_reg(stack_reg, 0, 64, 0)?;
-                self.line("adrp x14, .shadow_depth\nadd x14, x14, :lo12:.shadow_depth\nldr w15, [x14]\ncmp w15, #128\nb.hs .fault\nadd w16, w15, #1\nstr w16, [x14]\nadrp x14, .shadow_entries\nadd x14, x14, :lo12:.shadow_entries\nadd x14, x14, x15, lsl #4");
+                self.line("adrp x14, .shadow_depth\nadd x14, x14, :lo12:.shadow_depth\nldr w15, [x14]\ncmp w15, #1024\nb.hs .fault\nadd w16, w15, #1\nstr w16, [x14]\nadrp x14, .shadow_entries\nadd x14, x14, :lo12:.shadow_entries\nadd x14, x14, x15, lsl #4");
                 self.imm(16, continuation.pc);
                 self.line("stp x16, x0, [x14]");
                 self.jump(target)?;
@@ -934,11 +1145,26 @@ sub x1, x1, x4",
 /// Lower shared IR into AArch64 assembly. `android` selects a Bionic CRT `main`
 /// entry; use the official NDK driver for linking, never relabel a Linux ELF.
 pub fn emit_aarch64(p: &Program, android: bool) -> Result<String, String> {
-    if !p.permitted_dirs.is_empty() {
-        return Err("native host file permissions not implemented; refusing --allow-dir".into());
+    let mut normalized_dirs: Vec<Vec<u8>> = Vec::new();
+    for dir in &p.permitted_dirs {
+        if dir.is_empty() || !dir.starts_with('/') || dir.as_bytes().contains(&0) {
+            return Err(format!("invalid permitted_dir {dir:?}"));
+        }
+        if dir.split('/').any(|seg| seg == "..") {
+            return Err(format!("permitted_dir must not contain '..': {dir:?}"));
+        }
+        let trimmed = if dir == "/" {
+            "/".to_string()
+        } else {
+            dir.trim_end_matches('/').to_string()
+        };
+        if trimmed.len() > 511 {
+            return Err(format!("permitted_dir too long: {dir:?}"));
+        }
+        normalized_dirs.push(trimmed.into_bytes());
     }
     let mut e = Emitter::default();
-    if p.registers.len() > 128 || p.blocks.len() > 100_000 {
+    if p.registers.len() > 128 || p.blocks.len() > 250_000 {
         return Err("native program resource limit".into());
     }
     for (i, r) in p.registers.iter().enumerate() {
@@ -956,7 +1182,7 @@ pub fn emit_aarch64(p: &Program, android: bool) -> Result<String, String> {
     if android && p.process_entry.is_some() {
         e.line("mov w19, w0\nmov x29, x1");
     }
-    e.imm(22, 100_000_000);
+    e.imm(22, 500_000_000);
     e.imm(23, 0);
     e.line("adrp x24, .vstate\nadd x24, x24, :lo12:.vstate\nadrp x25, .vscratch\nadd x25, x25, :lo12:.vscratch\nmov x26, #0\nmov x27, #0\nmov x28, #0");
     if p.vector_registers.len() > 128 {
@@ -1046,7 +1272,7 @@ pub fn emit_aarch64(p: &Program, android: bool) -> Result<String, String> {
         regions.push((s.base, end, 6, ".stack".into()));
     }
     if total > LIMIT {
-        return Err("native guest memory exceeds 4 MiB".into());
+        return Err("native guest memory exceeds 16 MiB".into());
     }
     for (i, a) in regions.iter().enumerate() {
         if regions[i + 1..].iter().any(|b| a.0 < b.1 && b.0 < a.1) {
@@ -1138,6 +1364,20 @@ ret"
         e.line(format!(".unimplemented_{i}:"));
         bytes(&mut e, &message);
     }
+    // Compile-time permitted_dirs prefix table: [u16 len][bytes...], terminated by 0u16.
+    // Zero relocations so Android PIE stays DT_TEXTREL-free.
+    e.line(
+        ".p2align 1
+.allowed_dirs_blob:",
+    );
+    let mut blob: Vec<u8> = Vec::new();
+    for d in &normalized_dirs {
+        let len = d.len() as u16;
+        blob.extend_from_slice(&len.to_le_bytes());
+        blob.extend_from_slice(d);
+    }
+    blob.extend_from_slice(&0u16.to_le_bytes());
+    bytes(&mut e, &blob);
     e.line(format!(
         ".bss\n.p2align 4\n.state: .zero {}\n.scratch: .zero 32768",
         p.registers.len() * 16 + 96
@@ -1153,7 +1393,7 @@ ret"
     ));
     if p.linux_runtime {
         e.line(format!(
-            ".arena_ends: .zero {}",
+            ".arena_ends: .zero {}\n.p2align 2\n.guest_fds: .zero 64",
             (runtime::ARENA_SIZE >> 12) * 4
         ));
     }
@@ -1163,7 +1403,7 @@ ret"
             Terminator::DynamicCall { .. } | Terminator::DynamicRet { .. }
         )
     }) {
-        e.line(".p2align 4\n.shadow_depth: .zero 4\n.p2align 4\n.shadow_entries: .zero 2048");
+        e.line(".p2align 4\n.shadow_depth: .zero 4\n.p2align 4\n.shadow_entries: .zero 16384");
     }
     e.line(".data\n.p2align 4");
     for (i, s) in p.segments.iter().enumerate() {
@@ -1366,7 +1606,89 @@ mod tests {
         ];
         let asm = emit_aarch64(&p, false).expect("dynamic emit");
         assert!(asm.contains(".shadow_depth: .zero 4"));
-        assert!(asm.contains(".shadow_entries: .zero 2048"));
+        assert!(asm.contains(".shadow_entries: .zero 16384"));
         assert!(asm.contains("ldp x17, x15, [x14]"));
+    }
+
+    #[test]
+    fn lowers_scalar_ieee754_f64_ops_and_cmp_flags() {
+        let mut p = minimal();
+        p.vector_registers.push(chimera_ir::ir::VRegDecl {
+            name: "xmm0".into(),
+        });
+        p.vector_registers.push(chimera_ir::ir::VRegDecl {
+            name: "xmm1".into(),
+        });
+        let v0 = VValue { id: 1 };
+        let v1 = VValue { id: 2 };
+        let v2 = VValue { id: 3 };
+        let zf = Value {
+            id: 1,
+            ty: Ty::Bool,
+        };
+        let pf = Value {
+            id: 2,
+            ty: Ty::Bool,
+        };
+        let cf = Value {
+            id: 3,
+            ty: Ty::Bool,
+        };
+        let i_out = Value {
+            id: 4,
+            ty: Ty::Bits(64),
+        };
+        p.blocks[0].effects = vec![
+            Effect::VReadReg {
+                out: v0,
+                reg: "xmm0".into(),
+            },
+            Effect::VReadReg {
+                out: v1,
+                reg: "xmm1".into(),
+            },
+            Effect::VF64Bin {
+                out: v2,
+                fop: "add".into(),
+                lhs: v0,
+                rhs: v1,
+            },
+            Effect::VF64Cmp {
+                zf,
+                pf,
+                cf,
+                lhs: v2,
+                rhs: v1,
+            },
+            Effect::VF64ToInt {
+                out: i_out,
+                src: v2,
+                trunc: true,
+            },
+        ];
+        let asm = emit_aarch64(&p, false).expect("f64 emit");
+        assert!(asm.contains("fadd d0, d0, d1"));
+        assert!(asm.contains(
+            "fcmp d0, d1\ncset x0, vs\ncset x1, eq\norr x1, x1, x0\ncset x2, mi\norr x2, x2, x0"
+        ));
+        assert!(asm.contains("fcvtzs x0, d0"));
+    }
+
+    #[test]
+    fn emits_checked_allow_dir_table_and_rejects_traversal_dirs() {
+        let mut p = minimal();
+        p.linux_runtime = true;
+        p.permitted_dirs = vec!["/tmp/lua-sandbox/".into()];
+        let asm = emit_aarch64(&p, false).expect("allow-dir emit");
+        assert!(asm.contains(".allowed_dirs_blob:"));
+        assert!(asm.contains(".guest_fds: .zero 64"));
+        assert!(asm.contains(".service_openat:"));
+        assert!(asm.contains(".service_lseek:"));
+        assert!(asm.contains(".service_fstat:"));
+
+        p.permitted_dirs = vec!["/tmp/../etc".into()];
+        assert!(emit_aarch64(&p, false).is_err());
+        p.permitted_dirs = vec!["relative/dir".into()];
+        assert!(emit_aarch64(&p, false).is_err());
     }
 }

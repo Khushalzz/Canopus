@@ -1,0 +1,33 @@
+{
+  "upstream": {
+    "name": "Lua",
+    "version": "5.4.7",
+    "license": "MIT",
+    "license_file": "evidence/v2/lua/LICENSE",
+    "source_url": "https://www.lua.org/ftp/lua-5.4.7.tar.gz",
+    "tarball_sha256": "9fbf5e28ef86c69858f6d3d34eccc32e911c1a28b4120ff3e84aaa70cfbf1e30"
+  },
+  "guest_binaries": {
+    "linux_x86_64_elf": {
+      "path": "build/lua/lua-x86",
+      "format": "ELF64 x86-64 static non-PIE",
+      "toolchain": "zig 0.17.1",
+      "build_command": "zig cc -target x86_64-linux-musl -static -fno-pie -no-pie -O2 <src/*.c excluding luac.c> -lm -o build/lua/lua-x86",
+      "size_bytes": 2984568,
+      "sha256": "fab1c12fa1077e049fe0060d406239cb619f84861a25a909b246e07e02de5a70"
+    },
+    "windows_x86_64_pe32_plus": {
+      "path": "build/lua/lua-x86.exe",
+      "format": "PE32+ x86-64 console executable",
+      "toolchain": "x86_64-w64-mingw32-gcc (GCC) 12-win32",
+      "build_command": "x86_64-w64-mingw32-gcc -O2 -s <src/*.c excluding luac.c> -lm -o build/lua/lua-x86.exe",
+      "imported_dlls": [
+        "KERNEL32.dll",
+        "msvcrt.dll"
+      ],
+      "size_bytes": 281088,
+      "sha256": "21df00126663a1c6797d430555cf5f1f0f0711369255c53d5ee81af9f550c094"
+    }
+  },
+  "no_source_cheating": "Guest inputs are compiled strictly for x86-64; ARM64 outputs are produced exclusively by binary translation of these x86-64 executables."
+}

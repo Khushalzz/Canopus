@@ -420,8 +420,101 @@ pub enum Effect {
         #[serde(default = "default_one")]
         alignment: u8,
     },
-    /// Low 64-bit vector lane load.
+    /// Low 32-bit vector lane load (zeros upper 96 bits).
+    VLoadD { out: VValue, addr: Atom },
+    /// Low 64-bit vector lane load (zeros upper 64 bits).
     VLoadQ { out: VValue, addr: Atom },
+    /// Copy low 64-bit scalar from `src` into `dst`, preserving upper 64 bits of `dst`.
+    VMovSD {
+        out: VValue,
+        dst: VValue,
+        src: VValue,
+    },
+    /// Copy low 32-bit scalar from `src` into `dst`, preserving upper 96 bits of `dst`.
+    VMovSS {
+        out: VValue,
+        dst: VValue,
+        src: VValue,
+    },
+    /// Scalar IEEE-754 f64 binary op (`add|sub|mul|div|min|max`), preserving upper 64 bits of `lhs`.
+    VF64Bin {
+        out: VValue,
+        #[serde(rename = "fop")]
+        fop: String,
+        lhs: VValue,
+        rhs: VValue,
+    },
+    /// Scalar IEEE-754 f64 square root (`sqrtsd`), preserving upper 64 bits of `dst`.
+    VF64Sqrt {
+        out: VValue,
+        dst: VValue,
+        src: VValue,
+    },
+    /// Scalar IEEE-754 f64 unordered/ordered compare (`ucomisd`/`comisd`) producing x86 ZF, PF, CF.
+    VF64Cmp {
+        zf: Value,
+        pf: Value,
+        cf: Value,
+        lhs: VValue,
+        rhs: VValue,
+    },
+    /// Signed 32- or 64-bit integer to scalar IEEE-754 f64 (`cvtsi2sd`), preserving upper 64 bits of `dst`.
+    VF64FromInt { out: VValue, dst: VValue, src: Atom },
+    /// Scalar IEEE-754 f64 to signed 32- or 64-bit integer (`cvttsd2si` if `trunc`, else `cvtsd2si`).
+    VF64ToInt {
+        out: Value,
+        src: VValue,
+        trunc: bool,
+    },
+    /// Scalar IEEE-754 f32 binary op (`add|sub|mul|div|min|max`), preserving upper 96 bits of `lhs`.
+    VF32Bin {
+        out: VValue,
+        #[serde(rename = "fop")]
+        fop: String,
+        lhs: VValue,
+        rhs: VValue,
+    },
+    /// Scalar IEEE-754 f32 square root (`sqrtss`), preserving upper 96 bits of `dst`.
+    VF32Sqrt {
+        out: VValue,
+        dst: VValue,
+        src: VValue,
+    },
+    /// Scalar IEEE-754 f32 compare (`ucomiss`/`comiss`) producing x86 ZF, PF, CF.
+    VF32Cmp {
+        zf: Value,
+        pf: Value,
+        cf: Value,
+        lhs: VValue,
+        rhs: VValue,
+    },
+    /// Signed 32- or 64-bit integer to scalar IEEE-754 f32 (`cvtsi2ss`), preserving upper 96 bits of `dst`.
+    VF32FromInt { out: VValue, dst: VValue, src: Atom },
+    /// Scalar IEEE-754 f32 to signed 32- or 64-bit integer (`cvttss2si` if `trunc`, else `cvtss2si`).
+    VF32ToInt {
+        out: Value,
+        src: VValue,
+        trunc: bool,
+    },
+    /// Scalar IEEE-754 f64 to f32 (`cvtsd2ss`), preserving upper 96 bits of `dst`.
+    VF64ToF32 {
+        out: VValue,
+        dst: VValue,
+        src: VValue,
+    },
+    /// Scalar IEEE-754 f32 to f64 (`cvtss2sd`), preserving upper 64 bits of `dst`.
+    VF32ToF64 {
+        out: VValue,
+        dst: VValue,
+        src: VValue,
+    },
+    /// Scalar IEEE-754 f64 round (`roundsd`: 0=nearest, 1=floor, 2=ceil, 3=trunc), preserving upper 64 bits of `dst`.
+    VF64Round {
+        out: VValue,
+        dst: VValue,
+        src: VValue,
+        mode: u8,
+    },
     /// Low 64-bit vector lane store.
     VStoreQ { addr: Atom, src: VValue },
     /// Low 32-bit vector lane store.

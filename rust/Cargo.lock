@@ -63,6 +63,7 @@ name = "chimera-codegen"
 version = "0.2.0"
 dependencies = [
  "chimera-ir",
+ "chimera-opt",
 ]
 
 [[package]]

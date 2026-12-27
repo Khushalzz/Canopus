@@ -1,6 +1,7 @@
 //! Standalone native backend CLI. Input is shared IR JSON, not application source.
 use chimera_codegen::emit_aarch64;
 use chimera_ir::Program;
+use chimera_opt::optimize_program;
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn run() -> Result<(), String> {
@@ -10,12 +11,14 @@ fn run() -> Result<(), String> {
     let mut target = "aarch64-linux-musl".to_string();
     let mut cc = None;
     let mut assembly_only = false;
+    let mut enable_opt = true;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--output" => output = Some(PathBuf::from(args.next().ok_or("missing output")?)),
             "--target" => target = args.next().ok_or("missing target")?,
             "--cc" => cc = Some(args.next().ok_or("missing compiler")?),
             "--emit-asm" => assembly_only = true,
+            "--no-opt" => enable_opt = false,
             _ => return Err(format!("unknown option {arg}")),
         }
     }
@@ -28,8 +31,13 @@ fn run() -> Result<(), String> {
         "aarch64-linux-android" => true,
         _ => return Err(format!("unsupported native target {target}")),
     };
-    let p = Program::from_json(&fs::read_to_string(&input).map_err(|e| e.to_string())?)
+    let raw_p = Program::from_json(&fs::read_to_string(&input).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
+    let (p, opt_stats) = if enable_opt {
+        optimize_program(&raw_p)
+    } else {
+        (raw_p, chimera_opt::OptStats::default())
+    };
     let asm = emit_aarch64(&p, android)?;
     if assembly_only {
         fs::write(&output, asm).map_err(|e| e.to_string())?;
@@ -127,8 +135,12 @@ fn run() -> Result<(), String> {
         }
     }
     println!(
-        "compiled {} IR blocks to {} ({target}); Rust ARM64 backend, no generated C",
+        "compiled {} IR blocks (opt: folded={}, dead_flags={}, dead_eff={}, pruned_blocks={}) to {} ({target}); Rust ARM64 backend, no generated C",
         p.blocks.len(),
+        opt_stats.constants_folded,
+        opt_stats.dead_flags_removed,
+        opt_stats.dead_effects_removed,
+        opt_stats.unreachable_blocks_removed,
         output.display()
     );
     Ok(())

@@ -136,8 +136,19 @@ fn fold_constants_in_block(block: &mut Block, stats: &mut OptStats) {
                     substitute_atom(n, &consts);
                 }
             }
-            Effect::Load { addr, .. } => {
+            Effect::Load { addr, .. }
+            | Effect::VLoad { addr, .. }
+            | Effect::VLoadD { addr, .. }
+            | Effect::VLoadQ { addr, .. }
+            | Effect::VStore { addr, .. }
+            | Effect::VStoreQ { addr, .. }
+            | Effect::VStoreD { addr, .. } => {
                 substitute_atom(addr, &consts);
+            }
+            Effect::VMovD { src, .. }
+            | Effect::VF64FromInt { src, .. }
+            | Effect::VF32FromInt { src, .. } => {
+                substitute_atom(src, &consts);
             }
             Effect::Store { addr, src } => {
                 substitute_atom(addr, &consts);
@@ -260,7 +271,9 @@ fn eliminate_dead_ssa_effects(block: &mut Block, stats: &mut OptStats) {
             | Effect::Push64 { src, .. }
             | Effect::FsStore { src, .. }
             | Effect::CheckTarget { src, .. }
-            | Effect::VMovD { src, .. } => collect_atom_uses(src, &mut used),
+            | Effect::VMovD { src, .. }
+            | Effect::VF64FromInt { src, .. }
+            | Effect::VF32FromInt { src, .. } => collect_atom_uses(src, &mut used),
             Effect::WriteFlagSelect { cond, yes, no, .. } => {
                 collect_atom_uses(cond, &mut used);
                 if let Some(y) = yes {
@@ -286,7 +299,9 @@ fn eliminate_dead_ssa_effects(block: &mut Block, stats: &mut OptStats) {
             }
             Effect::Load { addr, .. }
             | Effect::VLoad { addr, .. }
+            | Effect::VLoadD { addr, .. }
             | Effect::VLoadQ { addr, .. }
+            | Effect::VStore { addr, .. }
             | Effect::VStoreQ { addr, .. }
             | Effect::VStoreD { addr, .. } => collect_atom_uses(addr, &mut used),
             Effect::Store { addr, src } => {

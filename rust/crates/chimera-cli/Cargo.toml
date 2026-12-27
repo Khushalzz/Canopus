@@ -1,0 +1,20 @@
+[package]
+name = "chimera-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Unified pure-Rust Chimera compiler CLI (chimera-lift -> chimera-opt -> chimera-codegen)"
+
+[[bin]]
+name = "chimera-compile"
+path = "src/main.rs"
+
+[dependencies]
+chimera-codegen = { path = "../chimera-codegen" }
+chimera-ir = { path = "../chimera-ir" }
+chimera-lift = { path = "../chimera-lift" }
+chimera-opt = { path = "../chimera-opt" }
+serde_json.workspace = true

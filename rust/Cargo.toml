@@ -8,6 +8,7 @@ members = [
     "crates/chimera-abi",
     "crates/chimera-lift",
     "crates/chimera-opt",
+    "crates/chimera-cli",
     "crates/chimera-rt",
     "crates/chimera-android",
     "crates/chimera-shader",

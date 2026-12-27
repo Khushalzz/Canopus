@@ -1,7 +1,7 @@
 //! Pure-Rust CFG and block-local SSA lifter emitting `chimera_ir::Program`.
 
 use crate::loader::LoadedImage;
-use crate::x86_decode::{decode_one, Cond, Op, Reg64};
+use crate::x86_decode::{decode_one, Cond, MemAddr, Op, Reg64};
 use chimera_ir::{Atom, Block, Effect, Key, Program, RegDecl, Stack, Terminator, Ty, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
@@ -9,13 +9,9 @@ use thiserror::Error;
 /// Lifter configuration (strict admission by default).
 #[derive(Debug, Clone)]
 pub struct LiftConfig {
-    /// Maximum number of discovered blocks (default 16384; removes legacy 512 ceiling).
     pub max_blocks: usize,
-    /// When true, emit `Terminator::UnimplementedTrap` (exit 124) on unknown opcodes instead of failing.
     pub allow_unimplemented_traps: bool,
-    /// Enable Linux syscall runtime lowering in the emitted IR program.
     pub linux_runtime: bool,
-    /// Synthetic stack base and size.
     pub stack_base: u64,
     pub stack_size: u64,
 }
@@ -43,7 +39,6 @@ impl IndirectDispatchTable {
         self.entries.insert(guest_rip, key);
     }
 
-    /// Look up a static block key for a runtime indirect target `rip`.
     pub fn resolve(&self, guest_rip: u64) -> Option<&Key> {
         self.entries.get(&guest_rip)
     }
@@ -65,7 +60,6 @@ pub struct LiftResult {
     pub unimplemented_pcs: Vec<u64>,
 }
 
-/// Lifter errors.
 #[derive(Debug, Error)]
 pub enum LiftError {
     #[error("unmapped or empty code at 0x{0:x}")]
@@ -128,6 +122,33 @@ impl BlockBuilder {
             policy: policy.to_string(),
             lsb: 0,
         });
+    }
+
+    fn emit_addr(&mut self, mem: MemAddr, next_pc: u64) -> Atom {
+        match mem {
+            MemAddr::RipRel(disp) => Atom::int((next_pc as i64).wrapping_add(disp) as u64, 64),
+            MemAddr::BaseDisp { base, disp } => {
+                let b = self.read_reg(base, 64);
+                if disp == 0 {
+                    b
+                } else {
+                    let out = self.fresh(Ty::Bits(64));
+                    let (alu, mag) = if disp < 0 {
+                        ("sub", disp.unsigned_abs())
+                    } else {
+                        ("add", disp as u64)
+                    };
+                    self.effects.push(Effect::Alu {
+                        out,
+                        alu: alu.into(),
+                        lhs: b,
+                        rhs: Atom::int(mag, 64),
+                        flags: vec![],
+                    });
+                    Self::atom(out)
+                }
+            }
+        }
     }
 
     fn emit_alu_with_flags(&mut self, alu: &str, lhs: Atom, rhs: Atom, width: u8) -> Atom {
@@ -195,7 +216,6 @@ impl BlockBuilder {
                 let of = self.fresh(Ty::Bool);
                 self.effects.push(Effect::ReadFlag { out: sf, name: "SF".into() });
                 self.effects.push(Effect::ReadFlag { out: of, name: "OF".into() });
-                // Cast flags via select to 8-bit xor so we stay strictly within chimera-ir ops.
                 let sf8 = self.fresh(Ty::Bits(8));
                 let of8 = self.fresh(Ty::Bits(8));
                 self.effects.push(Effect::Select {
@@ -267,6 +287,24 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                     bb.write_reg(dst, v, width);
                     pc = next_pc;
                 }
+                Op::MovRegMem { dst, mem, width } => {
+                    let addr = bb.emit_addr(mem, next_pc);
+                    let out = bb.fresh(Ty::Bits(width));
+                    bb.effects.push(Effect::Load { out, addr });
+                    bb.write_reg(dst, BlockBuilder::atom(out), width);
+                    pc = next_pc;
+                }
+                Op::MovMemReg { mem, src, width } => {
+                    let addr = bb.emit_addr(mem, next_pc);
+                    let val = bb.read_reg(src, width);
+                    bb.effects.push(Effect::Store { addr, src: val });
+                    pc = next_pc;
+                }
+                Op::Lea { dst, mem } => {
+                    let addr = bb.emit_addr(mem, next_pc);
+                    bb.write_reg(dst, addr, 64);
+                    pc = next_pc;
+                }
                 Op::AluRegReg { alu, dst, src, width } => {
                     let l = bb.read_reg(dst, width);
                     let r = bb.read_reg(src, width);
@@ -282,6 +320,19 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                     bb.write_reg(dst, res, width);
                     pc = next_pc;
                 }
+                Op::ShiftRegImm { alu, dst, imm, width } => {
+                    let l = bb.read_reg(dst, width);
+                    let out = bb.fresh(Ty::Bits(width));
+                    bb.effects.push(Effect::Alu {
+                        out,
+                        alu: alu.to_string(),
+                        lhs: l,
+                        rhs: Atom::int(imm as u64, width),
+                        flags: vec![],
+                    });
+                    bb.write_reg(dst, BlockBuilder::atom(out), width);
+                    pc = next_pc;
+                }
                 Op::CmpRegReg { lhs, rhs, width } => {
                     let l = bb.read_reg(lhs, width);
                     let r = bb.read_reg(rhs, width);
@@ -293,6 +344,12 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                     let mask = if width == 32 { 0xFFFF_FFFFu64 } else { u64::MAX };
                     let r = Atom::int((imm as u64) & mask, width);
                     let _ = bb.emit_alu_with_flags("sub", l, r, width);
+                    pc = next_pc;
+                }
+                Op::TestRegReg { lhs, rhs, width } => {
+                    let l = bb.read_reg(lhs, width);
+                    let r = bb.read_reg(rhs, width);
+                    let _ = bb.emit_alu_with_flags("and", l, r, width);
                     pc = next_pc;
                 }
                 Op::Push(reg) => {
@@ -307,7 +364,6 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                     pc = next_pc;
                 }
                 Op::X87Arith { op, st_index: _ } => {
-                    // Lower x87 FPU arithmetic onto verified Effect::F80 (inputs carried in rax/rdx/rcx/rbx for standalone proof).
                     let lhs_s = bb.read_reg(Reg64::Rax, 64);
                     let lhs_e = bb.read_reg(Reg64::Rcx, 16);
                     let rhs_s = bb.read_reg(Reg64::Rdx, 64);
@@ -323,6 +379,44 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                     bb.write_reg(Reg64::Rax, BlockBuilder::atom(out_s), 64);
                     bb.write_reg(Reg64::Rcx, BlockBuilder::atom(out_e), 16);
                     pc = next_pc;
+                }
+                Op::CallRipMem(disp) => {
+                    let slot_va = (next_pc as i64).wrapping_add(disp) as u64;
+                    let bound = image.imports.iter().find(|i| i.iat_va == slot_va);
+                    if let Some(imp) = bound {
+                        match imp.symbol.as_str() {
+                            "ExitProcess" => {
+                                let status = bb.read_reg(Reg64::Rcx, 64);
+                                break Terminator::Exit { status };
+                            }
+                            _ if cfg.allow_unimplemented_traps => {
+                                unimplemented_pcs.push(pc);
+                                break Terminator::UnimplementedTrap {
+                                    kind: "win32_import".into(),
+                                    pc,
+                                    text: format!("{}!{}", imp.dll, imp.symbol),
+                                };
+                            }
+                            _ => {
+                                return Err(LiftError::UnsupportedOpcode {
+                                    pc,
+                                    bytes: bytes[..insn.len].to_vec(),
+                                });
+                            }
+                        }
+                    } else if cfg.allow_unimplemented_traps {
+                        unimplemented_pcs.push(pc);
+                        break Terminator::UnimplementedTrap {
+                            kind: "indirect_rip_call".into(),
+                            pc,
+                            text: format!("call [0x{slot_va:x}]"),
+                        };
+                    } else {
+                        return Err(LiftError::UnsupportedOpcode {
+                            pc,
+                            bytes: bytes[..insn.len].to_vec(),
+                        });
+                    }
                 }
                 Op::JmpRel(rel) => {
                     let target_pc = (next_pc as i64).wrapping_add(rel) as u64;

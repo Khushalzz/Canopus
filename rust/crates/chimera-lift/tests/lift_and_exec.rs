@@ -130,3 +130,37 @@ fn loads_real_windows_pe32_plus_fixture_when_present() {
     assert!(symbols.contains(&"WriteFile"));
     assert!(symbols.contains(&"ExitProcess"));
 }
+
+#[test]
+fn lifts_memory_lea_shifts_and_win64_iat_exit() {
+    use chimera_lift::BoundImport;
+    // Code at 0x404000, data/IAT at 0x405000:
+    //   mov eax, 10               ; B8 0A 00 00 00
+    //   shl eax, 2                ; C1 E0 02        (40)
+    //   lea rbx, [rsp - 8]        ; 48 8D 5C 24 F8
+    //   mov [rbx], eax            ; 89 03
+    //   mov ecx, [rbx]            ; 8B 0B           (40)
+    //   add ecx, 7                ; 83 C1 07        (47)
+    //   call [rip + 0x0FE6]       ; FF 15 E6 0F 00 00 -> 0x40401A + 0x0FE6 = 0x405000 (ExitProcess)
+    let code = vec![
+        0xB8, 0x0A, 0x00, 0x00, 0x00,
+        0xC1, 0xE0, 0x02,
+        0x48, 0x8D, 0x5C, 0x24, 0xF8,
+        0x89, 0x03,
+        0x8B, 0x0B,
+        0x83, 0xC1, 0x07,
+        0xFF, 0x15, 0xE6, 0x0F, 0x00, 0x00,
+    ];
+    let mut img = synthetic_image(0x40_4000, code);
+    img.format = BinaryFormat::Pe32PlusX86_64;
+    img.imports.push(BoundImport {
+        dll: "KERNEL32.dll".into(),
+        symbol: "ExitProcess".into(),
+        iat_va: 0x40_5000,
+        stub_va: 0x7000_0000,
+        tier: None,
+    });
+    let lifted = lift_image(&img, &LiftConfig::default()).expect("lift");
+    let outcome = evaluate(&lifted.program, &EvalOptions::default()).expect("eval");
+    assert_eq!(outcome.status, 47);
+}

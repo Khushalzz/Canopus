@@ -48,6 +48,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "chimera-cli"
+version = "1.7.0"
+dependencies = [
+ "chimera-codegen",
+ "chimera-ir",
+ "chimera-lift",
+ "chimera-opt",
+ "serde_json",
+]
+
+[[package]]
 name = "chimera-codegen"
 version = "0.2.0"
 dependencies = [

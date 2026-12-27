@@ -1,0 +1,18 @@
+[package]
+name = "chimera-lift"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure-Rust x86-64 ELF64/PE32+ binary loader and SSA lifter into chimera-ir"
+
+[dependencies]
+chimera-abi = { path = "../chimera-abi" }
+chimera-ir = { path = "../chimera-ir" }
+goblin.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+chimera-codegen = { path = "../chimera-codegen" }

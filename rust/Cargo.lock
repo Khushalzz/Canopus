@@ -64,6 +64,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "chimera-lift"
+version = "1.7.0"
+dependencies = [
+ "chimera-abi",
+ "chimera-codegen",
+ "chimera-ir",
+ "goblin",
+ "thiserror",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

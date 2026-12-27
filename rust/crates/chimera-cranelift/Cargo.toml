@@ -10,6 +10,7 @@ description = "Cranelift CLIF backend for chimera-ir (aarch64 object emission)"
 
 [dependencies]
 chimera-ir = { path = "../chimera-ir" }
+chimera-codegen = { path = "../chimera-codegen" }
 cranelift-codegen = { version = "=0.125.4", default-features = false, features = ["std", "arm64"] }
 cranelift-frontend = "=0.125.4"
 cranelift-module = "=0.125.4"

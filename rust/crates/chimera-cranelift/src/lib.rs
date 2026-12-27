@@ -1,8 +1,15 @@
 //! Cranelift CLIF backend for `chimera-ir` (aarch64 Linux ELF object emission).
 //!
-//! Spike scope: scalar integer/flag/branch/call/ret/stack/memory effects and all
-//! scalar terminators. Vector, F80, syscall and division effects fail closed with
-//! an explicit error until they are lowered on top of this pipeline.
+//! Translates `chimera_ir::Program` into one CLIF function `chimera_entry` and
+//! emits a relocatable ELF object. Companion AArch64 runtime assembly (guest
+//! memory image, bounded virtual Linux services, TLS, division) is emitted by
+//! [`emit_runtime_asm`]; link both with [`emit_entry_stub`] to build a full
+//! executable. F80 effects remain explicitly fail-closed.
+
+mod runtime;
+mod vector;
+
+pub use runtime::{emit_entry_stub, emit_runtime_asm};
 
 use chimera_ir::ir::{Atom, ConstValue, Effect, Key, Program, Terminator, Ty, Value};
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -11,11 +18,11 @@ use cranelift_codegen::ir::{self, AbiParam, InstBuilder, MemFlags, Signature, Ty
 use cranelift_codegen::isa;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{default_libcall_names, Linkage, Module};
+use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::collections::{BTreeMap, HashMap};
 
-/// Bytes of guest state the generated entry expects (`chimera_state` in the runtime stub).
+/// Bytes of guest state the generated entry expects (`chimera_rt_state` in the runtime).
 pub const STATE_SIZE: usize = 32768;
 
 const REG_OFF: i32 = 0;
@@ -23,9 +30,20 @@ const REG_DEF_OFF: i32 = 128;
 const FLAG_OFF: i32 = 256;
 const SHADOW_COUNT_OFF: i32 = 352;
 const SHADOW_OFF: i32 = 360;
-const VREG_OFF: i32 = 16744;
+pub(crate) const VREG_OFF: i32 = 16744;
+pub(crate) const VREG_DEF_OFF: i32 = 16;
 const MAX_DYNAMIC_SHADOW: u64 = 128;
 const MAX_INDIRECT_SHADOW: u64 = 1024;
+
+/// Imported runtime functions used by the generated CLIF.
+struct RuntimeFuncs {
+    call_conv: ir::CallConv,
+    maps: HashMap<String, FuncId>,
+    services: HashMap<String, FuncId>,
+    div: FuncId,
+    unimplemented: FuncId,
+    startup: Option<FuncId>,
+}
 
 /// Canonical flag order used by the state layout and `Flag::parse`.
 const FLAG_NAMES: [&str; 6] = ["CF", "PF", "AF", "ZF", "SF", "OF"];
@@ -62,14 +80,16 @@ struct Lower<'a> {
     b: FunctionBuilder<'a>,
     blocks: BTreeMap<Key, ir::Block>,
     vals: HashMap<u16, ir::Value>,
+    vvals: HashMap<u16, ir::Value>,
     fault: ir::Block,
     trap: ir::Block,
     guest_trap: ir::Block,
     regs: BTreeMap<String, usize>,
+    vregs: BTreeMap<String, usize>,
     state: ir::Value,
-    mem: ir::Value,
-    c_stack_base: ir::Value,
-    stack_size: i64,
+    tls_base: ir::Value,
+    funcs: RuntimeFuncs,
+    unimpl_msgs: Vec<String>,
 }
 
 impl<'a> Lower<'a> {
@@ -175,50 +195,37 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Translate a guest address into an offset inside the flat stack window,
-    /// branching to the fault block when out of bounds. Returns the offset value.
-    fn check_mem(&mut self, addr: ir::Value, width: u8) -> ir::Value {
-        let w = width as i64;
-        if self.stack_size < w {
-            let never = self.iconst(types::I8, 0);
-            let cont = self.b.create_block();
-            self.b.ins().brif(never, cont, &[], self.fault, &[]);
-            self.b.switch_to_block(cont);
-            return self.iconst(types::I64, 0);
-        }
-        let off = self.b.ins().isub(addr, self.c_stack_base);
-        let lim = self.iconst(types::I64, self.stack_size - w);
-        let ok = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, off, lim);
-        let cont = self.b.create_block();
-        self.b.ins().brif(ok, cont, &[], self.fault, &[]);
-        self.b.switch_to_block(cont);
-        off
+    fn call_map(&mut self, name: String, addr: ir::Value, len: ir::Value) -> ir::Value {
+        let fid = *self.funcs.maps.get(&name).expect("declared map helper");
+        let call = self.b.ins().call(fid, &[addr, len]);
+        self.b.func.dfg.inst_results(call)[0]
+    }
+
+    /// Map a guest virtual address through the companion runtime's bounded
+    /// region/arena policy, branching to the fault block when unmapped.
+    fn map_addr(&mut self, addr: ir::Value, width: u8, write: bool) -> ir::Value {
+        let len = self.iconst(types::I64, width as i64);
+        let name = runtime::map_helper_name(if write { "write" } else { "read" });
+        let ptr = self.call_map(name, addr, len);
+        let zero = self.iconst(types::I64, 0);
+        let ok = self.b.ins().icmp(IntCC::NotEqual, ptr, zero);
+        self.guard(ok);
+        ptr
     }
 
     fn load_mem(&mut self, addr: ir::Value, ty: Type, width: u8) -> ir::Value {
-        let off = self.check_mem(addr, width);
-        let host = self.b.ins().iadd(self.mem, off);
-        self.b.ins().load(ty, MemFlags::new(), host, 0)
+        let ptr = self.map_addr(addr, width, false);
+        self.b.ins().load(ty, MemFlags::new(), ptr, 0)
     }
 
     fn store_mem(&mut self, addr: ir::Value, value: ir::Value, width: u8) {
-        let off = self.check_mem(addr, width);
-        let host = self.b.ins().iadd(self.mem, off);
-        self.b.ins().store(MemFlags::new(), value, host, 0);
+        let ptr = self.map_addr(addr, width, true);
+        self.b.ins().store(MemFlags::new(), value, ptr, 0);
     }
 
     fn push64(&mut self, stack_reg: &str, value: ir::Value) -> Result<(), String> {
         let sp = self.read_reg64(stack_reg)?;
-        let off = self.b.ins().isub(sp, self.c_stack_base);
         let eight = self.iconst(types::I64, 8);
-        let ok_lo = self
-            .b
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThanOrEqual, off, eight);
-        let size = self.iconst(types::I64, self.stack_size);
-        let ok_hi = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, off, size);
-        let ok = self.b.ins().band(ok_lo, ok_hi);
-        self.guard(ok);
         let new_sp = self.b.ins().isub(sp, eight);
         self.store_mem(new_sp, value, 8);
         self.write_reg64(stack_reg, new_sp)
@@ -267,6 +274,23 @@ impl<'a> Lower<'a> {
             .ins()
             .load(types::I64, MemFlags::new(), self.state, off);
         Ok(self.b.ins().ireduce(types::I8, v64))
+    }
+
+    /// FS-relative guest address (`x26 + disp`), matching codegen's bounds policy.
+    fn fs_addr(&mut self, disp: i64, width: u8) -> Result<ir::Value, String> {
+        let base = self.tls_base;
+        let zero = self.iconst(types::I64, 0);
+        let has_tls = self.b.ins().icmp(IntCC::NotEqual, base, zero);
+        self.guard(has_tls);
+        let addr = self.b.ins().iadd_imm(base, disp);
+        let forward = disp >= 0;
+        let ge = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, addr, base);
+        let ok = if forward { ge } else { self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, addr, base) };
+        self.guard(ok);
+        let limit = self.iconst(types::I64, (1i64 << 47) - (width / 8) as i64);
+        let within = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, addr, limit);
+        self.guard(within);
+        Ok(addr)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -681,8 +705,83 @@ impl<'a> Lower<'a> {
                 };
                 self.vals.insert(out.id, hi);
             }
-            Effect::Div { .. } => {
-                return Err("cranelift backend: Div effect is not lowered yet".into())
+            Effect::Div {
+                out,
+                lhs,
+                high,
+                rhs,
+                signed,
+                remainder,
+            } => {
+                let w = bits_of(out.ty)?;
+                if !matches!(w, 16 | 32 | 64)
+                    || [lhs, high, rhs].iter().any(|a| a.ty() != out.ty)
+                {
+                    return Err("cranelift backend: invalid Div width".into());
+                }
+                let a = self.widen(self.atom(lhs)?, w);
+                let h = self.widen(self.atom(high)?, w);
+                let d = self.widen(self.atom(rhs)?, w);
+                let res = if w == 64 {
+                    let flags = u8::from(*signed) | (u8::from(*remainder) << 1);
+                    let slot = self.b.create_sized_stack_slot(ir::StackSlotData::new(
+                        ir::StackSlotKind::ExplicitSlot,
+                        8,
+                    ));
+                    let out_ptr = self.b.ins().stack_addr(types::I64, slot, 0);
+                    let f = self.iconst(types::I64, flags as i64);
+                    let call = self.b.ins().call(self.funcs.div, &[a, h, d, f, out_ptr]);
+                    let status = self.b.func.dfg.inst_results(call)[0];
+                    let zero = self.iconst(types::I32, 0);
+                    let ok = self.b.ins().icmp(IntCC::Equal, status, zero);
+                    self.guard(ok);
+                    self.b.ins().load(types::I64, MemFlags::new(), out_ptr, 0)
+                } else {
+                    let sh = self.iconst(types::I64, w as i64);
+                    let shifted_h = self.b.ins().ishl(h, sh);
+                    let concat = self.b.ins().bor(a, shifted_h);
+                    let dividend = if *signed && w == 16 {
+                        self.b.ins().sextend(types::I64, self.b.ins().ireduce(types::I32, concat))
+                    } else {
+                        concat
+                    };
+                    let divisor = if *signed {
+                        let ty = clif_type(out.ty)?;
+                        self.b.ins().sextend(types::I64, self.b.ins().ireduce(ty, d))
+                    } else {
+                        d
+                    };
+                    let zero = self.iconst(types::I64, 0);
+                    let dz = self.b.ins().icmp(IntCC::NotEqual, divisor, zero);
+                    self.guard(dz);
+                    let q = if *signed {
+                        self.b.ins().sdiv(dividend, divisor)
+                    } else {
+                        self.b.ins().udiv(dividend, divisor)
+                    };
+                    let ty = clif_type(out.ty)?;
+                    let q_trunc = if *signed {
+                        self.b.ins().sextend(types::I64, self.b.ins().ireduce(ty, q))
+                    } else {
+                        let m = self.iconst(types::I64, mask(w) as i64);
+                        self.b.ins().band(q, m)
+                    };
+                    let fits = self.b.ins().icmp(IntCC::Equal, q_trunc, q);
+                    self.guard(fits);
+                    let raw = if *remainder {
+                        self.b.ins().isub(dividend, self.b.ins().imul(q, divisor))
+                    } else {
+                        q
+                    };
+                    let m = self.iconst(types::I64, mask(w) as i64);
+                    let masked = self.b.ins().band(raw, m);
+                    if w == 64 {
+                        masked
+                    } else {
+                        self.b.ins().ireduce(ty, masked)
+                    }
+                };
+                self.vals.insert(out.id, res);
             }
             Effect::Cast { out, src, kind } => {
                 let v = self.emit_cast(src, out.ty, kind)?;
@@ -735,6 +834,72 @@ impl<'a> Lower<'a> {
                 let ok = self.b.ins().icmp(IntCC::Equal, v64, e);
                 self.guard(ok);
             }
+            Effect::FsLoad { out, disp } => {
+                let w = bits_of(out.ty)?;
+                let addr = self.fs_addr(*disp, w)?;
+                let v = self.load_mem(addr, clif_type(out.ty)?, w / 8);
+                self.vals.insert(out.id, v);
+            }
+            Effect::FsStore { disp, src } => {
+                let w = bits_of(src.ty())?;
+                let addr = self.fs_addr(*disp, w)?;
+                let v = self.atom(src)?;
+                self.store_mem(addr, v, w / 8);
+            }
+            other if matches!(
+                other,
+                Effect::VReadReg { .. }
+                    | Effect::VWriteReg { .. }
+                    | Effect::VConst { .. }
+                    | Effect::VMovD { .. }
+                    | Effect::VXor { .. }
+                    | Effect::VAnd { .. }
+                    | Effect::VOr { .. }
+                    | Effect::VUnpackLo8 { .. }
+                    | Effect::VUnpackLo16 { .. }
+                    | Effect::VUnpackLo64 { .. }
+                    | Effect::VPcmpeqB { .. }
+                    | Effect::VPaddD { .. }
+                    | Effect::VPminUB { .. }
+                    | Effect::VPminSW { .. }
+                    | Effect::VPsllDImm { .. }
+                    | Effect::VPsraDImm { .. }
+                    | Effect::VPsrlDImm { .. }
+                    | Effect::VAddPD { .. }
+                    | Effect::VMulPD { .. }
+                    | Effect::VSubPD { .. }
+                    | Effect::VPextrW { .. }
+                    | Effect::VPmovmskb { .. }
+                    | Effect::VF64CmpMask { .. }
+                    | Effect::VShuffleLo16 { .. }
+                    | Effect::VShuffle32 { .. }
+                    | Effect::VLoad { .. }
+                    | Effect::VLoadD { .. }
+                    | Effect::VLoadQ { .. }
+                    | Effect::VMovSD { .. }
+                    | Effect::VMovSS { .. }
+                    | Effect::VF64Bin { .. }
+                    | Effect::VF64Sqrt { .. }
+                    | Effect::VF64Cmp { .. }
+                    | Effect::VF64FromInt { .. }
+                    | Effect::VF64ToInt { .. }
+                    | Effect::VF32Bin { .. }
+                    | Effect::VF32Sqrt { .. }
+                    | Effect::VF32Cmp { .. }
+                    | Effect::VF32FromInt { .. }
+                    | Effect::VF32ToInt { .. }
+                    | Effect::VF64ToF32 { .. }
+                    | Effect::VF32ToF64 { .. }
+                    | Effect::VF64Round { .. }
+                    | Effect::VStoreQ { .. }
+                    | Effect::VStoreD { .. }
+                    | Effect::VMulUDQ { .. }
+                    | Effect::VUnpackLo32 { .. }
+                    | Effect::VCmpGt32 { .. }
+                    | Effect::VPandN { .. }
+                    | Effect::VExtractD { .. }
+                    | Effect::VStore { .. }
+            ) => self.emit_vector_effect(other),
             other => {
                 return Err(format!(
                     "cranelift backend: effect {other:?} is not lowered yet"
@@ -890,10 +1055,64 @@ impl<'a> Lower<'a> {
                 let candidates = self.indirect_candidates(allowed)?;
                 self.dispatch_chain(dst_pc, &candidates)?;
             }
-            Terminator::Syscall { service, .. } => {
-                return Err(format!(
-                    "cranelift backend: syscall service {service} is not lowered yet"
-                ))
+            Terminator::Syscall {
+                service,
+                args,
+                result_reg,
+                next,
+                set_regs,
+                undef_regs,
+                undef_flags,
+            } => {
+                let arity = if matches!(service.as_str(), "read" | "write") {
+                    Some(3)
+                } else {
+                    chimera_codegen::runtime::arity(service)
+                };
+                if arity != Some(args.len()) || args.iter().any(|a| a.ty() != Ty::Bits(64)) {
+                    return Err(format!("cranelift backend: unsupported syscall service {service}"));
+                }
+                let fn_args: Vec<ir::Value> = args
+                    .iter()
+                    .map(|a| self.atom(a))
+                    .collect::<Result<_, _>>()?;
+                let fid = *self
+                    .funcs
+                    .services
+                    .get(service)
+                    .ok_or_else(|| format!("cranelift backend: missing service wrapper {service}"))?;
+                let call = self.b.ins().call(fid, &fn_args);
+                let retval = self.b.func.dfg.inst_results(call)[0];
+                self.write_reg64(result_reg, retval)?;
+                for (reg, a) in set_regs {
+                    let v = self.atom(a)?;
+                    let w = bits_of(a.ty())?;
+                    let v64 = self.widen(v, w);
+                    let m = self.iconst(types::I64, mask(w) as i64);
+                    self.write_reg64(reg, self.b.ins().band(v64, m))?;
+                }
+                for reg in undef_regs {
+                    let idx = *self
+                        .regs
+                        .get(reg)
+                        .ok_or_else(|| format!("cranelift backend: undeclared register {reg}"))?;
+                    let zero = self.iconst(types::I64, 0);
+                    self.b
+                        .ins()
+                        .store(MemFlags::new(), zero, self.state, REG_DEF_OFF + (idx as i32) * 8);
+                }
+                for name in undef_flags {
+                    let idx = Self::flag_idx(name)?;
+                    let zero = self.iconst(types::I64, 0);
+                    self.b.ins().store(
+                        MemFlags::new(),
+                        zero,
+                        self.state,
+                        FLAG_OFF + (idx as i32) * 8 + 48,
+                    );
+                }
+                let t = self.block_for(next)?;
+                self.b.ins().jump(t, &[]);
             }
             Terminator::Exit { status } => {
                 let v = self.atom(status)?;
@@ -907,9 +1126,23 @@ impl<'a> Lower<'a> {
                 let t = self.guest_trap;
                 self.b.ins().jump(t, &[]);
             }
-            Terminator::UnimplementedTrap { .. } => {
-                let t = self.trap;
-                self.b.ins().jump(t, &[]);
+            Terminator::UnimplementedTrap { text, .. } => {
+                let idx = self
+                    .unimpl_msgs
+                    .iter()
+                    .position(|m| m == text)
+                    .ok_or("cranelift backend: missing unimplemented message")?;
+                let gv = self.b.func.create_global_value(ir::GlobalValueData::Symbol {
+                    name: ir::ExternalSymbol::new(format!("chimera_unimplemented_{idx}")),
+                    offset: 0,
+                    tls: false,
+                    colocated: false,
+                });
+                let msg = self.b.ins().symbol_value(types::I64, gv);
+                let len = self.iconst(types::I64, text.len() as i64);
+                let call = self.b.ins().call(self.funcs.unimplemented, &[msg, len]);
+                let status = self.b.func.dfg.inst_results(call)[0];
+                self.b.ins().return_(&[status]);
             }
         }
         Ok(())
@@ -935,151 +1168,3 @@ impl<'a> Lower<'a> {
     }
 }
 
-/// Emit an aarch64 Linux ELF relocatable object with `chimera_entry(state: i64, mem: i64) -> i32`.
-pub fn emit_object(program: &Program) -> Result<Vec<u8>, String> {
-    if program.registers.len() > 16 {
-        return Err("cranelift backend: at most 16 guest registers supported".into());
-    }
-    let mut flags = settings::builder();
-    flags
-        .set("opt_level", "speed")
-        .map_err(|e| format!("cranelift backend: settings error: {e}"))?;
-    let isa_builder = isa::lookup_by_name("aarch64-unknown-linux-gnu")
-        .map_err(|e| format!("cranelift backend: isa lookup failed: {e}"))?;
-    let isa = isa_builder
-        .finish(settings::Flags::new(flags))
-        .map_err(|e| format!("cranelift backend: isa finish failed: {e}"))?;
-    let mut module = ObjectModule::new(
-        ObjectBuilder::new(isa, "chimera", default_libcall_names())
-            .map_err(|e| format!("cranelift backend: object builder failed: {e}"))?,
-    );
-    let sig = Signature {
-        params: vec![AbiParam::new(types::I64), AbiParam::new(types::I64)],
-        returns: vec![AbiParam::new(types::I32)],
-        call_conv: module.isa().default_call_conv(),
-    };
-    let func_id = module
-        .declare_function("chimera_entry", Linkage::Export, &sig)
-        .map_err(|e| format!("cranelift backend: declare failed: {e}"))?;
-    let mut ctx = module.make_context();
-    ctx.func.signature = sig;
-    let mut fb_ctx = FunctionBuilderContext::new();
-    {
-        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
-        let entry = b.create_block();
-        b.append_block_params_for_function_params(entry);
-        let fault = b.create_block();
-        let trap = b.create_block();
-        let guest_trap = b.create_block();
-        let mut blocks = BTreeMap::new();
-        for blk in &program.blocks {
-            if blocks.insert(blk.key.clone(), b.create_block()).is_some() {
-                return Err("cranelift backend: duplicate block key".into());
-            }
-        }
-        let mut regs = BTreeMap::new();
-        for (i, r) in program.registers.iter().enumerate() {
-            regs.insert(r.name.clone(), i);
-        }
-        let stack = program.stack.as_ref();
-        let stack_base = stack.map(|s| s.base).unwrap_or(0);
-        let stack_size = stack.map(|s| s.size).unwrap_or(0);
-
-        // Entry: initialize guest state from program initial values. The entry
-        // block must be the first block placed in the function layout.
-        b.switch_to_block(entry);
-        let params = b.block_params(entry).to_vec();
-        let state = params[0];
-        let mem = params[1];
-        let zero64 = b.ins().iconst(types::I64, 0);
-        // registers
-        let mut init_regs: HashMap<&str, (u64, u64)> = HashMap::new();
-        for (name, value, defined) in &program.initial_regs {
-            init_regs.insert(name.as_str(), (*value, *defined));
-        }
-        for (i, r) in program.registers.iter().enumerate() {
-            let (value, defined) = init_regs.get(r.name.as_str()).copied().unwrap_or((0, 0));
-            let m = mask(r.width);
-            let v = b.ins().iconst(types::I64, (value & m) as i64);
-            let d = b.ins().iconst(types::I64, (defined & m) as i64);
-            b.ins()
-                .store(MemFlags::new(), v, state, REG_OFF + (i as i32) * 8);
-            b.ins()
-                .store(MemFlags::new(), d, state, REG_DEF_OFF + (i as i32) * 8);
-        }
-        // flags
-        let mut init_flags: HashMap<&str, Option<bool>> = HashMap::new();
-        for (name, value) in &program.initial_flags {
-            init_flags.insert(name.as_str(), *value);
-        }
-        for (i, name) in FLAG_NAMES.iter().enumerate() {
-            let off = FLAG_OFF + (i as i32) * 8;
-            match init_flags.get(name).copied().flatten() {
-                Some(v) => {
-                    let vv = b.ins().iconst(types::I64, i64::from(v));
-                    let one = b.ins().iconst(types::I64, 1);
-                    b.ins().store(MemFlags::new(), vv, state, off);
-                    b.ins().store(MemFlags::new(), one, state, off + 48);
-                }
-                None => {
-                    b.ins().store(MemFlags::new(), zero64, state, off);
-                    b.ins().store(MemFlags::new(), zero64, state, off + 48);
-                }
-            }
-        }
-        // shadow stack count and vector registers (zeroed)
-        b.ins()
-            .store(MemFlags::new(), zero64, state, SHADOW_COUNT_OFF);
-        for i in 0..16 {
-            let off = VREG_OFF + i * 16;
-            b.ins().store(MemFlags::new(), zero64, state, off);
-            b.ins().store(MemFlags::new(), zero64, state, off + 8);
-        }
-        let entry_block = *blocks
-            .get(&program.entry)
-            .ok_or("cranelift backend: entry block missing")?;
-        b.ins().jump(entry_block, &[]);
-
-        // Fault / trap return blocks.
-        for (blk, status) in [(fault, 125i64), (trap, 124), (guest_trap, 125)] {
-            b.switch_to_block(blk);
-            let s = b.ins().iconst(types::I32, status);
-            b.ins().return_(&[s]);
-        }
-
-        // Build every program block. Constants needed across blocks are created inside each block.
-        for blk in &program.blocks {
-            let cblk = *blocks
-                .get(&blk.key)
-                .ok_or("cranelift backend: block missing")?;
-            b.switch_to_block(cblk);
-            let c_base = b.ins().iconst(types::I64, stack_base as i64);
-            let mut lower = Lower {
-                b,
-                blocks: blocks.clone(),
-                vals: HashMap::new(),
-                fault,
-                trap,
-                guest_trap,
-                regs: regs.clone(),
-                state,
-                mem,
-                c_stack_base: c_base,
-                stack_size: stack_size as i64,
-            };
-            lower.emit_effects(&blk.effects)?;
-            lower.emit_terminator(&blk.terminator)?;
-            b = lower.b;
-        }
-        b.seal_all_blocks();
-        b.finalize();
-    }
-    module
-        .define_function(func_id, &mut ctx)
-        .map_err(|e| format!("cranelift backend: define_function failed: {e:?}"))?;
-    module.clear_context(&mut ctx);
-    let product = module.finish();
-    product
-        .emit()
-        .map_err(|e| format!("cranelift backend: object emit failed: {e}"))
-}

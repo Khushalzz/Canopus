@@ -1,9 +1,10 @@
 //! Pure-Rust CFG and block-local SSA lifter emitting `chimera_ir::Program`.
 
 use crate::loader::LoadedImage;
-use crate::x86_decode::{decode_one, Cond, MemAddr, Op, Reg64};
-use chimera_ir::ir::{VRegDecl, VValue};
-use chimera_ir::{Atom, Block, Effect, Key, Program, RegDecl, Stack, Terminator, Ty, Value};
+use crate::lower::{all_vreg_decls, lower, BlockBuilder, Flow, LowerCtx, RegOp};
+use crate::x86_decode::Reg64;
+use chimera_ir::{Block, Key, Program, RegDecl, Stack, Terminator};
+use iced_x86::{Decoder, DecoderOptions};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
@@ -92,18 +93,6 @@ const ALL_GPRS: [Reg64; 16] = [
     Reg64::R15,
 ];
 
-fn xmm_name(idx: u8) -> String {
-    format!("xmm{}", idx & 15)
-}
-
-fn all_vreg_decls() -> Vec<VRegDecl> {
-    (0..16)
-        .map(|i| VRegDecl {
-            name: format!("xmm{i}"),
-        })
-        .collect()
-}
-
 /// Scan read-only non-executable segments for aligned 64-bit pointers into executable code.
 pub fn discover_rodata_jump_targets(image: &LoadedImage, max_targets: usize) -> Vec<u64> {
     let mut out = BTreeSet::new();
@@ -135,316 +124,6 @@ fn all_reg_decls() -> Vec<RegDecl> {
         .collect()
 }
 
-struct BlockBuilder {
-    next_id: u16,
-    next_vid: u16,
-    effects: Vec<Effect>,
-}
-
-impl BlockBuilder {
-    fn new() -> Self {
-        Self {
-            next_id: 0,
-            next_vid: 0,
-            effects: Vec::new(),
-        }
-    }
-
-    fn fresh(&mut self, ty: Ty) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        Value { id, ty }
-    }
-
-    fn vfresh(&mut self) -> VValue {
-        let id = self.next_vid;
-        self.next_vid += 1;
-        VValue { id }
-    }
-
-    fn vread_reg(&mut self, idx: u8) -> VValue {
-        let out = self.vfresh();
-        self.effects.push(Effect::VReadReg {
-            out,
-            reg: xmm_name(idx),
-        });
-        out
-    }
-
-    fn vwrite_reg(&mut self, idx: u8, src: VValue) {
-        self.effects.push(Effect::VWriteReg {
-            reg: xmm_name(idx),
-            src: Some(src),
-        });
-    }
-
-    fn atom(v: Value) -> Atom {
-        Atom::Value { id: v.id, ty: v.ty }
-    }
-
-    fn read_reg(&mut self, reg: Reg64, width: u8) -> Atom {
-        let out = self.fresh(Ty::Bits(width));
-        self.effects.push(Effect::ReadReg {
-            out,
-            reg: reg.ir_name().to_string(),
-            lsb: 0,
-        });
-        Self::atom(out)
-    }
-
-    fn write_reg(&mut self, reg: Reg64, src: Atom, width: u8) {
-        let policy = if width == 32 {
-            "zero_extend"
-        } else {
-            "replace"
-        };
-        self.effects.push(Effect::WriteReg {
-            reg: reg.ir_name().to_string(),
-            src,
-            policy: policy.to_string(),
-            lsb: 0,
-        });
-    }
-
-    fn emit_addr(&mut self, mem: MemAddr, next_pc: u64) -> Atom {
-        match mem {
-            MemAddr::RipRel(disp) => Atom::int((next_pc as i64).wrapping_add(disp) as u64, 64),
-            MemAddr::SibDisp { base, index, disp } => {
-                let mut acc: Option<Atom> = base.map(|b| self.read_reg(b, 64));
-                if let Some((idx_reg, scale)) = index {
-                    let iv = self.read_reg(idx_reg, 64);
-                    let scaled = if scale == 1 {
-                        iv
-                    } else {
-                        let shift = scale.trailing_zeros() as u64;
-                        let out = self.fresh(Ty::Bits(64));
-                        self.effects.push(Effect::Alu {
-                            out,
-                            alu: "shl".into(),
-                            lhs: iv,
-                            rhs: Atom::int(shift, 64),
-                            flags: vec![],
-                        });
-                        Self::atom(out)
-                    };
-                    acc = Some(match acc {
-                        None => scaled,
-                        Some(prev) => {
-                            let out = self.fresh(Ty::Bits(64));
-                            self.effects.push(Effect::Alu {
-                                out,
-                                alu: "add".into(),
-                                lhs: prev,
-                                rhs: scaled,
-                                flags: vec![],
-                            });
-                            Self::atom(out)
-                        }
-                    });
-                }
-                match acc {
-                    None => Atom::int(disp as u64, 64),
-                    Some(prev) if disp == 0 => prev,
-                    Some(prev) => {
-                        let out = self.fresh(Ty::Bits(64));
-                        let (alu, mag) = if disp < 0 {
-                            ("sub", disp.unsigned_abs())
-                        } else {
-                            ("add", disp as u64)
-                        };
-                        self.effects.push(Effect::Alu {
-                            out,
-                            alu: alu.into(),
-                            lhs: prev,
-                            rhs: Atom::int(mag, 64),
-                            flags: vec![],
-                        });
-                        Self::atom(out)
-                    }
-                }
-            }
-            MemAddr::BaseDisp { base, disp } => {
-                let b = self.read_reg(base, 64);
-                if disp == 0 {
-                    b
-                } else {
-                    let out = self.fresh(Ty::Bits(64));
-                    let (alu, mag) = if disp < 0 {
-                        ("sub", disp.unsigned_abs())
-                    } else {
-                        ("add", disp as u64)
-                    };
-                    self.effects.push(Effect::Alu {
-                        out,
-                        alu: alu.into(),
-                        lhs: b,
-                        rhs: Atom::int(mag, 64),
-                        flags: vec![],
-                    });
-                    Self::atom(out)
-                }
-            }
-        }
-    }
-
-    fn emit_alu_with_flags(&mut self, alu: &str, lhs: Atom, rhs: Atom, width: u8) -> Atom {
-        let out = self.fresh(Ty::Bits(width));
-        let zf = self.fresh(Ty::Bool);
-        let sf = self.fresh(Ty::Bool);
-        let mut flags = vec![("zero".to_string(), zf), ("sign".to_string(), sf)];
-        let cf_of = if matches!(alu, "add" | "sub") {
-            let cf_name = if alu == "sub" { "borrow" } else { "carry" };
-            let cf = self.fresh(Ty::Bool);
-            let of = self.fresh(Ty::Bool);
-            flags.push((cf_name.to_string(), cf));
-            flags.push(("overflow".to_string(), of));
-            Some((cf, of))
-        } else {
-            None
-        };
-        self.effects.push(Effect::Alu {
-            out,
-            alu: alu.to_string(),
-            lhs,
-            rhs,
-            flags,
-        });
-        self.effects.push(Effect::WriteFlag {
-            name: "ZF".into(),
-            src: Some(Self::atom(zf)),
-        });
-        self.effects.push(Effect::WriteFlag {
-            name: "SF".into(),
-            src: Some(Self::atom(sf)),
-        });
-        if let Some((cf, of)) = cf_of {
-            self.effects.push(Effect::WriteFlag {
-                name: "CF".into(),
-                src: Some(Self::atom(cf)),
-            });
-            self.effects.push(Effect::WriteFlag {
-                name: "OF".into(),
-                src: Some(Self::atom(of)),
-            });
-        } else {
-            self.effects.push(Effect::WriteFlag {
-                name: "CF".into(),
-                src: Some(Atom::bool(false)),
-            });
-            self.effects.push(Effect::WriteFlag {
-                name: "OF".into(),
-                src: Some(Atom::bool(false)),
-            });
-        }
-        Self::atom(out)
-    }
-
-    fn read_flag(&mut self, name: &str) -> Atom {
-        let out = self.fresh(Ty::Bool);
-        self.effects.push(Effect::ReadFlag {
-            out,
-            name: name.into(),
-        });
-        Self::atom(out)
-    }
-
-    fn bool_not(&mut self, src: Atom) -> Atom {
-        let out = self.fresh(Ty::Bool);
-        self.effects.push(Effect::BoolNot { out, src });
-        Self::atom(out)
-    }
-
-    fn bool_or(&mut self, a: Atom, b: Atom) -> Atom {
-        let out = self.fresh(Ty::Bool);
-        self.effects.push(Effect::Select {
-            out,
-            cond: a,
-            yes: Atom::bool(true),
-            no: b,
-        });
-        Self::atom(out)
-    }
-
-    fn bool_xor(&mut self, a: Atom, b: Atom) -> Atom {
-        let not_b = self.bool_not(b.clone());
-        let out = self.fresh(Ty::Bool);
-        self.effects.push(Effect::Select {
-            out,
-            cond: a,
-            yes: not_b,
-            no: b,
-        });
-        Self::atom(out)
-    }
-
-    fn emit_cond(&mut self, cond: Cond) -> Atom {
-        match cond {
-            Cond::O => self.read_flag("OF"),
-            Cond::No => {
-                let f = self.read_flag("OF");
-                self.bool_not(f)
-            }
-            Cond::B => self.read_flag("CF"),
-            Cond::Ae => {
-                let f = self.read_flag("CF");
-                self.bool_not(f)
-            }
-            Cond::E => self.read_flag("ZF"),
-            Cond::Ne => {
-                let f = self.read_flag("ZF");
-                self.bool_not(f)
-            }
-            Cond::Be => {
-                let cf = self.read_flag("CF");
-                let zf = self.read_flag("ZF");
-                self.bool_or(cf, zf)
-            }
-            Cond::A => {
-                let cf = self.read_flag("CF");
-                let zf = self.read_flag("ZF");
-                let be = self.bool_or(cf, zf);
-                self.bool_not(be)
-            }
-            Cond::S => self.read_flag("SF"),
-            Cond::Ns => {
-                let f = self.read_flag("SF");
-                self.bool_not(f)
-            }
-            Cond::P => self.read_flag("PF"),
-            Cond::Np => {
-                let f = self.read_flag("PF");
-                self.bool_not(f)
-            }
-            Cond::L => {
-                let sf = self.read_flag("SF");
-                let of = self.read_flag("OF");
-                self.bool_xor(sf, of)
-            }
-            Cond::Ge => {
-                let sf = self.read_flag("SF");
-                let of = self.read_flag("OF");
-                let l = self.bool_xor(sf, of);
-                self.bool_not(l)
-            }
-            Cond::Le => {
-                let zf = self.read_flag("ZF");
-                let sf = self.read_flag("SF");
-                let of = self.read_flag("OF");
-                let l = self.bool_xor(sf, of);
-                self.bool_or(zf, l)
-            }
-            Cond::G => {
-                let zf = self.read_flag("ZF");
-                let sf = self.read_flag("SF");
-                let of = self.read_flag("OF");
-                let l = self.bool_xor(sf, of);
-                let le = self.bool_or(zf, l);
-                self.bool_not(le)
-            }
-        }
-    }
-}
-
 /// Lift a loaded x86-64 ELF64 or PE32+ image into a verified `chimera_ir::Program`.
 pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, LiftError> {
     let entry_key = Key {
@@ -468,321 +147,42 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
         dispatch_table.register(key.pc, key.clone());
         let mut pc = key.pc;
         let mut bb = BlockBuilder::new();
+        let ctx = LowerCtx { cfg, image };
         let terminator = loop {
             let bytes = image
                 .read_bytes(pc, 15)
                 .ok_or(LiftError::UnmappedCode(pc))?;
-            let insn = decode_one(pc, bytes).ok_or(LiftError::UnmappedCode(pc))?;
-            let next_pc = pc + insn.len as u64;
-            match insn.op {
-                Op::Nop => {
-                    pc = next_pc;
-                }
-                Op::MovRegImm { dst, imm, width } => {
-                    bb.write_reg(dst, Atom::int(imm, width), width);
-                    pc = next_pc;
-                }
-                Op::MovRegReg { dst, src, width } => {
-                    let v = bb.read_reg(src, width);
-                    bb.write_reg(dst, v, width);
-                    pc = next_pc;
-                }
-                Op::MovRegMem { dst, mem, width } => {
-                    let addr = bb.emit_addr(mem, next_pc);
-                    let out = bb.fresh(Ty::Bits(width));
-                    bb.effects.push(Effect::Load { out, addr });
-                    bb.write_reg(dst, BlockBuilder::atom(out), width);
-                    pc = next_pc;
-                }
-                Op::MovMemReg { mem, src, width } => {
-                    let addr = bb.emit_addr(mem, next_pc);
-                    let val = bb.read_reg(src, width);
-                    bb.effects.push(Effect::Store { addr, src: val });
-                    pc = next_pc;
-                }
-                Op::Lea { dst, mem } => {
-                    let addr = bb.emit_addr(mem, next_pc);
-                    bb.write_reg(dst, addr, 64);
-                    pc = next_pc;
-                }
-                Op::AluRegReg {
-                    alu,
-                    dst,
-                    src,
-                    width,
-                } => {
-                    let l = bb.read_reg(dst, width);
-                    let r = bb.read_reg(src, width);
-                    let res = bb.emit_alu_with_flags(alu, l, r, width);
-                    bb.write_reg(dst, res, width);
-                    pc = next_pc;
-                }
-                Op::AluRegImm {
-                    alu,
-                    dst,
-                    imm,
-                    width,
-                } => {
-                    let l = bb.read_reg(dst, width);
-                    let mask = if width == 32 {
-                        0xFFFF_FFFFu64
-                    } else {
-                        u64::MAX
-                    };
-                    let r = Atom::int((imm as u64) & mask, width);
-                    let res = bb.emit_alu_with_flags(alu, l, r, width);
-                    bb.write_reg(dst, res, width);
-                    pc = next_pc;
-                }
-                Op::ShiftRegImm {
-                    alu,
-                    dst,
-                    imm,
-                    width,
-                } => {
-                    let l = bb.read_reg(dst, width);
-                    let out = bb.fresh(Ty::Bits(width));
-                    bb.effects.push(Effect::Alu {
-                        out,
-                        alu: alu.to_string(),
-                        lhs: l,
-                        rhs: Atom::int(imm as u64, width),
-                        flags: vec![],
-                    });
-                    bb.write_reg(dst, BlockBuilder::atom(out), width);
-                    pc = next_pc;
-                }
-                Op::CmpRegReg { lhs, rhs, width } => {
-                    let l = bb.read_reg(lhs, width);
-                    let r = bb.read_reg(rhs, width);
-                    let _ = bb.emit_alu_with_flags("sub", l, r, width);
-                    pc = next_pc;
-                }
-                Op::CmpRegImm { lhs, imm, width } => {
-                    let l = bb.read_reg(lhs, width);
-                    let mask = if width == 32 {
-                        0xFFFF_FFFFu64
-                    } else {
-                        u64::MAX
-                    };
-                    let r = Atom::int((imm as u64) & mask, width);
-                    let _ = bb.emit_alu_with_flags("sub", l, r, width);
-                    pc = next_pc;
-                }
-                Op::TestRegReg { lhs, rhs, width } => {
-                    let l = bb.read_reg(lhs, width);
-                    let r = bb.read_reg(rhs, width);
-                    let _ = bb.emit_alu_with_flags("and", l, r, width);
-                    pc = next_pc;
-                }
-                Op::Push(reg) => {
-                    let v = bb.read_reg(reg, 64);
-                    bb.effects.push(Effect::Push64 {
-                        stack_reg: "rsp".into(),
-                        src: v,
-                    });
-                    pc = next_pc;
-                }
-                Op::Pop(reg) => {
-                    let out = bb.fresh(Ty::Bits(64));
-                    bb.effects.push(Effect::Pop64 {
-                        out,
-                        stack_reg: "rsp".into(),
-                    });
-                    bb.write_reg(reg, BlockBuilder::atom(out), 64);
-                    pc = next_pc;
-                }
-                Op::MovsdRegReg { dst, src } => {
-                    let dv = bb.vread_reg(dst);
-                    let sv = bb.vread_reg(src);
-                    let out = bb.vfresh();
-                    bb.effects.push(Effect::VMovSD {
-                        out,
-                        dst: dv,
-                        src: sv,
-                    });
-                    bb.vwrite_reg(dst, out);
-                    pc = next_pc;
-                }
-                Op::MovsdRegMem { dst, mem } => {
-                    let addr = bb.emit_addr(mem, next_pc);
-                    let out = bb.vfresh();
-                    bb.effects.push(Effect::VLoadQ { out, addr });
-                    bb.vwrite_reg(dst, out);
-                    pc = next_pc;
-                }
-                Op::MovsdMemReg { mem, src } => {
-                    let addr = bb.emit_addr(mem, next_pc);
-                    let sv = bb.vread_reg(src);
-                    bb.effects.push(Effect::VStoreQ { addr, src: sv });
-                    pc = next_pc;
-                }
-                Op::F64BinRegReg { fop, dst, src } => {
-                    let lv = bb.vread_reg(dst);
-                    let rv = bb.vread_reg(src);
-                    let out = bb.vfresh();
-                    bb.effects.push(Effect::VF64Bin {
-                        out,
-                        fop: fop.into(),
-                        lhs: lv,
-                        rhs: rv,
-                    });
-                    bb.vwrite_reg(dst, out);
-                    pc = next_pc;
-                }
-                Op::SqrtsdRegReg { dst, src } => {
-                    let dv = bb.vread_reg(dst);
-                    let sv = bb.vread_reg(src);
-                    let out = bb.vfresh();
-                    bb.effects.push(Effect::VF64Sqrt {
-                        out,
-                        dst: dv,
-                        src: sv,
-                    });
-                    bb.vwrite_reg(dst, out);
-                    pc = next_pc;
-                }
-                Op::UcomisdRegReg { lhs, rhs } => {
-                    let lv = bb.vread_reg(lhs);
-                    let rv = bb.vread_reg(rhs);
-                    let zf = bb.fresh(Ty::Bool);
-                    let pf = bb.fresh(Ty::Bool);
-                    let cf = bb.fresh(Ty::Bool);
-                    bb.effects.push(Effect::VF64Cmp {
-                        zf,
-                        pf,
-                        cf,
-                        lhs: lv,
-                        rhs: rv,
-                    });
-                    bb.effects.push(Effect::WriteFlag {
-                        name: "ZF".into(),
-                        src: Some(BlockBuilder::atom(zf)),
-                    });
-                    bb.effects.push(Effect::WriteFlag {
-                        name: "PF".into(),
-                        src: Some(BlockBuilder::atom(pf)),
-                    });
-                    bb.effects.push(Effect::WriteFlag {
-                        name: "CF".into(),
-                        src: Some(BlockBuilder::atom(cf)),
-                    });
-                    bb.effects.push(Effect::WriteFlag {
-                        name: "OF".into(),
-                        src: Some(Atom::bool(false)),
-                    });
-                    bb.effects.push(Effect::WriteFlag {
-                        name: "SF".into(),
-                        src: Some(Atom::bool(false)),
-                    });
-                    bb.effects.push(Effect::WriteFlag {
-                        name: "AF".into(),
-                        src: Some(Atom::bool(false)),
-                    });
-                    pc = next_pc;
-                }
-                Op::Cvtsi2sdRegReg { dst, src, width } => {
-                    let dv = bb.vread_reg(dst);
-                    let iv = bb.read_reg(src, width);
-                    let out = bb.vfresh();
-                    bb.effects.push(Effect::VF64FromInt {
-                        out,
-                        dst: dv,
-                        src: iv,
-                    });
-                    bb.vwrite_reg(dst, out);
-                    pc = next_pc;
-                }
-                Op::Cvttsd2siRegReg { dst, src, width } => {
-                    let sv = bb.vread_reg(src);
-                    let out = bb.fresh(Ty::Bits(width));
-                    bb.effects.push(Effect::VF64ToInt {
-                        out,
-                        src: sv,
-                        trunc: true,
-                    });
-                    bb.write_reg(dst, BlockBuilder::atom(out), width);
-                    pc = next_pc;
-                }
-                Op::XorpdRegReg { dst, src } => {
-                    let lv = bb.vread_reg(dst);
-                    let rv = bb.vread_reg(src);
-                    let out = bb.vfresh();
-                    bb.effects.push(Effect::VXor {
-                        out,
-                        lhs: lv,
-                        rhs: rv,
-                    });
-                    bb.vwrite_reg(dst, out);
-                    pc = next_pc;
-                }
-                Op::MovapdRegReg { dst, src } => {
-                    let sv = bb.vread_reg(src);
-                    bb.vwrite_reg(dst, sv);
-                    pc = next_pc;
-                }
-                Op::MovqXmmReg { dst, src, width } => {
-                    let iv = bb.read_reg(src, width);
-                    let out = bb.vfresh();
-                    bb.effects.push(Effect::VMovD { out, src: iv });
-                    bb.vwrite_reg(dst, out);
-                    pc = next_pc;
-                }
-                Op::MovqRegXmm { dst, src, width } => {
-                    let sv = bb.vread_reg(src);
-                    let out = bb.fresh(Ty::Bits(width));
-                    bb.effects.push(Effect::VExtractD { out, src: sv });
-                    bb.write_reg(dst, BlockBuilder::atom(out), width);
-                    pc = next_pc;
-                }
-                Op::X87Arith { .. } => {
-                    // The standalone F80 arithmetic exists, but architectural x87
-                    // stack, control-word and exception semantics are not lowered.
-                    return Err(LiftError::UnsupportedOpcode {
-                        pc,
-                        bytes: bytes[..insn.len].to_vec(),
-                    });
-                }
-                Op::CallRipMem(disp) => {
-                    let slot_va = (next_pc as i64).wrapping_add(disp) as u64;
-                    let bound = image.imports.iter().find(|i| i.iat_va == slot_va);
-                    if let Some(imp) = bound {
-                        match imp.symbol.as_str() {
-                            "ExitProcess" => {
-                                let status = bb.read_reg(Reg64::Rcx, 64);
-                                break Terminator::Exit { status };
-                            }
-                            _ if cfg.allow_unimplemented_traps => {
-                                unimplemented_pcs.push(pc);
-                                break Terminator::UnimplementedTrap {
-                                    kind: "win32_import".into(),
-                                    pc,
-                                    text: format!("{}!{}", imp.dll, imp.symbol),
-                                };
-                            }
-                            _ => {
-                                return Err(LiftError::UnsupportedOpcode {
-                                    pc,
-                                    bytes: bytes[..insn.len].to_vec(),
-                                });
-                            }
-                        }
-                    } else if cfg.allow_unimplemented_traps {
+            let mut decoder = Decoder::with_ip(64, bytes, pc, DecoderOptions::NONE);
+            if !decoder.can_decode() {
+                return Err(LiftError::UnmappedCode(pc));
+            }
+            let insn = decoder.decode();
+            if insn.is_invalid() {
+                return Err(LiftError::UnmappedCode(pc));
+            }
+            let next_pc = pc + insn.len() as u64;
+            let flow = match lower(&mut bb, &insn, next_pc, &ctx) {
+                Ok(flow) => flow,
+                Err(err) => {
+                    if cfg.allow_unimplemented_traps {
                         unimplemented_pcs.push(pc);
                         break Terminator::UnimplementedTrap {
-                            kind: "indirect_rip_call".into(),
+                            kind: err.kind.to_string(),
                             pc,
-                            text: format!("call [0x{slot_va:x}]"),
+                            text: err.text.clone(),
                         };
-                    } else {
-                        return Err(LiftError::UnsupportedOpcode {
-                            pc,
-                            bytes: bytes[..insn.len].to_vec(),
-                        });
                     }
+                    return Err(LiftError::UnsupportedOpcode {
+                        pc,
+                        bytes: bytes[..insn.len()].to_vec(),
+                    });
                 }
-                Op::JmpRel(rel) => {
-                    let target_pc = (next_pc as i64).wrapping_add(rel) as u64;
+            };
+            match flow {
+                Flow::Fallthrough => {
+                    pc = next_pc;
+                }
+                Flow::Goto(target_pc) => {
                     let target = Key {
                         pc: target_pc,
                         context: key.context.clone(),
@@ -792,15 +192,13 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                     }
                     break Terminator::Goto { target };
                 }
-                Op::JccRel { cond, rel } => {
-                    let c = bb.emit_cond(cond);
-                    let yes_pc = (next_pc as i64).wrapping_add(rel) as u64;
+                Flow::Branch { cond, yes, no } => {
                     let yes = Key {
-                        pc: yes_pc,
+                        pc: yes,
                         context: key.context.clone(),
                     };
                     let no = Key {
-                        pc: next_pc,
+                        pc: no,
                         context: key.context.clone(),
                     };
                     if visited.insert(yes.clone()) {
@@ -809,17 +207,19 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                     if visited.insert(no.clone()) {
                         queue.push_back(no.clone());
                     }
-                    break Terminator::Branch { cond: c, yes, no };
+                    break Terminator::Branch { cond, yes, no };
                 }
-                Op::CallRel(rel) => {
-                    let target_pc = (next_pc as i64).wrapping_add(rel) as u64;
+                Flow::Call {
+                    target: target_pc,
+                    return_pc,
+                } => {
                     if cfg.dynamic_calls {
                         let target = Key {
                             pc: target_pc,
                             context: Vec::new(),
                         };
                         let cont = Key {
-                            pc: next_pc,
+                            pc: return_pc,
                             context: Vec::new(),
                         };
                         dynamic_continuations.insert(cont.clone());
@@ -836,13 +236,13 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                         };
                     }
                     let mut callee_ctx = key.context.clone();
-                    callee_ctx.push(next_pc);
+                    callee_ctx.push(return_pc);
                     let target = Key {
                         pc: target_pc,
                         context: callee_ctx,
                     };
                     let cont = Key {
-                        pc: next_pc,
+                        pc: return_pc,
                         context: key.context.clone(),
                     };
                     if visited.insert(target.clone()) {
@@ -853,11 +253,11 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                     }
                     break Terminator::Call {
                         target,
-                        return_pc: next_pc,
+                        return_pc,
                         stack_reg: "rsp".into(),
                     };
                 }
-                Op::Ret => {
+                Flow::Ret => {
                     if cfg.dynamic_calls && !dynamic_continuations.is_empty() {
                         break Terminator::DynamicRet {
                             allowed: Vec::new(),
@@ -880,41 +280,37 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                             stack_reg: "rsp".into(),
                         };
                     } else {
-                        let status = bb.read_reg(Reg64::Rax, 64);
+                        let status = bb.read_gpr(RegOp {
+                            base: Reg64::Rax,
+                            width: 64,
+                            lsb: 0,
+                        });
                         break Terminator::Exit { status };
                     }
                 }
-                Op::Syscall => {
-                    let status = bb.read_reg(Reg64::Rdi, 64);
+                Flow::Exit { status } => {
                     break Terminator::Exit { status };
                 }
-                Op::Hlt => {
+                Flow::Syscall(sc) => {
+                    let next = Key {
+                        pc: next_pc,
+                        context: key.context.clone(),
+                    };
+                    if visited.insert(next.clone()) {
+                        queue.push_back(next.clone());
+                    }
+                    break Terminator::Syscall {
+                        service: sc.service.to_string(),
+                        args: sc.args,
+                        result_reg: "rax".into(),
+                        next,
+                        set_regs: sc.set_regs,
+                        undef_regs: sc.undef_regs,
+                        undef_flags: sc.undef_flags,
+                    };
+                }
+                Flow::GuestTrap => {
                     break Terminator::GuestTrap;
-                }
-                Op::CallReg(reg) => {
-                    if cfg.allow_unimplemented_traps {
-                        unimplemented_pcs.push(pc);
-                        break Terminator::UnimplementedTrap {
-                            kind: "indirect_call".into(),
-                            pc,
-                            text: format!("call {}", reg.ir_name()),
-                        };
-                    }
-                    return Err(LiftError::UnsupportedOpcode {
-                        pc,
-                        bytes: bytes[..insn.len].to_vec(),
-                    });
-                }
-                Op::Unknown(raw) => {
-                    if cfg.allow_unimplemented_traps {
-                        unimplemented_pcs.push(pc);
-                        break Terminator::UnimplementedTrap {
-                            kind: "opcode".into(),
-                            pc,
-                            text: format!("{raw:02x?}"),
-                        };
-                    }
-                    return Err(LiftError::UnsupportedOpcode { pc, bytes: raw });
                 }
             }
         };

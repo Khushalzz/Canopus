@@ -225,3 +225,136 @@ fn lifts_dynamic_calls_and_resolves_lua_pe_imports_when_present() {
         );
     }
 }
+
+#[test]
+fn lifts_linux_write_and_exit_services() {
+    // mov eax, 1; mov edi, 1; lea rsi, [rip+0x10]; mov edx, 5; syscall;
+    // mov eax, 60; xor edi, edi; syscall; "hello"
+    let mut code: Vec<u8> = vec![
+        0xB8, 1, 0, 0, 0, // mov eax, 1 (write)
+        0xBF, 1, 0, 0, 0, // mov edi, 1 (stdout)
+        0x48, 0x8D, 0x35, 0x10, 0x00, 0x00, 0x00, // lea rsi, [rip+0x10]
+        0xBA, 5, 0, 0, 0, // mov edx, 5
+        0x0F, 0x05, // syscall
+        0xB8, 60, 0, 0, 0, // mov eax, 60 (exit)
+        0x31, 0xFF, // xor edi, edi
+        0x0F, 0x05, // syscall
+    ];
+    code.extend_from_slice(b"hello");
+    let img = synthetic_image(0x40_1000, code);
+    let lifted = lift_image(&img, &LiftConfig::default()).expect("lift write/exit services");
+    assert!(lifted.program.blocks.iter().any(|b| matches!(
+        &b.terminator,
+        chimera_ir::Terminator::Syscall { service, .. } if service == "write"
+    )));
+    let outcome = evaluate(&lifted.program, &EvalOptions::default()).expect("eval write/exit");
+    assert_eq!(outcome.fault, None);
+    assert_eq!(outcome.status, 0);
+    assert_eq!(outcome.stdout, b"hello");
+    let asm = emit_aarch64(&lifted.program, false).expect("emit arm64 write/exit");
+    assert!(asm.contains(".text"));
+}
+
+#[test]
+fn lifts_fs_tls_load_store() {
+    // mov rax, fs:[0x28]; mov fs:[0x30], rax; mov eax, 60; mov edi, 7; syscall
+    let code: Vec<u8> = vec![
+        0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00, // mov rax, fs:[0x28]
+        0x64, 0x48, 0x89, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00, // mov fs:[0x30], rax
+        0xB8, 60, 0, 0, 0, // mov eax, 60
+        0xBF, 7, 0, 0, 0, // mov edi, 7
+        0x0F, 0x05, // syscall
+    ];
+    let img = synthetic_image(0x40_6000, code);
+    let lifted = lift_image(&img, &LiftConfig::default()).expect("lift fs tls");
+    let effects = &lifted.program.blocks[0].effects;
+    assert!(effects
+        .iter()
+        .any(|e| matches!(e, chimera_ir::Effect::FsLoad { disp: 0x28, .. })));
+    assert!(effects
+        .iter()
+        .any(|e| matches!(e, chimera_ir::Effect::FsStore { disp: 0x30, .. })));
+    // The reference IR interpreter does not model virtual TLS, but ARM64 codegen does.
+    let asm = emit_aarch64(&lifted.program, false).expect("emit arm64 fs tls");
+    assert!(asm.contains(".text"));
+
+    // Without linux_runtime, virtual FS accesses are rejected.
+    let strict = LiftConfig {
+        linux_runtime: false,
+        ..LiftConfig::default()
+    };
+    assert!(lift_image(&img, &strict).is_err());
+}
+
+#[test]
+fn lifts_conditional_set_cmov_bsr_and_byte_swap() {
+    // mov eax, 0; mov ecx, 5; cmp ecx, 5; sete al; mov edx, 0; cmp ecx, 4;
+    // cmovg edx, ecx; add eax, edx; bsr ecx, ecx; add eax, ecx; mov edi, eax;
+    // mov eax, 60; syscall  => 1 + 5 + 2 = 8
+    let code: Vec<u8> = vec![
+        0xB8, 0, 0, 0, 0, // mov eax, 0
+        0xB9, 5, 0, 0, 0, // mov ecx, 5
+        0x83, 0xF9, 5, // cmp ecx, 5
+        0x0F, 0x94, 0xC0, // sete al
+        0xBA, 0, 0, 0, 0, // mov edx, 0
+        0x83, 0xF9, 4, // cmp ecx, 4
+        0x0F, 0x4F, 0xD1, // cmovg edx, ecx
+        0x01, 0xD0, // add eax, edx
+        0x0F, 0xBD, 0xC9, // bsr ecx, ecx
+        0x01, 0xC8, // add eax, ecx
+        0x89, 0xC7, // mov edi, eax
+        0xB8, 60, 0, 0, 0, // mov eax, 60
+        0x0F, 0x05, // syscall
+    ];
+    let img = synthetic_image(0x40_7000, code);
+    let lifted = lift_image(&img, &LiftConfig::default()).expect("lift cmov/setcc/bsr");
+    let outcome = evaluate(&lifted.program, &EvalOptions::default()).expect("eval cmov/setcc");
+    assert_eq!(outcome.status, 8);
+
+    // mov eax, 0x12345678; bswap eax; mov ecx, eax; shr ecx, 24; mov edi, ecx;
+    // mov eax, 60; syscall  => 0x78 = 120
+    let code: Vec<u8> = vec![
+        0xB8, 0x78, 0x56, 0x34, 0x12, // mov eax, 0x12345678
+        0x0F, 0xC8, // bswap eax
+        0x89, 0xC1, // mov ecx, eax
+        0xC1, 0xE9, 24, // shr ecx, 24
+        0x89, 0xCF, // mov edi, ecx
+        0xB8, 60, 0, 0, 0, // mov eax, 60
+        0x0F, 0x05, // syscall
+    ];
+    let img = synthetic_image(0x40_8000, code);
+    let lifted = lift_image(&img, &LiftConfig::default()).expect("lift bswap");
+    let outcome = evaluate(&lifted.program, &EvalOptions::default()).expect("eval bswap");
+    assert_eq!(outcome.status, 120);
+}
+
+#[test]
+fn lifts_rotates_and_variable_shift_counts() {
+    // mov eax, 1; rol eax, 4; ror eax, 2; mov edi, eax; mov eax, 60; syscall => 4
+    let code: Vec<u8> = vec![
+        0xB8, 1, 0, 0, 0, // mov eax, 1
+        0xC1, 0xC0, 4, // rol eax, 4
+        0xC1, 0xC8, 2, // ror eax, 2
+        0x89, 0xC7, // mov edi, eax
+        0xB8, 60, 0, 0, 0, // mov eax, 60
+        0x0F, 0x05, // syscall
+    ];
+    let img = synthetic_image(0x40_9000, code);
+    let lifted = lift_image(&img, &LiftConfig::default()).expect("lift rotates");
+    let outcome = evaluate(&lifted.program, &EvalOptions::default()).expect("eval rotates");
+    assert_eq!(outcome.status, 4);
+
+    // mov eax, 3; mov ecx, 2; shl eax, cl; mov edi, eax; mov eax, 60; syscall => 12
+    let code: Vec<u8> = vec![
+        0xB8, 3, 0, 0, 0, // mov eax, 3
+        0xB9, 2, 0, 0, 0, // mov ecx, 2
+        0xD3, 0xE0, // shl eax, cl
+        0x89, 0xC7, // mov edi, eax
+        0xB8, 60, 0, 0, 0, // mov eax, 60
+        0x0F, 0x05, // syscall
+    ];
+    let img = synthetic_image(0x40_A000, code);
+    let lifted = lift_image(&img, &LiftConfig::default()).expect("lift variable shift");
+    let outcome = evaluate(&lifted.program, &EvalOptions::default()).expect("eval variable shift");
+    assert_eq!(outcome.status, 12);
+}

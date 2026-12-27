@@ -12,6 +12,7 @@ description = "Pure-Rust x86-64 ELF64/PE32+ binary loader and SSA lifter into ch
 chimera-abi = { path = "../chimera-abi" }
 chimera-ir = { path = "../chimera-ir" }
 goblin.workspace = true
+iced-x86 = { version = "1.22", default-features = false, features = ["decoder", "instr_info", "std"] }
 thiserror.workspace = true
 
 [dev-dependencies]

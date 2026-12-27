@@ -3,6 +3,7 @@
 
 pub mod lifter;
 pub mod loader;
+mod lower;
 pub mod x86_decode;
 
 pub use lifter::{lift_image, IndirectDispatchTable, LiftConfig, LiftError, LiftResult};

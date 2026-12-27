@@ -15,6 +15,11 @@ const STAR_PATH: &str = "/tmp/star_inspect/SDL2-game-linux/star";
 const STAR_TARBALL: &str = "/home/etamania/canopus-external/sdl2-game/dist/SDL2-game-linux.tar.gz";
 
 fn load_star_bytes() -> (PathBuf, Vec<u8>, Option<PathBuf>) {
+    if let Some(path) = std::env::var_os("CANOPUS_STAR_PATH") {
+        let path = PathBuf::from(path);
+        let bytes = fs::read(&path).expect("read configured star ELF");
+        return (path, bytes, None);
+    }
     let star_path = PathBuf::from(STAR_PATH);
     if star_path.exists() {
         let bytes = fs::read(&star_path).expect("read star ELF");
@@ -55,11 +60,21 @@ fn temp_test_dir(prefix: &str) -> PathBuf {
     dir
 }
 
+fn command_ok(name: &str, arg: &str) -> bool {
+    Command::new(name)
+        .arg(arg)
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
 fn find_x86_64_cc() -> Option<(String, Vec<&'static str>)> {
-    if Command::new("gcc").arg("--version").output().is_ok() {
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) && command_ok("gcc", "--version") {
         return Some(("gcc".to_string(), vec![]));
     }
-    if Command::new("zig").arg("version").output().is_ok() {
+    if cfg!(target_os = "linux") && command_ok("x86_64-linux-gnu-gcc", "--version") {
+        return Some(("x86_64-linux-gnu-gcc".to_string(), vec![]));
+    }
+    if command_ok("zig", "version") {
         return Some(("zig".to_string(), vec!["cc", "-target", "x86_64-linux-gnu"]));
     }
     None

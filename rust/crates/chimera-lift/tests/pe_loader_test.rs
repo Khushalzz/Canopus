@@ -27,9 +27,16 @@ fn scratch_dir(label: &str) -> PathBuf {
 }
 
 fn find_zig() -> Option<String> {
-    if let Ok(out) = Command::new("zig").arg("version").output() {
-        if out.status.success() {
-            return Some("zig".to_string());
+    let name = if cfg!(windows) { "zig.exe" } else { "zig" };
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        let candidate = dir.join(name);
+        if candidate.is_file()
+            && Command::new(&candidate)
+                .arg("version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+        {
+            return Some(candidate.to_string_lossy().into_owned());
         }
     }
     if let Ok(home) = std::env::var("HOME") {
@@ -42,14 +49,7 @@ fn find_zig() -> Option<String> {
 }
 
 fn find_win_inc(zig: &str) -> Option<PathBuf> {
-    let zig_path = if zig == "zig" {
-        let out = Command::new("which").arg("zig").output().ok()?;
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        PathBuf::from(s)
-    } else {
-        PathBuf::from(zig)
-    };
-    let canon = fs::canonicalize(zig_path).ok()?;
+    let canon = fs::canonicalize(zig).ok()?;
     for parent in canon.ancestors() {
         let cand = parent.join("lib/libc/include/any-windows-any");
         if cand.join("windows.h").exists() {

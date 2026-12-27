@@ -1,6 +1,6 @@
 //! `chimera-abi` — OS ABI adaptation, Win32 DLL thunking, sandboxed Windows
-//! environment, TSO/SEH concurrency primitives (v2.5), and Android graphics/audio
-//! bridge contracts (v3.0).
+//! environment, TEB/PEB/TLS layout builders, TSO/SEH concurrency primitives,
+//! and Android graphics/audio bridge contracts.
 
 #![forbid(unsafe_code)]
 
@@ -15,4 +15,6 @@ pub use media::{
     ShaderTranslator, SpirvModule, SurfaceBridge, SurfaceDescriptor,
 };
 pub use thunk::{ThunkError, ThunkId, ThunkRegistry, ThunkSpec, ThunkTier};
-pub use win_env::{RegValue, VirtualDrive, VirtualRegistry, WinEnvError};
+pub use win_env::{
+    LinuxTlsBlock, RegValue, VirtualDrive, VirtualRegistry, WinEnvError, WindowsTebPeb,
+};

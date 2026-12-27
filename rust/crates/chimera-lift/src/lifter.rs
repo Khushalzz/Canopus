@@ -111,8 +111,9 @@ pub fn discover_rodata_jump_targets(image: &LoadedImage, max_targets: usize) -> 
         if (seg.flags & 1) != 0 || (seg.flags & 2) != 0 || (seg.flags & 4) == 0 {
             continue;
         }
-        for chunk in seg.data.chunks_exact(8) {
-            let ptr = u64::from_le_bytes(chunk.try_into().unwrap());
+        let (chunks, _) = seg.data.as_chunks::<8>();
+        for &bytes in chunks {
+            let ptr = u64::from_le_bytes(bytes);
             if image.is_executable(ptr) {
                 out.insert(ptr);
                 if out.len() >= max_targets {

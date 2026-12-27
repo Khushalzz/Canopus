@@ -1,0 +1,10 @@
+[package]
+name = "chimera-abi"
+version = "0.2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Chimera v2.5/v3.0 OS ABI, Win32 DLL thunk registry, sandboxed path/registry, TSO/SEH, and Android media contracts"
+
+[dependencies]
+thiserror.workspace = true

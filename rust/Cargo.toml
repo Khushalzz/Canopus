@@ -5,6 +5,7 @@ members = [
     "crates/chimera-binary",
     "crates/chimera-ir",
     "crates/chimera-codegen",
+    "crates/chimera-abi",
     "crates/chimera-bindings",
 ]
 

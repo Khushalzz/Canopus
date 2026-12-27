@@ -8,7 +8,7 @@
 
 Recompile existing binaries for architectures they were never built for.
 
-<img alt="v2.0 experimental release candidate" src="https://img.shields.io/badge/v2.0-experimental-E67D48?style=flat-square">
+<img alt="v2.0.0 experimental release" src="https://img.shields.io/badge/v2.0.0-experimental-E67D48?style=flat-square">
 <img alt="Rust 1.88+" src="https://img.shields.io/badge/Rust-1.88%2B-E67D48?style=flat-square&logo=rust">
 <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-383D45?style=flat-square&logo=python">
 <a href="https://github.com/Khushalzz/Chimera/actions/workflows/ci.yml"><img alt="Core CI" src="https://github.com/Khushalzz/Chimera/actions/workflows/ci.yml/badge.svg?branch=develop/v2"></a>
@@ -31,7 +31,7 @@ The verified pipeline combines a Python binary frontend with Rust IR and native 
 | **34/34** | **44/44** | **410/410** | **541 passed per backend** |
 | Native device cases | Linux ARM64 differential cases | v2 lifter | 2 skipped per backend |
 
-Evidence checkpoint: [50c94ee](https://github.com/Khushalzz/Chimera/commit/50c94ee), with [core CI](https://github.com/Khushalzz/Chimera/actions/runs/52085704869) and [Rust workspace CI](https://github.com/Khushalzz/Chimera/actions/runs/52085704879) successful. Local test counts are recorded by the development session; the receipt and run statuses are separate evidence. Release packaging is pending until a tagged release is published.
+Verified translation checkpoint: [50c94ee](https://github.com/Khushalzz/Chimera/commit/50c94ee) on `develop/v2` ([v2.0.0 release](https://github.com/Khushalzz/Chimera/releases/tag/v2.0.0)). Local test counts are recorded by the development session; physical Android receipts and GitHub Actions CI runs are separate evidence.
 
 ## Native Android demonstration
 
@@ -102,10 +102,10 @@ Expected output for the recorded basic case: `HELLO WORLD`. See the [demo guide]
 
 The Python-only install and ABI3 Rust wheels package the CLI, inspector and runtime mesh. Native compilation currently requires the full source checkout, Python lifter, built codegen executable and target linker. Do not assume an inspector wheel alone is a portable compiler distribution.
 
-The last published stable packages are [v1.7.0](https://github.com/Khushalzz/Chimera/releases/tag/v1.7.0). See [releases](https://github.com/Khushalzz/Chimera/releases) for newer verified artifacts when published.
+Stable v1.7 packages remain archived at [v1.7.0](https://github.com/Khushalzz/Chimera/releases/tag/v1.7.0) (`main` stays at `10ba1dc`); experimental `2.0.0` wheels, the Python-only distribution, and the verified `sbase tr` Android bundle are published at [v2.0.0](https://github.com/Khushalzz/Chimera/releases/tag/v2.0.0).
 
 ```bash
-python -m pip install "git+https://github.com/Khushalzz/Chimera.git@v1.7.0"
+python -m pip install "git+https://github.com/Khushalzz/Chimera.git@v2.0.0"
 chimera --version
 chimera inspect /bin/ls
 ```

@@ -65,6 +65,7 @@ class Facts:
     # store. Never use them for constant folding, syscall admission or aliases.
     stack_history:tuple[tuple[int,tuple[int,...]],...]=()
     runtime_targets:tuple[tuple[str,tuple[int,...]],...]=()
+    maybe_defined:frozenset[str]=frozenset()
     def mmap_result(self,name):
         return self.track_constants and name in self.defined and name in self.mmap_results
     def stack_alias(self,name):
@@ -113,6 +114,8 @@ class Facts:
     def known(self,r):return MASK if r in self.defined else dict(self.partial).get(r,0)
     def has(self,r,w=64,lsb=0):
         m=ir.mask(w)<<lsb;return (self.known(r)&m)==m
+    def may_have(self,r):
+        return r in self.defined or r in self.maybe_defined
     def with_flags(self,flags,values=()):
         known=frozenset(flags);values=dict(values)
         tracked=tuple((name,values[name]) for name in ir.FLAGS if self.track_constants and name in known and type(values.get(name)) is bool)
@@ -150,7 +153,8 @@ class Facts:
         hints=bounded_union(bounded_union(self.runtime_targets,self.candidates),
                             bounded_union(other.runtime_targets,other.candidates)) if track else ()
         hints=tuple((r,c) for r,c in hints if r in full and r!='rsp')
-        return Facts(full,flags,self.rax if 'rax' in self.defined and 'rax' in other.defined and self.rax==other.rax else None,partial,self.vectors&other.vectors,constants,track,values,slots,aliases,(self.mmap_results&other.mmap_results&full) if track else frozenset(),self.rsp_mod16 if track and 'rsp' in full and self.rsp_mod16==other.rsp_mod16 else None,merged,history,hints)
+        maybe=(self.defined|other.defined|self.maybe_defined|other.maybe_defined)-full
+        return Facts(full,flags,self.rax if 'rax' in self.defined and 'rax' in other.defined and self.rax==other.rax else None,partial,self.vectors&other.vectors,constants,track,values,slots,aliases,(self.mmap_results&other.mmap_results&full) if track else frozenset(),self.rsp_mod16 if track and 'rsp' in full and self.rsp_mod16==other.rsp_mod16 else None,merged,history,hints,maybe)
     def put(self,dst,constant=None,*,w=64,lsb=0,stack_delta=None,stack_alias=None,mmap_result=False):
         old=self.known(dst);field=ir.mask(w)<<lsb;new=MASK if w>=32 else old|field
         full=(self.defined|{dst}) if new==MASK else (self.defined-{dst})
@@ -971,10 +975,11 @@ def lower(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux
     if mn in ('bsr','bsf'):
         check(2);dst,w,lsb=reg(ops[0])
         if w not in (32,64) or lsb:err('unsupported BSR/BSF destination')
-        src,sv=read(ops[1],w);old,ov=read(ops[0],w)
+        src,sv=read(ops[1],w)
         # x86: when the source is zero the destination is left unchanged and
-        # only ZF is defined. Modeled exactly with Select, so no conditional
-        # definedness is required.
+        # only ZF is defined. If the source is statically nonzero we do not
+        # need a prior destination value; otherwise require dst to be defined
+        # so the Select preserves sound definedness.
         is_zero=b.value('bool');tmp=b.value(w)
         b.ops.append(ir.Alu(tmp,'or',src,b.const(0,w),(('zero',is_zero),)))
         x=b.cast(src,64,'zext')
@@ -986,7 +991,12 @@ def lower(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux
             neg=b.binary('sub',b.const(0,64),x,64)
             lowest=b.binary('and',x,neg,64)
             index=popcount64(b,b.binary('sub',lowest,b.const(1,64),64))
-        b.write(dst,b.select(is_zero,old,b.trunc(index,w)),lsb)
+        if sv is not None and sv!=0:
+            ov=None
+            b.write(dst,b.trunc(index,w),lsb)
+        else:
+            old,ov=read(ops[0],w)
+            b.write(dst,b.select(is_zero,old,b.trunc(index,w)),lsb)
         b.ops.append(ir.WriteFlag('ZF',is_zero))
         for flag in ('CF','PF','AF','SF','OF'):b.ops.append(ir.WriteFlag(flag,None))
         known=None

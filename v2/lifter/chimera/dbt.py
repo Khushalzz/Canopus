@@ -13,7 +13,7 @@ from .virtual_linux_runtime import VirtualLinuxRuntime
 from .virtual_linux_stdio import poll_stdio,open_denied,ioctl_nontty,writev_stdio
 from .jit import _backend,BackendUnavailable,backend_status
 
-MAX_BLOCKS=512
+MAX_BLOCKS=4096
 MAX_STEPS=1_000_000
 MAX_OUTPUT=4*1024*1024
 FAULT=0xffffffff
@@ -61,13 +61,14 @@ class DBTResult:
     region_prepared:int=0
     region_shadow_checks:int=0
 
-def admit(p:s.Program,*,allow_vectors:bool=False,allow_linux_runtime:bool=False)->None:
+def admit(p:s.Program,*,allow_vectors:bool=False,allow_linux_runtime:bool=False,max_blocks:int=MAX_BLOCKS)->None:
     s.validate(p)
     if type(allow_linux_runtime) is not bool:raise ValueError('invalid DBT Linux runtime mode')
     if p.linux_runtime and not allow_linux_runtime:raise DBTUnsupported('virtual Linux runtime unsupported by DBT without explicit opt-in')
     if type(allow_vectors) is not bool:raise ValueError('invalid DBT vector mode')
     if s.has_vector_ir(p) and not allow_vectors:raise DBTUnsupported('v128 DBT lowering unsupported without explicit opt-in')
-    if len(p.blocks)>MAX_BLOCKS:raise DBTUnsupported('DBT block cap exceeded')
+    if type(max_blocks) is not int or not 1<=max_blocks<=s.MAX_BLOCKS:raise ValueError('invalid DBT block budget')
+    if len(p.blocks)>max_blocks:raise DBTUnsupported('DBT block cap exceeded')
     for b in p.blocks:
         if type(b.terminator) not in TERMS:raise DBTUnsupported(f'DBT unsupported terminator {type(b.terminator).__name__}')
         if type(b.terminator) is s.Syscall and b.terminator.service not in SYSCALL_MARKERS:raise DBTUnsupported('DBT syscall service not implemented')
@@ -447,8 +448,8 @@ def _compile(block,state,indices,shared=None,*,emit_object=False,region_symbol=F
         engine.close()
         raise
 
-def execute(p:s.Program,*,max_steps:int=MAX_STEPS,output_limit:int=MAX_OUTPUT,timeout:float=30.0,stdin:bytes|None=None,shared_engine:bool=False,allow_vectors:bool=False,allow_linux_runtime:bool=False,verified_region_heads:tuple[s.Key,...]=())->DBTResult:
-    admit(p,allow_vectors=allow_vectors,allow_linux_runtime=allow_linux_runtime)
+def execute(p:s.Program,*,max_steps:int=MAX_STEPS,output_limit:int=MAX_OUTPUT,timeout:float=30.0,stdin:bytes|None=None,shared_engine:bool=False,allow_vectors:bool=False,allow_linux_runtime:bool=False,verified_region_heads:tuple[s.Key,...]=(),max_blocks:int=MAX_BLOCKS)->DBTResult:
+    admit(p,allow_vectors=allow_vectors,allow_linux_runtime=allow_linux_runtime,max_blocks=max_blocks)
     if type(shared_engine) is not bool:raise ValueError('invalid DBT engine mode')
     if type(verified_region_heads) is not tuple or len(verified_region_heads)>4 or any(type(k) is not s.Key for k in verified_region_heads) or len(set(verified_region_heads))!=len(verified_region_heads):raise ValueError('verified_region_heads must be up to four distinct original Keys')
     if verified_region_heads and (not shared_engine or allow_vectors or allow_linux_runtime or s.has_vector_ir(p) or p.linux_runtime):raise ValueError('verified regions require scalar shared-engine mode without Linux runtime')

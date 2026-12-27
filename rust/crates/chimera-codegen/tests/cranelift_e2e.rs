@@ -1,0 +1,325 @@
+//! End-to-end native Cranelift AOT backend verification:
+//! x86-64 machine code -> `chimera-lift` -> `chimera-opt` -> `compile_aarch64_object`
+//! -> `link_aarch64_binary` -> native ELF64 AArch64 -> executed under `qemu-aarch64`
+//! and compared directly against the `chimera-ir` interpreter oracle.
+
+use chimera_codegen::{compile_aarch64_object, link_aarch64_binary, CraneliftConfig};
+use chimera_ir::{evaluate, EvalOptions, Program, Segment};
+use chimera_lift::{lift_image, BinaryFormat, LiftConfig, LoadedImage};
+use chimera_opt::optimize_program;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn synthetic_image(code: Vec<u8>, rw_data: Vec<u8>) -> LoadedImage {
+    LoadedImage {
+        format: BinaryFormat::Elf64X86_64,
+        image_base: 0x400000,
+        entry_pc: 0x401000,
+        segments: vec![
+            Segment {
+                vaddr: 0x401000,
+                memsz: code.len().max(64) as u64,
+                data: code,
+                flags: 5, // R | X
+            },
+            Segment {
+                vaddr: 0x402000,
+                memsz: rw_data.len().max(256) as u64,
+                data: rw_data,
+                flags: 6, // R | W
+            },
+        ],
+        imports: Default::default(),
+        stub_map: Default::default(),
+    }
+}
+
+fn find_zig_cc() -> Option<String> {
+    let candidates = ["/usr/local/lib/python3.11/dist-packages/ziglang/zig", "zig"];
+    for cand in candidates {
+        if Path::new(cand).exists()
+            || Command::new(cand)
+                .arg("version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+fn find_qemu_aarch64() -> Option<String> {
+    for cand in ["/usr/bin/qemu-aarch64", "qemu-aarch64"] {
+        if Path::new(cand).exists()
+            || Command::new(cand)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+fn assert_aarch64_elf(bytes: &[u8], expected_e_type: u16) {
+    assert!(bytes.len() >= 64, "ELF too short");
+    assert_eq!(&bytes[0..4], b"\x7fELF", "not an ELF file");
+    assert_eq!(bytes[4], 2, "expected ELFCLASS64");
+    assert_eq!(bytes[5], 1, "expected little-endian ELFDATA2LSB");
+    let e_type = u16::from_le_bytes([bytes[16], bytes[17]]);
+    assert_eq!(e_type, expected_e_type, "unexpected ELF e_type");
+    let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    assert_eq!(e_machine, 183, "expected EM_AARCH64 (183), got {e_machine}");
+}
+
+fn compile_link_and_run_aarch64(name: &str, prog: &Program) -> (i32, Vec<u8>) {
+    let (opt_prog, _) = optimize_program(prog);
+    let artifact = compile_aarch64_object(&opt_prog, &CraneliftConfig::default())
+        .expect("Cranelift AArch64 compilation should succeed");
+    assert_aarch64_elf(&artifact.object_bytes, 1 /* ET_REL */);
+
+    let zig = find_zig_cc().expect("zig cross-linker required for Cranelift E2E test");
+    let qemu = find_qemu_aarch64().expect("qemu-aarch64 required for Cranelift E2E test");
+
+    let out_dir = std::env::temp_dir().join("chimera_cranelift_e2e");
+    std::fs::create_dir_all(&out_dir).expect("create temp dir");
+    let bin_path: PathBuf = out_dir.join(format!("{name}_{}", std::process::id()));
+    let _ = std::fs::remove_file(&bin_path);
+
+    link_aarch64_binary(&artifact, &bin_path, &zig, false)
+        .expect("Cranelift AArch64 link should succeed");
+    let bin_bytes = std::fs::read(&bin_path).expect("read linked AArch64 binary");
+    assert_aarch64_elf(&bin_bytes, 2 /* ET_EXEC */);
+
+    let run = Command::new(&qemu)
+        .arg(&bin_path)
+        .output()
+        .expect("execute compiled AArch64 binary under qemu-aarch64");
+    let _ = std::fs::remove_file(&bin_path);
+
+    let code = run
+        .status
+        .code()
+        .unwrap_or_else(|| panic!("qemu-aarch64 terminated by signal: {:?}", run.status));
+    if code == 124 || code == 125 {
+        panic!(
+            "AArch64 binary trapped with exit {code}: stderr={}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+    (code, run.stdout)
+}
+
+#[test]
+fn cranelift_e2e_loop_and_call_matches_interpreter() {
+    // x86-64:
+    //   0x401000: mov edi, 10        (bf 0a 00 00 00)
+    //   0x401005: call sum_to_n      (e8 01 00 00 00) -> 0x40100b
+    //   0x40100a: ret                (c3)
+    //   sum_to_n (0x40100b):
+    //   0x40100b: xor eax, eax       (31 c0)
+    //   loop (0x40100d):
+    //   0x40100d: add eax, edi       (01 f8)
+    //   0x40100f: sub edi, 1         (83 ef 01)
+    //   0x401012: jnz loop           (75 f9)
+    //   0x401014: ret                (c3)
+    let code = vec![
+        0xbf, 0x0a, 0x00, 0x00, 0x00, // mov edi, 10
+        0xe8, 0x01, 0x00, 0x00, 0x00, // call +1
+        0xc3, // ret
+        0x31, 0xc0, // xor eax, eax
+        0x01, 0xf8, // add eax, edi
+        0x83, 0xef, 0x01, // sub edi, 1
+        0x75, 0xf9, // jnz -7
+        0xc3, // ret
+    ];
+    let lifted = lift_image(&synthetic_image(code, vec![0; 64]), &LiftConfig::default())
+        .expect("lift loop+call");
+    let oracle = evaluate(&lifted.program, &EvalOptions::default()).expect("interp oracle");
+    assert_eq!(oracle.status, 55);
+
+    let (native_status, _) = compile_link_and_run_aarch64("loop_call", &lifted.program);
+    assert_eq!(native_status, i32::from(oracle.status));
+}
+
+#[test]
+fn cranelift_e2e_bmi_adc_cpuid_xgetbv_matches_interpreter() {
+    // x86-64:
+    //   mov eax, 0xb5                -> popcnt = 5
+    //   popcnt ecx, eax              -> ecx = 5
+    //   mov edx, 0x40                -> tzcnt = 6
+    //   tzcnt edx, edx               -> edx = 6
+    //   stc                          -> CF = 1
+    //   adc ecx, edx                 -> ecx = 12
+    //   mov r8d, ecx                 -> r8d = 12
+    //   mov eax, 7; xor ecx, ecx; cpuid  -> ebx bit 5 (AVX2) = 1
+    //   shr ebx, 5; and ebx, 1       -> ebx = 1
+    //   add r8d, ebx                 -> r8d = 13
+    //   xor ecx, ecx; xgetbv         -> eax = 7 (XCR0: x87|SSE|AVX)
+    //   add eax, r8d                 -> eax = 20
+    //   ret
+    let code = vec![
+        0xb8, 0xb5, 0x00, 0x00, 0x00, // mov eax, 0xb5
+        0xf3, 0x0f, 0xb8, 0xc8, // popcnt ecx, eax
+        0xba, 0x40, 0x00, 0x00, 0x00, // mov edx, 0x40
+        0xf3, 0x0f, 0xbc, 0xd2, // tzcnt edx, edx
+        0xf9, // stc
+        0x11, 0xd1, // adc ecx, edx
+        0x41, 0x89, 0xc8, // mov r8d, ecx
+        0xb8, 0x07, 0x00, 0x00, 0x00, // mov eax, 7
+        0x31, 0xc9, // xor ecx, ecx
+        0x0f, 0xa2, // cpuid
+        0xc1, 0xeb, 0x05, // shr ebx, 5
+        0x83, 0xe3, 0x01, // and ebx, 1
+        0x41, 0x01, 0xd8, // add r8d, ebx
+        0x31, 0xc9, // xor ecx, ecx
+        0x0f, 0x01, 0xd0, // xgetbv
+        0x44, 0x01, 0xc0, // add eax, r8d
+        0xc3, // ret
+    ];
+    let lifted = lift_image(&synthetic_image(code, vec![0; 64]), &LiftConfig::default())
+        .expect("lift bmi+cpuid");
+    let oracle = evaluate(&lifted.program, &EvalOptions::default()).expect("interp oracle");
+    assert_eq!(oracle.status, 20);
+
+    let (native_status, _) = compile_link_and_run_aarch64("bmi_cpuid", &lifted.program);
+    assert_eq!(native_status, i32::from(oracle.status));
+}
+
+#[test]
+fn cranelift_e2e_avx2_256bit_and_vzeroupper_matches_interpreter() {
+    // rw_data at 0x402000:
+    //   [0..32]  = [1, 2, 3, 4, 5, 6, 7, 8] (u32 LE)
+    //   [32..64] = [10, 10, 10, 10, 10, 10, 10, 10] (u32 LE)
+    //   vpaddd ymm0, ymm0, ymm1 -> [11, 12, 13, 14, 15, 16, 17, 18]
+    //   vmovdqu [rdi+64], ymm0
+    //   vzeroupper
+    //   return lane 0 + lane 7 = 11 + 18 = 29
+    let mut rw = vec![0u8; 128];
+    for i in 0..8u32 {
+        rw[i as usize * 4..i as usize * 4 + 4].copy_from_slice(&(i + 1).to_le_bytes());
+        rw[32 + i as usize * 4..32 + i as usize * 4 + 4].copy_from_slice(&10u32.to_le_bytes());
+    }
+    let code = vec![
+        0xbf, 0x00, 0x20, 0x40, 0x00, // mov edi, 0x402000
+        0xc5, 0xfe, 0x6f, 0x07, // vmovdqu ymm0, [rdi]
+        0xc5, 0xfe, 0x6f, 0x4f, 0x20, // vmovdqu ymm1, [rdi+32]
+        0xc5, 0xfd, 0xfe, 0xc1, // vpaddd ymm0, ymm0, ymm1
+        0xc5, 0xfe, 0x7f, 0x47, 0x40, // vmovdqu [rdi+64], ymm0
+        0xc5, 0xf8, 0x77, // vzeroupper
+        0x8b, 0x47, 0x40, // mov eax, [rdi+64]   (lane 0 = 11)
+        0x8b, 0x4f, 0x5c, // mov ecx, [rdi+92]   (lane 7 = 18)
+        0x01, 0xc8, // add eax, ecx        (11 + 18 = 29)
+        0xc3, // ret
+    ];
+    let lifted = lift_image(&synthetic_image(code, rw), &LiftConfig::default()).expect("lift avx2");
+    let oracle = evaluate(&lifted.program, &EvalOptions::default()).expect("interp oracle");
+    assert_eq!(oracle.status, 29);
+
+    let (native_status, _) = compile_link_and_run_aarch64("avx2_vpaddd", &lifted.program);
+    assert_eq!(native_status, i32::from(oracle.status));
+}
+
+#[test]
+fn cranelift_e2e_linux_syscall_write_and_exit() {
+    use chimera_ir::{Atom, Block, ConstValue, Key, RegDecl, Terminator, Ty};
+
+    let mut rw = vec![0u8; 64];
+    rw[0..3].copy_from_slice(b"OK\n");
+    let entry = Key {
+        pc: 0x401000,
+        context: vec![],
+    };
+    let next_k = Key {
+        pc: 0x401010,
+        context: vec![],
+    };
+    let blocks = vec![
+        Block {
+            key: entry.clone(),
+            effects: vec![],
+            terminator: Terminator::Syscall {
+                service: "write".into(),
+                args: vec![
+                    Atom::Const {
+                        ty: Ty::Bits(64),
+                        value: ConstValue::Int(1),
+                    },
+                    Atom::Const {
+                        ty: Ty::Bits(64),
+                        value: ConstValue::Int(0x402000),
+                    },
+                    Atom::Const {
+                        ty: Ty::Bits(64),
+                        value: ConstValue::Int(3),
+                    },
+                ],
+                result_reg: "rax".into(),
+                next: next_k.clone(),
+                set_regs: vec![],
+                undef_regs: vec![],
+                undef_flags: vec![],
+            },
+        },
+        Block {
+            key: next_k,
+            effects: vec![],
+            terminator: Terminator::Exit {
+                status: Atom::Const {
+                    ty: Ty::Bits(64),
+                    value: ConstValue::Int(7),
+                },
+            },
+        },
+    ];
+    let prog = Program {
+        entry,
+        registers: vec![
+            RegDecl {
+                name: "rax".into(),
+                width: 64,
+            },
+            RegDecl {
+                name: "rsp".into(),
+                width: 64,
+            },
+        ],
+        vector_registers: vec![],
+        segments: vec![Segment {
+            vaddr: 0x402000,
+            memsz: 64,
+            data: rw,
+            flags: 6,
+        }],
+        stack: None,
+        initial_regs: vec![],
+        initial_flags: vec![],
+        initial_vectors: vec![],
+        process_entry: None,
+        blocks,
+        linux_runtime: true,
+        permitted_dirs: vec![],
+    };
+
+    let (native_status, stdout) = compile_link_and_run_aarch64("syscall_write", &prog);
+    assert_eq!(native_status, 7);
+    assert_eq!(stdout, b"OK\n");
+}
+
+#[test]
+fn cranelift_android_pic_object_emits_valid_aarch64_elf() {
+    let code = vec![0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3]; // mov eax, 42; ret
+    let lifted = lift_image(&synthetic_image(code, vec![0; 64]), &LiftConfig::default())
+        .expect("lift simple");
+    let cfg = CraneliftConfig {
+        android: true,
+        opt_level: "speed",
+    };
+    let artifact =
+        compile_aarch64_object(&lifted.program, &cfg).expect("compile Android PIC object");
+    assert_eq!(artifact.target_triple, "aarch64-linux-android");
+    assert_aarch64_elf(&artifact.object_bytes, 1 /* ET_REL */);
+    assert!(artifact.runtime_c.contains("int main("));
+}

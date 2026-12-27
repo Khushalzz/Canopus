@@ -1,6 +1,7 @@
 //! Construct a bounded x86-64 entry stack. No host pointer enters guest state.
-use super::{Emitter, Program};
+use crate::legacy_asm::Emitter;
 use chimera_ir::ir::ProcessEntry;
+use chimera_ir::Program;
 
 pub(super) fn emit(
     e: &mut Emitter,

@@ -6,8 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+cranelift-codegen.workspace = true
+cranelift-frontend.workspace = true
+cranelift-module.workspace = true
+cranelift-object.workspace = true
+target-lexicon.workspace = true
 chimera-ir = { path = "../chimera-ir" }
 chimera-opt = { path = "../chimera-opt" }
+
+[dev-dependencies]
+chimera-lift = { path = "../chimera-lift" }
 
 [[bin]]
 name = "chimera-native"

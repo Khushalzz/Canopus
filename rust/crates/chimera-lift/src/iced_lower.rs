@@ -1165,7 +1165,8 @@ pub fn try_lower_iced(
     }
 
     // 9d. FMA3 (VFMADD/VFMSUB/VFNMADD/VFNMSUB 132/213/231 PS/PD/SS/SD)
-    let fma_info: Option<(&str, u8, u16, (u32, u32, u32))> = match mnem {
+    type FmaSpec<'a> = (&'a str, u8, u16, (u32, u32, u32));
+    let fma_info: Option<FmaSpec<'_>> = match mnem {
         Mnemonic::Vfmadd132ps => Some(("fmadd", 32, vec_width, (0, 2, 1))),
         Mnemonic::Vfmadd213ps => Some(("fmadd", 32, vec_width, (1, 0, 2))),
         Mnemonic::Vfmadd231ps => Some(("fmadd", 32, vec_width, (1, 2, 0))),

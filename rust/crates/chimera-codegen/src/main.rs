@@ -1,107 +1,21 @@
-//! Standalone native backend CLI. Input is shared IR JSON, not application source.
-use chimera_codegen::emit_aarch64;
+//! Standalone native backend CLI (`chimera-native`). Input is shared IR JSON, not application source.
+//!
+//! Active default backend is `cranelift` (native AArch64 ELF `.o` via Cranelift AOT).
+//! Pass `--backend legacy-asm` to explicitly opt into the preserved handwritten assembly emitter
+//! (never used as a silent fallback).
+use chimera_codegen::{compile_aarch64_object, emit_aarch64, link_aarch64_binary, CraneliftConfig};
 use chimera_ir::Program;
 use chimera_opt::optimize_program;
 use std::{env, fs, path::PathBuf, process::Command};
 
-fn run() -> Result<(), String> {
-    let mut args = env::args().skip(1);
-    let input = PathBuf::from(args.next().ok_or("usage: chimera-native INPUT.ir.json --output OUTPUT --target aarch64-linux-musl|aarch64-linux-android --cc COMPILER [--emit-asm]")?);
-    let mut output = None;
-    let mut target = "aarch64-linux-musl".to_string();
-    let mut cc = None;
-    let mut assembly_only = false;
-    let mut enable_opt = true;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--output" => output = Some(PathBuf::from(args.next().ok_or("missing output")?)),
-            "--target" => target = args.next().ok_or("missing target")?,
-            "--cc" => cc = Some(args.next().ok_or("missing compiler")?),
-            "--emit-asm" => assembly_only = true,
-            "--no-opt" => enable_opt = false,
-            _ => return Err(format!("unknown option {arg}")),
-        }
-    }
-    let output = output.ok_or("--output required")?;
-    if output.exists() {
-        return Err("output exists; refusing overwrite".into());
-    }
-    let android = match target.as_str() {
-        "aarch64-linux-musl" => false,
-        "aarch64-linux-android" => true,
-        _ => return Err(format!("unsupported native target {target}")),
-    };
-    let raw_p = Program::from_json(&fs::read_to_string(&input).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    let (p, opt_stats) = if enable_opt {
-        optimize_program(&raw_p)
-    } else {
-        (raw_p, chimera_opt::OptStats::default())
-    };
-    let asm = emit_aarch64(&p, android)?;
-    if assembly_only {
-        fs::write(&output, asm).map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-    let compiler = cc.ok_or(
-        "--cc required (Zig/Clang for Linux; official Android NDK clang driver for Android)",
-    )?;
-    let driver = PathBuf::from(&compiler);
-    let zig = driver.file_name().is_some_and(|n| n == "zig");
-    if android && (zig || !compiler.contains("aarch64-linux-android")) {
-        return Err("Android requires the official NDK aarch64-linux-android<API>-clang driver; Linux output is not an Android substitute".into());
-    }
-    let source = output.with_extension("chimera.S");
-    if source.exists() {
-        return Err("assembly output exists; refusing overwrite".into());
-    }
-    fs::write(&source, asm).map_err(|e| e.to_string())?;
-    let object = output.with_extension("chimera.o");
-    if object.exists() {
-        return Err("object output exists; refusing overwrite".into());
-    }
-    let mut compile = Command::new(&compiler);
-    if zig {
-        compile.args(["cc", "-target", "aarch64-linux-musl"]);
-    } else if !android {
-        compile.arg("--target=aarch64-linux-gnu");
-    }
-    let result = compile
-        .args(["-c", "-x", "assembler", "-o"])
-        .arg(&object)
-        .arg(&source)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !result.status.success() {
-        return Err(format!(
-            "ARM64 assembly failed: {}",
-            String::from_utf8_lossy(&result.stderr)
-        ));
-    }
-    let mut link = Command::new(&compiler);
-    if zig {
-        link.args(["cc", "-target", "aarch64-linux-musl"]);
-    } else if !android {
-        link.args(["--target=aarch64-linux-gnu", "-fuse-ld=lld"]);
-    }
-    if android {
-        link.args(["-pie", "-Wl,-z,noexecstack"]);
-    } else {
-        link.args(["-nostdlib", "-static", "-Wl,-e,_start"]);
-    }
-    let result = link
-        .args(["-Wl,--build-id=none", "-o"])
-        .arg(&output)
-        .arg(&object)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !result.status.success() {
-        return Err(format!(
-            "native link failed: {}",
-            String::from_utf8_lossy(&result.stderr)
-        ));
-    }
-    let data = fs::read(&output).map_err(|e| e.to_string())?;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Cranelift,
+    LegacyAsm,
+}
+
+fn verify_linked_elf(output: &PathBuf, android: bool) -> Result<(), String> {
+    let data = fs::read(output).map_err(|e| e.to_string())?;
     if data.len() < 64
         || &data[..7] != b"\x7fELF\x02\x01\x01"
         || u16::from_le_bytes([data[18], data[19]]) != 183
@@ -134,17 +48,185 @@ fn run() -> Result<(), String> {
             return Err("Android output must be PIE with /system/bin/linker64".into());
         }
     }
-    println!(
-        "compiled {} IR blocks (opt: folded={}, dead_flags={}, dead_eff={}, pruned_blocks={}) to {} ({target}); Rust ARM64 backend, no generated C",
-        p.blocks.len(),
-        opt_stats.constants_folded,
-        opt_stats.dead_flags_removed,
-        opt_stats.dead_effects_removed,
-        opt_stats.unreachable_blocks_removed,
-        output.display()
-    );
     Ok(())
 }
+
+fn run() -> Result<(), String> {
+    let mut args = env::args().skip(1);
+    let input = PathBuf::from(args.next().ok_or(
+        "usage: chimera-native INPUT.ir.json --output OUTPUT --target aarch64-linux-musl|aarch64-linux-android [--backend cranelift|legacy-asm] [--cc COMPILER] [--emit-obj] [--emit-asm] [--no-opt]",
+    )?);
+    let mut output = None;
+    let mut target = "aarch64-linux-musl".to_string();
+    let mut cc = None;
+    let mut backend = Backend::Cranelift;
+    let mut emit_obj_only = false;
+    let mut assembly_only = false;
+    let mut enable_opt = true;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--output" => output = Some(PathBuf::from(args.next().ok_or("missing output")?)),
+            "--target" => target = args.next().ok_or("missing target")?,
+            "--cc" => cc = Some(args.next().ok_or("missing compiler")?),
+            "--backend" => {
+                backend = match args.next().ok_or("missing backend")?.as_str() {
+                    "cranelift" => Backend::Cranelift,
+                    "legacy-asm" => Backend::LegacyAsm,
+                    other => {
+                        return Err(format!(
+                            "unsupported backend {other} (expected cranelift or legacy-asm)"
+                        ))
+                    }
+                };
+            }
+            "--emit-obj" => emit_obj_only = true,
+            "--emit-asm" => assembly_only = true,
+            "--no-opt" => enable_opt = false,
+            _ => return Err(format!("unknown option {arg}")),
+        }
+    }
+    let output = output.ok_or("--output required")?;
+    if output.exists() {
+        return Err("output exists; refusing overwrite".into());
+    }
+    let android = match target.as_str() {
+        "aarch64-linux-musl" => false,
+        "aarch64-linux-android" => true,
+        _ => return Err(format!("unsupported native target {target}")),
+    };
+    let raw_p = Program::from_json(&fs::read_to_string(&input).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let (p, opt_stats) = if enable_opt {
+        optimize_program(&raw_p)
+    } else {
+        (raw_p, chimera_opt::OptStats::default())
+    };
+
+    match backend {
+        Backend::Cranelift => {
+            if assembly_only {
+                return Err(
+                    "--emit-asm is only supported with --backend legacy-asm; use --emit-obj for Cranelift AArch64 object output"
+                        .into(),
+                );
+            }
+            let cfg = CraneliftConfig {
+                android,
+                opt_level: if enable_opt { "speed" } else { "none" },
+            };
+            let artifact = compile_aarch64_object(&p, &cfg)?;
+            if emit_obj_only {
+                fs::write(&output, &artifact.object_bytes).map_err(|e| e.to_string())?;
+                println!(
+                    "compiled {} IR blocks to AArch64 ELF object {} ({target}; Cranelift AOT)",
+                    artifact.block_count,
+                    output.display()
+                );
+                return Ok(());
+            }
+            let compiler = cc.ok_or(
+                "--cc required (Zig/Clang for Linux; official Android NDK clang driver for Android)",
+            )?;
+            let driver = PathBuf::from(&compiler);
+            let zig = driver.file_name().is_some_and(|n| n == "zig");
+            if android && (zig || !compiler.contains("aarch64-linux-android")) {
+                return Err("Android requires the official NDK aarch64-linux-android<API>-clang driver; Linux output is not an Android substitute".into());
+            }
+            link_aarch64_binary(&artifact, &output, &compiler, android)?;
+            verify_linked_elf(&output, android)?;
+            println!(
+                "compiled {} IR blocks (opt: folded={}, dead_flags={}, dead_eff={}, pruned_blocks={}) to {} ({target}); Cranelift AOT AArch64 backend",
+                p.blocks.len(),
+                opt_stats.constants_folded,
+                opt_stats.dead_flags_removed,
+                opt_stats.dead_effects_removed,
+                opt_stats.unreachable_blocks_removed,
+                output.display()
+            );
+            Ok(())
+        }
+        Backend::LegacyAsm => {
+            if emit_obj_only {
+                return Err("--emit-obj is only supported with --backend cranelift".into());
+            }
+            let asm = emit_aarch64(&p, android)?;
+            if assembly_only {
+                fs::write(&output, asm).map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+            let compiler = cc.ok_or(
+                "--cc required (Zig/Clang for Linux; official Android NDK clang driver for Android)",
+            )?;
+            let driver = PathBuf::from(&compiler);
+            let zig = driver.file_name().is_some_and(|n| n == "zig");
+            if android && (zig || !compiler.contains("aarch64-linux-android")) {
+                return Err("Android requires the official NDK aarch64-linux-android<API>-clang driver; Linux output is not an Android substitute".into());
+            }
+            let source = output.with_extension("chimera.S");
+            if source.exists() {
+                return Err("assembly output exists; refusing overwrite".into());
+            }
+            fs::write(&source, asm).map_err(|e| e.to_string())?;
+            let object = output.with_extension("chimera.o");
+            if object.exists() {
+                return Err("object output exists; refusing overwrite".into());
+            }
+            let mut compile = Command::new(&compiler);
+            if zig {
+                compile.args(["cc", "-target", "aarch64-linux-musl"]);
+            } else if !android {
+                compile.arg("--target=aarch64-linux-gnu");
+            }
+            let result = compile
+                .args(["-c", "-x", "assembler", "-o"])
+                .arg(&object)
+                .arg(&source)
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !result.status.success() {
+                return Err(format!(
+                    "ARM64 assembly failed: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                ));
+            }
+            let mut link = Command::new(&compiler);
+            if zig {
+                link.args(["cc", "-target", "aarch64-linux-musl"]);
+            } else if !android {
+                link.args(["--target=aarch64-linux-gnu", "-fuse-ld=lld"]);
+            }
+            if android {
+                link.args(["-pie", "-Wl,-z,noexecstack"]);
+            } else {
+                link.args(["-nostdlib", "-static", "-Wl,-e,_start"]);
+            }
+            let result = link
+                .args(["-Wl,--build-id=none", "-o"])
+                .arg(&output)
+                .arg(&object)
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !result.status.success() {
+                return Err(format!(
+                    "native link failed: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                ));
+            }
+            verify_linked_elf(&output, android)?;
+            println!(
+                "compiled {} IR blocks (opt: folded={}, dead_flags={}, dead_eff={}, pruned_blocks={}) to {} ({target}); legacy-asm reference backend",
+                p.blocks.len(),
+                opt_stats.constants_folded,
+                opt_stats.dead_flags_removed,
+                opt_stats.dead_effects_removed,
+                opt_stats.unreachable_blocks_removed,
+                output.display()
+            );
+            Ok(())
+        }
+    }
+}
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("chimera-native: {e}");

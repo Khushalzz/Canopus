@@ -25,6 +25,11 @@ authors = ["Chimera contributors"]
 repository = "https://github.com/Khushalzz/Chimera"
 
 [workspace.dependencies]
+cranelift-codegen = { version = "=0.124.0", default-features = false, features = ["std", "arm64", "unwind"] }
+cranelift-frontend = "=0.124.0"
+cranelift-module = "=0.124.0"
+cranelift-object = "=0.124.0"
+target-lexicon = "=0.13.3"
 iced-x86 = "=1.21.0"
 # Exact pins: Cargo.lock records the full transitive graph.
 serde = { version = "=1.0.230", features = ["derive"] }

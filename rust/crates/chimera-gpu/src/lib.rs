@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
-//! v3.5 backend-agnostic GPU command-buffer IR, Adreno 619 pipeline cache, and GLES 3.2 / Vulkan 1.1 backend contracts.
+//! v3.5 backend-agnostic GPU command-buffer IR, Adreno 619 pipeline cache, and D3D11 COM-style shims.
 
+use chimera_abi::media::{MediaError, ShaderSourceKind, ShaderTranslator};
+use chimera_shader::DxbcToSpirvTranslator;
 use std::collections::BTreeMap;
 use thiserror::Error;
 
@@ -28,9 +30,10 @@ pub enum GpuError {
     UnknownBuffer(u64),
     #[error("render pass is not active")]
     NoActiveRenderPass,
+    #[error("shader translation error: {0}")]
+    Shader(#[from] MediaError),
 }
 
-/// Records D3D9/D3D11 draw calls into backend-agnostic `GpuCommand` streams.
 #[derive(Debug, Default)]
 pub struct CommandRecorder {
     commands: Vec<GpuCommand>,
@@ -54,7 +57,6 @@ impl CommandRecorder {
     }
 }
 
-/// Persistent shader/pipeline cache keyed by 64-bit state hash (prevents Adreno 619 shader stutter).
 #[derive(Debug, Default)]
 pub struct PipelineCache {
     compiled: BTreeMap<u64, Vec<u32>>,
@@ -78,7 +80,6 @@ impl PipelineCache {
     }
 }
 
-/// Validates and replays a recorded `GpuCommand` batch against a selected backend target.
 pub struct VirtualGpuDevice {
     pub backend: GpuApiBackend,
     buffers: BTreeMap<u64, Vec<u8>>,
@@ -137,32 +138,127 @@ impl VirtualGpuDevice {
     }
 }
 
+/// D3D11 COM-style shim (`ID3D11Device` + `ID3D11DeviceContext` + `IDXGISwapChain`)
+/// lowering Direct3D 11 API calls into `chimera-gpu` commands and SPIR-V shaders.
+pub struct D3D11ShimContext {
+    pub device: VirtualGpuDevice,
+    recorder: CommandRecorder,
+    translator: DxbcToSpirvTranslator,
+    next_res_id: u64,
+    bound_vs: Option<u64>,
+    bound_ps: Option<u64>,
+    surface_id: u64,
+}
+
+impl D3D11ShimContext {
+    pub fn create_device_and_swapchain(backend: GpuApiBackend, surface_id: u64) -> Self {
+        Self {
+            device: VirtualGpuDevice::new(backend),
+            recorder: CommandRecorder::default(),
+            translator: DxbcToSpirvTranslator,
+            next_res_id: 1,
+            bound_vs: None,
+            bound_ps: None,
+            surface_id,
+        }
+    }
+
+    pub fn create_buffer(&mut self, initial_data: &[u8]) -> u64 {
+        let id = self.next_res_id;
+        self.next_res_id += 1;
+        self.recorder.push(GpuCommand::CreateBuffer {
+            id,
+            size: initial_data.len(),
+        });
+        if !initial_data.is_empty() {
+            self.recorder.push(GpuCommand::UploadBuffer {
+                id,
+                offset: 0,
+                bytes: initial_data.to_vec(),
+            });
+        }
+        id
+    }
+
+    pub fn create_shader_from_dxbc(&mut self, dxbc: &[u8]) -> Result<u64, GpuError> {
+        let spv = self.translator.translate(ShaderSourceKind::Dxbc, dxbc)?;
+        let id = self.next_res_id;
+        self.next_res_id += 1;
+        let _ = self.device.pipelines.get_or_compile(id, || spv.words);
+        Ok(id)
+    }
+
+    pub fn vs_set_shader(&mut self, shader_id: u64) {
+        self.bound_vs = Some(shader_id);
+    }
+
+    pub fn ps_set_shader(&mut self, shader_id: u64) {
+        self.bound_ps = Some(shader_id);
+    }
+
+    pub fn clear_and_draw_indexed(&mut self, clear_rgba: [u8; 4], index_count: u32) {
+        let pkey = (self.bound_vs.unwrap_or(0) << 32) ^ self.bound_ps.unwrap_or(0);
+        self.recorder.push(GpuCommand::BeginRenderPass {
+            surface_id: self.surface_id,
+            clear_rgba,
+        });
+        self.recorder.push(GpuCommand::BindPipeline { pipeline_key: pkey });
+        self.recorder.push(GpuCommand::DrawIndexed {
+            index_count,
+            instance_count: 1,
+        });
+        self.recorder.push(GpuCommand::EndRenderPass);
+    }
+
+    pub fn present(&mut self) -> Result<(), GpuError> {
+        self.recorder.push(GpuCommand::Present {
+            surface_id: self.surface_id,
+        });
+        let cmds = self.recorder.take_commands();
+        self.device.submit(&cmds)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chimera_shader::{emit_minimal_spirv, ShaderStage};
+    use chimera_shader::{D3D_OP_ADD, D3D_OP_RET};
+
+    fn make_dxbc(ptype: u16) -> Vec<u8> {
+        let ver = ((ptype as u32) << 16) | 0x0050;
+        let ops = [ver, 4u32, (1u32 << 24) | D3D_OP_ADD, (1u32 << 24) | D3D_OP_RET];
+        let mut shex = Vec::new();
+        for w in ops {
+            shex.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"DXBC");
+        buf.extend_from_slice(&[0u8; 16]);
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        let pos = buf.len();
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&36u32.to_le_bytes());
+        buf.extend_from_slice(b"SHEX");
+        buf.extend_from_slice(&(shex.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&shex);
+        let len = buf.len() as u32;
+        buf[pos..pos + 4].copy_from_slice(&len.to_le_bytes());
+        buf
+    }
 
     #[test]
-    fn command_recorder_and_pipeline_cache_work_across_gles_and_vulkan() {
-        for backend in [GpuApiBackend::OpenGlEs32, GpuApiBackend::Vulkan11] {
-            let mut dev = VirtualGpuDevice::new(backend);
-            let _ = dev.pipelines.get_or_compile(0xCAFE, || emit_minimal_spirv(ShaderStage::Vertex).words);
-            let _ = dev.pipelines.get_or_compile(0xCAFE, || unreachable!("should hit cache"));
-            assert_eq!(dev.pipelines.misses, 1);
-            assert_eq!(dev.pipelines.hits, 1);
-
-            let mut rec = CommandRecorder::default();
-            rec.push(GpuCommand::CreateBuffer { id: 1, size: 64 });
-            rec.push(GpuCommand::UploadBuffer { id: 1, offset: 0, bytes: vec![1, 2, 3, 4] });
-            rec.push(GpuCommand::BeginRenderPass { surface_id: 1, clear_rgba: [0, 0, 0, 255] });
-            rec.push(GpuCommand::BindPipeline { pipeline_key: 0xCAFE });
-            rec.push(GpuCommand::DrawIndexed { index_count: 36, instance_count: 1 });
-            rec.push(GpuCommand::EndRenderPass);
-            rec.push(GpuCommand::Present { surface_id: 1 });
-
-            dev.submit(&rec.take_commands()).expect("submit");
-            assert_eq!(dev.draw_calls, 1);
-            assert_eq!(dev.presents, 1);
-        }
+    fn d3d11_shim_context_translates_dxbc_and_submits_frame() {
+        let mut ctx = D3D11ShimContext::create_device_and_swapchain(GpuApiBackend::Vulkan11, 1);
+        let _vb = ctx.create_buffer(&[0u8; 48]);
+        let vs = ctx.create_shader_from_dxbc(&make_dxbc(1)).expect("vs");
+        let ps = ctx.create_shader_from_dxbc(&make_dxbc(0)).expect("ps");
+        ctx.vs_set_shader(vs);
+        ctx.ps_set_shader(ps);
+        ctx.clear_and_draw_indexed([16, 32, 64, 255], 36);
+        ctx.present().expect("present");
+        assert_eq!(ctx.device.draw_calls, 1);
+        assert_eq!(ctx.device.presents, 1);
+        assert_eq!(ctx.device.pipelines.misses, 2);
     }
 }

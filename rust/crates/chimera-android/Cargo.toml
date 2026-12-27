@@ -1,0 +1,13 @@
+[package]
+name = "chimera-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure-Rust v3.0 Android display surface, Win32 user32/gdi32 message pump, AAudio PCM ring buffer, and input bridge"
+
+[dependencies]
+chimera-abi = { path = "../chimera-abi" }
+thiserror.workspace = true

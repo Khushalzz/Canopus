@@ -16,6 +16,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "chimera-android"
+version = "1.7.0"
+dependencies = [
+ "chimera-abi",
+ "thiserror",
+]
+
+[[package]]
 name = "chimera-binary"
 version = "1.7.0"
 dependencies = [

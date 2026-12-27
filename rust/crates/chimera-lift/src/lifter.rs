@@ -452,6 +452,7 @@ impl BlockBuilder {
 
 /// Lift a loaded x86-64 ELF64 or PE32+ image into a verified `chimera_ir::Program`.
 pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, LiftError> {
+    let plt_stubs = crate::dyn_elf::resolve_plt_stub_map(image);
     let entry_key = Key {
         pc: image.entry_pc,
         context: Vec::new(),
@@ -485,6 +486,12 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
         let mut pc = key.pc;
         let mut bb = BlockBuilder::new();
         let terminator = loop {
+            if let Some(&stub_va) = plt_stubs.get(&pc) {
+                break Terminator::IndirectJump {
+                    target: Atom::int(stub_va, 64),
+                    allowed: Vec::new(),
+                };
+            }
             let bytes = image
                 .read_bytes(pc, 15)
                 .ok_or(LiftError::UnmappedCode(pc))?;
@@ -931,6 +938,23 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                     break Terminator::GuestTrap;
                 }
                 Op::CallReg(reg) => {
+                    if cfg.dynamic_calls {
+                        let target = bb.read_reg(reg, 64);
+                        let cont = Key {
+                            pc: next_pc,
+                            context: Vec::new(),
+                        };
+                        dynamic_continuations.insert(cont.clone());
+                        if visited.insert(cont.clone()) {
+                            queue.push_back(cont.clone());
+                        }
+                        break Terminator::IndirectCall {
+                            target,
+                            continuation: cont,
+                            stack_reg: "rsp".into(),
+                            allowed: Vec::new(),
+                        };
+                    }
                     if cfg.allow_unimplemented_traps {
                         unimplemented_pcs.push(pc);
                         break Terminator::UnimplementedTrap {

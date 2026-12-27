@@ -17,4 +17,5 @@ chimera-codegen = { path = "../chimera-codegen" }
 chimera-ir = { path = "../chimera-ir" }
 chimera-lift = { path = "../chimera-lift" }
 chimera-opt = { path = "../chimera-opt" }
+goblin.workspace = true
 serde_json.workspace = true

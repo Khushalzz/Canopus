@@ -4,11 +4,18 @@
 //! Pipeline: ELF64 / PE32+ bytes -> `chimera-lift` -> `chimera-opt` -> `chimera-codegen`
 //! (Cranelift AOT AArch64 default, or `--backend legacy-asm` explicit reference) -> ELF64 / Android PIE.
 
-use chimera_codegen::{compile_aarch64_object, emit_aarch64, link_aarch64_binary, CraneliftConfig};
-use chimera_lift::{lift_image, load_binary, LiftConfig};
+use chimera_codegen::{
+    compile_aarch64_object, emit_aarch64, link_aarch64_binary_with_opts, CraneliftConfig,
+    LinkOptions,
+};
+use chimera_lift::{
+    lift_image, load_binary, resolve_dyn_closure, DynLoadConfig, LiftConfig,
+};
 use chimera_opt::optimize_program;
+use goblin::elf::sym::STT_FUNC;
+use goblin::elf::Elf;
 use serde_json::json;
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{collections::BTreeSet, env, fs, path::PathBuf, process::Command};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Backend {
@@ -40,6 +47,10 @@ fn run() -> Result<(), String> {
     let mut emit_asm: Option<PathBuf> = None;
     let mut allow_traps = false;
     let mut json_out = false;
+    let mut dynamic_elf = false;
+    let mut lib_paths: Vec<PathBuf> = Vec::new();
+    let mut extra_seeds: Vec<u64> = Vec::new();
+    let mut link_opts = LinkOptions::default();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -60,6 +71,46 @@ fn run() -> Result<(), String> {
                 };
             }
             "--opt" => do_opt = true,
+            "--dynamic" => dynamic_elf = true,
+            "--lib-path" => {
+                lib_paths.push(PathBuf::from(args.next().ok_or("missing --lib-path value")?))
+            }
+            "--seed" => {
+                let s = args.next().ok_or("missing --seed value")?;
+                let val = if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    u64::from_str_radix(h, 16)
+                } else {
+                    s.parse::<u64>()
+                }
+                .map_err(|e| format!("invalid --seed {s}: {e}"))?;
+                extra_seeds.push(val);
+            }
+            "--bridge-c" => {
+                link_opts.extra_c_files.push(PathBuf::from(
+                    args.next().ok_or("missing --bridge-c value")?,
+                ));
+            }
+            "--include-dir" => {
+                link_opts.include_dirs.push(PathBuf::from(
+                    args.next().ok_or("missing --include-dir value")?,
+                ));
+            }
+            "--lib-dir" => {
+                link_opts.lib_dirs.push(PathBuf::from(
+                    args.next().ok_or("missing --lib-dir value")?,
+                ));
+            }
+            "--link-lib" => {
+                link_opts
+                    .extra_libs
+                    .push(args.next().ok_or("missing --link-lib value")?);
+            }
+            "--extra-cflag" => {
+                link_opts
+                    .extra_cflags
+                    .push(args.next().ok_or("missing --extra-cflag value")?);
+            }
+            "--shared" => link_opts.shared_lib = true,
             "--emit-ir" => {
                 emit_ir = Some(PathBuf::from(args.next().ok_or("missing --emit-ir value")?))
             }
@@ -86,12 +137,59 @@ fn run() -> Result<(), String> {
     };
 
     let raw = fs::read(&input).map_err(|e| format!("failed to read {}: {e}", input.display()))?;
-    let image = load_binary(&raw).map_err(|e| format!("load error: {e}"))?;
+    let (image, ext_stubs, guest_imports, init_array, dyn_seeds) = if dynamic_elf {
+        let mut dcfg = DynLoadConfig::default();
+        dcfg.search_paths.extend(lib_paths);
+        let resolved = resolve_dyn_closure(&raw, Some(&input), &dcfg)
+            .map_err(|e| format!("dyn_elf error: {e}"))?;
+        let mut seeds: BTreeSet<u64> = BTreeSet::new();
+        for &pc in &resolved.init_array {
+            seeds.insert(pc);
+        }
+        for lib in &resolved.guest_libraries {
+            for &va in lib.exported_symbols.values() {
+                if resolved.image.is_executable(va) {
+                    seeds.insert(va);
+                }
+            }
+        }
+        if let Ok(elf) = Elf::parse(&raw) {
+            for sym in &elf.syms {
+                if sym.st_type() == STT_FUNC
+                    && sym.st_value != 0
+                    && resolved.image.is_executable(sym.st_value)
+                {
+                    seeds.insert(sym.st_value);
+                }
+            }
+        }
+        (
+            resolved.image,
+            resolved.external_stubs,
+            resolved.guest_imports,
+            resolved.init_array,
+            seeds.into_iter().collect::<Vec<_>>(),
+        )
+    } else {
+        (
+            load_binary(&raw).map_err(|e| format!("load error: {e}"))?,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+    extra_seeds.extend(dyn_seeds);
     let cfg = LiftConfig {
         allow_unimplemented_traps: allow_traps,
+        dynamic_calls: dynamic_elf || !extra_seeds.is_empty(),
+        extra_seeds,
         ..Default::default()
     };
-    let lifted = lift_image(&image, &cfg).map_err(|e| format!("lift error: {e}"))?;
+    let mut lifted = lift_image(&image, &cfg).map_err(|e| format!("lift error: {e}"))?;
+    lifted.program.external_stubs = ext_stubs;
+    lifted.program.guest_imports = guest_imports;
+    lifted.program.init_array = init_array;
 
     let (program, opt_stats) = if do_opt {
         optimize_program(&lifted.program)
@@ -129,7 +227,7 @@ fn run() -> Result<(), String> {
                             .map_err(|e| e.to_string())?
                             .join(out_path)
                     };
-                    link_aarch64_binary(&artifact, &abs_out, compiler, android)?;
+                    link_aarch64_binary_with_opts(&artifact, &abs_out, compiler, android, &link_opts)?;
                 } else {
                     fs::write(out_path, &artifact.object_bytes).map_err(|e| e.to_string())?;
                 }

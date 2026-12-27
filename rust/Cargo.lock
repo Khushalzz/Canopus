@@ -88,6 +88,7 @@ dependencies = [
  "chimera-ir",
  "chimera-lift",
  "chimera-opt",
+ "goblin",
  "serde_json",
 ]
 

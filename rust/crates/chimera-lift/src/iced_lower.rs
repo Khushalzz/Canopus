@@ -1685,8 +1685,55 @@ pub fn try_lower_iced(
         _ => {}
     }
 
-    // 10. General integer ops missing from fast decoder (IMUL, MUL, IDIV, DIV, NEG, NOT, SHL/SHR/SAR, mem-operand ALU/CMP/TEST)
+    // 10. General integer ops missing from fast decoder (PUSH/POP, IMUL, MUL, IDIV, DIV, NEG, NOT, SHL/SHR/SAR, mem-operand ALU/CMP/TEST)
     match mnem {
+        Mnemonic::Push if insn.op_count() == 1 => {
+            let sw = match insn.op_kind(0) {
+                OpKind::Register => LowerCtx::scalar_op_width(&insn, 0).unwrap_or(64),
+                OpKind::Memory => LowerCtx::scalar_op_width(&insn, 0).unwrap_or(64),
+                _ => 64,
+            };
+            if let Some(v) = ctx.read_scalar_op(&insn, 0, sw) {
+                let v64 = if sw == 64 {
+                    v
+                } else {
+                    let o = ctx.fresh(Ty::Bits(64));
+                    ctx.effects.push(Effect::Cast {
+                        out: o,
+                        src: v,
+                        kind: "sext".into(),
+                    });
+                    LowerCtx::atom(o)
+                };
+                ctx.effects.push(Effect::Push64 {
+                    stack_reg: "rsp".into(),
+                    src: v64,
+                });
+                return IcedLowerOutcome::Continue { next_pc };
+            }
+        }
+        Mnemonic::Pop if insn.op_count() == 1 => {
+            let out = ctx.fresh(Ty::Bits(64));
+            ctx.effects.push(Effect::Pop64 {
+                out,
+                stack_reg: "rsp".into(),
+            });
+            let dw = LowerCtx::scalar_op_width(&insn, 0).unwrap_or(64);
+            let val = if dw == 64 {
+                LowerCtx::atom(out)
+            } else {
+                let t = ctx.fresh(Ty::Bits(dw));
+                ctx.effects.push(Effect::Cast {
+                    out: t,
+                    src: LowerCtx::atom(out),
+                    kind: "trunc".into(),
+                });
+                LowerCtx::atom(t)
+            };
+            if ctx.write_scalar_op(&insn, 0, val).is_some() {
+                return IcedLowerOutcome::Continue { next_pc };
+            }
+        }
         Mnemonic::Imul if insn.op_count() == 2 || insn.op_count() == 3 => {
             if let Some(w) = LowerCtx::scalar_op_width(&insn, 0) {
                 let (li, ri) = if insn.op_count() == 3 { (1, 2) } else { (0, 1) };

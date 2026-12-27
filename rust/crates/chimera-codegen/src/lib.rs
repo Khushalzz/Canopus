@@ -15,6 +15,7 @@ const FLAGS: [&str; 6] = ["CF", "ZF", "SF", "OF", "PF", "AF"];
 #[derive(Default)]
 struct Emitter {
     text: String,
+    unimpl_counter: usize,
     regs: HashMap<String, usize>,
     blocks: BTreeMap<Key, usize>,
     temps: HashMap<u16, (Ty, usize)>,
@@ -23,6 +24,10 @@ struct Emitter {
     serial: usize,
 }
 impl Emitter {
+    fn next_unimpl_id(&mut self) -> usize {
+        self.unimpl_counter += 1;
+        self.unimpl_counter
+    }
     fn line(&mut self, s: impl AsRef<str>) {
         writeln!(self.text, "{}", s.as_ref()).unwrap();
     }
@@ -577,6 +582,9 @@ sub x1, x1, x4",
                 self.stack_pop(stack_reg, None)?;
                 self.save(*out, 0)?;
             }
+            Effect::F80 { f80_op, .. } => {
+                return Err(format!("ARM64 F80 helper lowering for `{f80_op}` not yet linked"));
+            }
             Effect::CheckTarget { src, expected } => {
                 if src.ty() != Ty::Bits(64) {
                     return Err("target check requires i64".into());
@@ -819,6 +827,25 @@ sub x1, x1, x4",
                 self.line("and x0, x0, #255\nmov x8, #93\nsvc #0\nbrk #0");
             }
             Terminator::GuestTrap => self.line("b .fault"),
+            Terminator::UnimplementedTrap { kind, pc, text } => {
+                let msg = format!("CHIMERA: unimplemented {kind} at guest 0x{pc:x}: {text}\n");
+                let bytes = msg.as_bytes();
+                let lbl = format!(".unimpl_msg_{}", self.next_unimpl_id());
+                let skip = format!(".unimpl_code_{}", self.unimpl_counter);
+                self.line(format!("b {skip}"));
+                self.line(".section .rodata");
+                self.line(format!("{lbl}:"));
+                let csv = bytes.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
+                self.line(format!(".byte {csv}"));
+                self.line(".text");
+                self.line(format!("{skip}:"));
+                self.line("mov x0, #2");
+                self.line(format!("adrp x1, {lbl}"));
+                self.line(format!("add x1, x1, :lo12:{lbl}"));
+                self.imm(2, bytes.len() as u64);
+                self.line("mov x8, #64\nsvc #0");
+                self.line("mov x0, #124\nmov x8, #93\nsvc #0\nbrk #0");
+            }
             Terminator::Syscall {
                 service,
                 args,

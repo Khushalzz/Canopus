@@ -285,6 +285,12 @@ pub enum Effect {
         /// 64-bit guest virtual address operand.
         addr: Atom,
     },
+    /// Verified IEEE 80-bit extended-precision (x87 F80) operation.
+    F80 {
+        f80_op: String,
+        outs: Vec<Value>,
+        ins: Vec<Atom>,
+    },
     /// Compare a guest scalar to one admitted static PC (never a dispatch key).
     CheckTarget {
         /// Guest scalar operand.
@@ -573,8 +579,14 @@ pub enum Terminator {
         /// Exit status operand.
         status: Atom,
     },
-    /// Modeled user-mode HLT trap.
+    /// Modeled user-mode HLT trap (status 125).
     GuestTrap,
+    /// Explicit unimplemented instruction or service trap (status 124).
+    UnimplementedTrap {
+        kind: String,
+        pc: u64,
+        text: String,
+    },
 }
 
 /// A memory segment image.

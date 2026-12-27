@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::ir::{Atom, ConstValue, Effect, Key, Program, Terminator, Ty, VValue};
+use crate::f80::{F80Cmp, F80};
 use crate::state::{mask, ArchState, Fault, Flag, GuestMemory, WritePolicy};
 
 /// Evaluation limits.
@@ -227,6 +228,13 @@ pub fn evaluate(program: &Program, options: &EvalOptions) -> Result<EvalResult, 
                     return Ok((v & 0xff) as u8);
                 }
                 Terminator::GuestTrap => return Err(Fault::GuestTrap),
+                Terminator::UnimplementedTrap { kind, pc, text } => {
+                    return Err(Fault::Unimplemented {
+                        kind: kind.clone(),
+                        pc: *pc,
+                        text: text.clone(),
+                    });
+                }
                 Terminator::Syscall {
                     service,
                     args,
@@ -317,10 +325,11 @@ pub fn evaluate(program: &Program, options: &EvalOptions) -> Result<EvalResult, 
             fault: None,
         }),
         Err(fault) => {
+            let status = if matches!(fault, Fault::Unimplemented { .. }) { 124 } else { 125 };
             let message = fault.to_string();
             err.extend_from_slice(format!("CHIMERA: {message}\n").as_bytes());
             Ok(EvalResult {
-                status: 125,
+                status,
                 stdout: out,
                 stderr: err,
                 steps,
@@ -798,6 +807,81 @@ fn apply_effect(
             }
             let data = vatom(src, frame)?;
             state.memory.write(address, &data, pc)?;
+        }
+        Effect::F80 { f80_op, outs, ins } => {
+            let read_arg = |idx: usize| -> Result<u64, Fault> {
+                let a = ins.get(idx).ok_or_else(|| {
+                    Fault::InvalidIr(format!("f80 {f80_op}: missing input {idx}"))
+                })?;
+                atom(a, frame)
+            };
+            let write_out = |frame: &mut Frame, idx: usize, val: u64| -> Result<(), Fault> {
+                let v = outs.get(idx).ok_or_else(|| {
+                    Fault::InvalidIr(format!("f80 {f80_op}: missing output {idx}"))
+                })?;
+                frame.temps.insert(v.id, val);
+                Ok(())
+            };
+            match f80_op.as_str() {
+                "add" | "sub" | "mul" | "div" => {
+                    let a = F80::new(read_arg(0)? as u16, read_arg(1)?);
+                    let b = F80::new(read_arg(2)? as u16, read_arg(3)?);
+                    let r = match f80_op.as_str() {
+                        "add" => a.add(b),
+                        "sub" => a.sub(b),
+                        "mul" => a.mul(b),
+                        _ => a.div(b),
+                    };
+                    write_out(frame, 0, r.se as u64)?;
+                    write_out(frame, 1, r.sig)?;
+                }
+                "sqrt" | "neg" | "abs" => {
+                    let a = F80::new(read_arg(0)? as u16, read_arg(1)?);
+                    let r = match f80_op.as_str() {
+                        "sqrt" => a.sqrt(),
+                        "neg" => a.neg(),
+                        _ => a.abs(),
+                    };
+                    write_out(frame, 0, r.se as u64)?;
+                    write_out(frame, 1, r.sig)?;
+                }
+                "from_f64" => {
+                    let r = F80::from_f64_bits(read_arg(0)?);
+                    write_out(frame, 0, r.se as u64)?;
+                    write_out(frame, 1, r.sig)?;
+                }
+                "to_f64" => {
+                    let a = F80::new(read_arg(0)? as u16, read_arg(1)?);
+                    write_out(frame, 0, a.to_f64_bits())?;
+                }
+                "from_i64" => {
+                    let r = F80::from_i64(read_arg(0)? as i64);
+                    write_out(frame, 0, r.se as u64)?;
+                    write_out(frame, 1, r.sig)?;
+                }
+                "to_i64_trunc" => {
+                    let a = F80::new(read_arg(0)? as u16, read_arg(1)?);
+                    write_out(frame, 0, a.to_i64_trunc() as u64)?;
+                }
+                "cmp" => {
+                    let a = F80::new(read_arg(0)? as u16, read_arg(1)?);
+                    let b = F80::new(read_arg(2)? as u16, read_arg(3)?);
+                    let code: u64 = match a.cmp_f80(b) {
+                        F80Cmp::Lt => 0,
+                        F80Cmp::Eq => 1,
+                        F80Cmp::Gt => 2,
+                        F80Cmp::Unordered => 3,
+                    };
+                    write_out(frame, 0, code)?;
+                }
+                _ => {
+                    return Err(Fault::Unimplemented {
+                        kind: "instruction".into(),
+                        pc,
+                        text: format!("unknown f80 op {f80_op}"),
+                    });
+                }
+            }
         }
     }
     let _ = (program, out, err, options, stdin_buf, stdin_cursor);

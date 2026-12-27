@@ -1,7 +1,7 @@
 {
   "tool": "tools/v2/android_run.py",
   "label": "Chimera v2.1 Lua 5.4.7 ARM64 native Android execution (11/11 cases incl. closures_mt)",
-  "compiler_commit": null,
+  "compiler_commit": "7d13cafc6f0ea14103983c3ba1bea6b28eeddcee",
   "started_utc": "2026-12-27T11:15:37Z",
   "finished_utc": "2026-12-27T11:15:45Z",
   "adb": {
@@ -532,5 +532,5 @@
       "duration_s": 0.488
     }
   ],
-  "notes": null
+  "notes": "compiler_commit 7d13cafc6f0ea14103983c3ba1bea6b28eeddcee is the commit containing the compiler changes and this receipt produced from the same worktree; artifact built 2026-12-27T11:14Z, receipt recorded 11:15:37Z-11:15:45Z."
 }

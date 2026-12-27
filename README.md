@@ -8,7 +8,7 @@
 
 Recompile existing binaries for architectures they were never built for.
 
-<img alt="v2.0.0 experimental release" src="https://img.shields.io/badge/v2.0.0-experimental-E67D48?style=flat-square">
+<img alt="v2.1.0 experimental release" src="https://img.shields.io/badge/v2.1.0-experimental-E67D48?style=flat-square">
 <img alt="Rust 1.88+" src="https://img.shields.io/badge/Rust-1.88%2B-E67D48?style=flat-square&logo=rust">
 <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-383D45?style=flat-square&logo=python">
 <a href="https://github.com/Khushalzz/Chimera/actions/workflows/ci.yml"><img alt="Core CI" src="https://github.com/Khushalzz/Chimera/actions/workflows/ci.yml/badge.svg?branch=develop/v2"></a>
@@ -61,6 +61,19 @@ flowchart LR
 One recorded Android case used arguments `a-z A-Z`, with input bytes corresponding to `hello world\n`. The actual stdout was `HELLO WORLD\n`, stderr was empty, and exit status was 0. All 34 cases matched the expectations including error paths, UTF-8, binary bytes and randomized inputs. The receipt records matching host/device hashes; its compiler_commit field is null, so it is associated with the checkpoint containing the evidence rather than an independently embedded compiler commit identifier.
 
 [Android execution receipt](evidence/v2/sprint4/apps/tr-android-receipt.json) · [Upstream provenance](evidence/v2/sprint4/apps/tr-provenance.json) · [Upstream license](evidence/v2/sprint4/apps/tr/LICENSE-sbase.txt) · [Reproduce the demo](docs/v2/TR-ANDROID.md)
+
+### Second application — Lua 5.4.7 (v2.1.0)
+
+Chimera also translates an independently built x86-64 [Lua 5.4.7](https://www.lua.org/) interpreter into native ARM64. The Linux x86-64 static ELF guest (`lua-x86`, SHA-256 `221433fe390fbe40d83aa52125b8a2e2ccd07b2a9891c712ac342bcc217cf469`, 3,002,096 bytes) is lifted once; ARM64 outputs are produced only by binary translation, never by compiling Lua for ARM.
+
+| Artifact | Verified checkpoint |
+|:--|:--|
+| Android ARM64 PIE | `lua-arm64-android`, 14,215,848 bytes, SHA-256 `32d92d7d64876207f494f82c9d55e5647d9c5b9337fa2301b147428fa31af761` |
+| Host differential oracle | `12/12` cases byte-identical (`qemu-aarch64 7.2.22` vs native `lua-x86`), plus `2/2` fail-closed exit-124 boundaries (`unpckhpd` in `math.sin`, x87 `fild` in `strtod`) |
+| Physical Android | `11/11` cases on Moto G51 5G (`ZD2224M2ZX`, Android 12 / SDK 31, `arm64-v8a`), including `closures_mt.lua`, `hello_sort.lua`, `coroutines_pcall.lua`; host/device hashes match |
+| Known boundaries | x87 `fld`/`fild`/`fstp`, remaining packed-double SSE2, and Windows PE admission of `lua-x86.exe` fail closed |
+
+[Android receipt](evidence/v2/lua/lua-android-receipt.json) · [Parity report](evidence/v2/lua/parity-report.json) · [Provenance](evidence/v2/lua/lua-provenance.json) · [Android manifest](evidence/v2/lua/android-manifest.json) · [Differential harness](evidence/v2/lua/run_lua_diff.py)
 
 ## Quick start
 
@@ -129,8 +142,8 @@ chimera inspect /bin/ls
 
 | Path | Evidence / status |
 |:--|:--|
-| x86-64 static-musl ELF → Android ARM64 | **Physically verified** for sbase tr (34 cases); earlier owned CLI fixtures also have device evidence |
-| x86-64 static-musl ELF → Linux ARM64 | **Oracle verified** for sbase tr and selected fixtures |
+| x86-64 static-musl ELF → Android ARM64 | **Physically verified** for sbase tr (34 cases) and Lua 5.4.7 (11 cases); earlier owned CLI fixtures also have device evidence |
+| x86-64 static-musl ELF → Linux ARM64 | **Oracle verified** for sbase tr, Lua 5.4.7 (12/12 functional + 2 fail-closed trap boundaries) and selected fixtures |
 | x86-64 PE32+ → ARM64 | **Host/oracle verified subset** of owned console fixtures; no arbitrary Windows/CRT application claim |
 | Strict x87/F80 and scalar floating point | **Incomplete**; exact subset and explicit refusal/traps only |
 | mmap/stdio/close/futex | **Restricted runtime**; checked anonymous mappings and selected stdio operations; futex wake does not establish threading support |

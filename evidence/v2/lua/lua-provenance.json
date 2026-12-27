@@ -13,8 +13,8 @@
       "format": "ELF64 x86-64 static non-PIE",
       "toolchain": "zig 0.17.1",
       "build_command": "zig cc -target x86_64-linux-musl -static -fno-pie -no-pie -O2 <src/*.c excluding luac.c> -lm -o build/lua/lua-x86",
-      "size_bytes": 2984568,
-      "sha256": "fab1c12fa1077e049fe0060d406239cb619f84861a25a909b246e07e02de5a70"
+      "size_bytes": 3002096,
+      "sha256": "221433fe390fbe40d83aa52125b8a2e2ccd07b2a9891c712ac342bcc217cf469"
     },
     "windows_x86_64_pe32_plus": {
       "path": "build/lua/lua-x86.exe",

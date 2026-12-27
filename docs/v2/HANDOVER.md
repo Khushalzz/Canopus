@@ -2,7 +2,7 @@
 
 **Active branch:** `develop/v2` (unified 2.x development).
 **Stable branch:** `main` (v1.7.0 — untouched; never commit 2.x work to `main`).
-**Package versions:** Python `2.0.0` (`pyproject.toml`, `chimera/__init__.py`), Rust workspace `2.0.0` (`rust/Cargo.toml`), normalized to `2.0.0` across the PyO3 FFI boundary.
+**Package versions:** Python `2.1.0` (`pyproject.toml`, `chimera/__init__.py`), Rust workspace `2.1.0` (`rust/Cargo.toml`), normalized to `2.1.0` across the PyO3 FFI boundary.
 
 Historical pre-consolidation handover notes (`v2/android-recompiler`, `sprint/*`, `worker-*`) are preserved in [HANDOVER-HISTORICAL.md](HANDOVER-HISTORICAL.md).
 
@@ -72,8 +72,9 @@ PYTHONPATH=.:tests ~/venvs/lifter/bin/python -m unittest discover -s tests -v
 
 ## Chimera v2.1–v2.2 Progress — Lua 5.4.7 (`agent/agent-lua-rust-20261227-0944-e3a9`)
 
+- **Tag:** `v2.1.0` on `develop/v2`; `main` remains frozen at `v1.7.0` (`10ba1dc`).
 - **Pinned upstream Lua 5.4.7 guest inputs** (`evidence/v2/lua/lua-provenance.json`, MIT `LICENSE`):
-  - Linux x86-64 static ELF `build/lua/lua-x86` (`zig 0.17.1`, `-O2`, SHA-256 `fab1c12fa1077e049fe0060d406239cb619f84861a25a909b246e07e02de5a70`).
+  - Linux x86-64 static ELF `build/lua/lua-x86` (`zig 0.17.1`, `-O2`, SHA-256 `221433fe390fbe40d83aa52125b8a2e2ccd07b2a9891c712ac342bcc217cf469`, `3,002,096` bytes).
   - Windows x86-64 PE32+ `build/lua/lua-x86.exe` (`x86_64-w64-mingw32-gcc`, `-O2 -s`, 108 imports across `KERNEL32.dll` + `msvcrt.dll`, SHA-256 `21df00126663a1c6797d430555cf5f1f0f0711369255c53d5ee81af9f550c094`).
 - **Rust compiler pipeline advances (`chimera-ir`, `chimera-opt`, `chimera-codegen`, `chimera-abi`, `chimera-lift`):**
   - Wired `chimera-opt` directly into `chimera-native`.

@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.1.0] — Lua 5.4.7 on Native ARM64 — 2026-12-27
+
+- Translate independently sourced Lua 5.4.7 x86-64 binaries to native ARM64: `lua-x86` (static x86-64 ELF, zig 0.17.1, SHA-256 `221433fe390fbe40d83aa52125b8a2e2ccd07b2a9891c712ac342bcc217cf469`, 3,002,096 bytes) is lifted once and emitted as `lua-arm64-musl` and the Android PIE `lua-arm64-android` (14,215,848 bytes, SHA-256 `32d92d7d64876207f494f82c9d55e5647d9c5b9337fa2301b147428fa31af761`).
+- Extend `chimera-ir`, `chimera-opt`, `chimera-codegen`, `chimera-abi` and `chimera-lift` with scalar IEEE-754 f32/f64 lowering, SSE2/NEON SIMD ops, indirect call/jump dispatch for Android PIE, bounded `--allow-dir` file runtime (`openat`/`readv`/`lseek`/`fstat`/`ioctl`/`brk`/`rt_sigaction`), and 108/108 `KERNEL32.dll` + `msvcrt.dll` thunk resolution for `lua-x86.exe`.
+- Differential parity (`qemu-aarch64 7.2.22` vs native `lua-x86`, `evidence/v2/lua/parity-report.json`): 12/12 corpus and CLI cases byte-identical, plus 2/2 fail-closed exit-124 boundaries (`unpckhpd` in `math.sin`, x87 `fild` in musl `strtod`).
+- Physical Android verification (`evidence/v2/lua/lua-android-receipt.json`): 11/11 cases passed on `moto g51 5G` (`ZD2224M2ZX`, Android 12 / SDK 31, `arm64-v8a`), including `closures_mt.lua`, `hello_sort.lua` and `coroutines_pcall.lua`; host and device artifact hashes match. The receipt now records `compiler_commit` `7d13caf`.
+- Resolve the `closures_mt.lua` stack-padding fault by zero-filling the modeled OS stack for real `process_entry` programs while keeping strict `.stack_defined` validation for synthetic IR tests.
+- Sync `evidence/v2/lua/lua-provenance.json` with the actual `lua-x86` binary recorded by `parity-report.json` and `SHA256SUMS` (previously stale after rebuild).
+- Known boundaries unchanged: x87 `fld`/`fild`/`fstp` (floating-point literals, `%f`), remaining packed-double SSE2 (`unpckhpd`, `shufpd`, `cvttpd2dq`), and Windows PE admission of `lua-x86.exe` (MinGW `.tls` directory) still fail closed.
+
 ## [2.0.0] — Experimental Native Recompiler — 2026-12-27
 
 - Restore and extend the binary lifter, typed IR and Rust native ARM64 code generator; preserve the v1.7 runtime mesh.

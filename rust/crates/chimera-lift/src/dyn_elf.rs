@@ -647,7 +647,7 @@ fn read_i64_le(bytes: &[u8], off: usize) -> Option<i64> {
     read_u64_le(bytes, off).map(|v| v as i64)
 }
 
-fn read_bytes_va<'a>(segs: &'a [Segment], va: u64, len: usize) -> Option<&'a [u8]> {
+fn read_bytes_va(segs: &[Segment], va: u64, len: usize) -> Option<&[u8]> {
     let end_va = va.checked_add(len as u64)?;
     for seg in segs {
         let seg_end = seg.vaddr.checked_add(seg.data.len() as u64)?;
@@ -883,7 +883,7 @@ fn parse_rela_table(
     if table_sz == 0 {
         return Ok(Vec::new());
     }
-    if ent_sz != 24 || table_sz % ent_sz != 0 {
+    if ent_sz != 24 || !table_sz.is_multiple_of(ent_sz) {
         return Err(DynElfError::MalformedDynamic(format!(
             "invalid RELA table geometry (size={table_sz}, ent={ent_sz})"
         )));

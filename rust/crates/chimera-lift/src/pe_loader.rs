@@ -300,8 +300,8 @@ fn apply_relocations(
         let Ok(block) = block_res else {
             continue;
         };
-        for chunk in block.bytes.chunks_exact(2) {
-            let word = u16::from_le_bytes([chunk[0], chunk[1]]);
+        for chunk in block.bytes.as_chunks::<2>().0 {
+            let word = u16::from_le_bytes(*chunk);
             let rtype = word >> 12;
             let off = (word & 0x0FFF) as u32;
             if rtype == IMAGE_REL_BASED_ABSOLUTE {

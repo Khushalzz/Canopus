@@ -92,6 +92,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "chimera-opt"
+version = "1.7.0"
+dependencies = [
+ "chimera-ir",
+]
+
+[[package]]
 name = "chimera-rt"
 version = "1.7.0"
 dependencies = [

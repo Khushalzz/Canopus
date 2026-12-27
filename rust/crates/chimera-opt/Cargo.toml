@@ -1,0 +1,12 @@
+[package]
+name = "chimera-opt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure-Rust verified optimization passes over chimera-ir Programs (constant folding, dead flag & SSA elimination, unreachable block pruning)"
+
+[dependencies]
+chimera-ir = { path = "../chimera-ir" }

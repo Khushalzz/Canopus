@@ -1,48 +1,39 @@
-# Chimera Master Roadmap: v2.0 -> v2.5 -> v3.0 -> v3.5
+# Chimera 2.x — unified development roadmap
 
-Branch-gated engineering plan for evolving Chimera from a verified AOT ARM64 recompiler into a 100% pure-Rust native Windows-on-Android execution engine (CPU, Win32 OS ABI, threads, 2D GUI, audio, and 3D GPU/shaders).
+**Active development:** `develop/v2`. **Stable release:** `main` (v1.7.0). The previous sandbox v2.5/v3.0/v3.5 labels were research-track names, not released versions. Their source and history are consolidated here; all future public milestones use the 2.x sequence. No new tag or release is implied by this branch.
 
-## Non-Negotiable Invariants
+## Release milestones
 
-1. **`main` stays untouched (v1.7.0).** All v2/v2.5/v3 work lives on dedicated feature branches until its hardware exit gate passes.
-2. **Zero third-party emulator wrapping.** No QEMU, Box64, FEX, or Rosetta performs guest execution in production. `qemu-aarch64` is a host observation oracle only, never a substitute for physical Android verification.
-3. **Never weaken admission or validation.** Unsupported instructions or services fail loudly (`UnimplementedTrap`, exit `124`) or require explicit experimental flags; no silent UB or skipped checks.
-4. **100% Pure Rust Core.** All new crates enforce `#![forbid(unsafe_code)]` except at explicit, minimal FFI boundaries (`chimera-rt`, Android NDK `ANativeWindow`/`AAudio`/Vulkan bindings).
-5. **Physical Android Hardware Gate.** Target reference device: Moto G51 5G (`arm64-v8a` / `aarch64`, Adreno 619, Android 12 / SDK 31, ADB `/data/local/tmp`).
+| Version | Goal | Required evidence before release |
+|---|---|---|
+| 2.0 | Experimental native recompiler foundation | Unified compiler/IR contracts, regression suite, reproducible ELF/PE subset; physical Android execution of an independently sourced CLI; document unsupported paths |
+| 2.1 | Linux application compatibility | Strict x87 admission and exact semantics, broader musl startup/stdio/syscalls, bounded guest file access; genuine Linux utilities |
+| 2.2 | Windows application compatibility | PE32+, validated imports, CRT/DLL/Win32 services; independent Windows utility parity and device execution |
+| 2.3 | Rust-native compiler pipeline | Rust lifter + optimizer + native emitter end to end, differential results against reference; bounded fallback and truthful unsupported paths |
+| 2.4 | Android application packaging and media | Installable APK, native interaction, real rendering/audio/input on hardware |
+| 2.5 | Graphics and shader compatibility | Validated shader interfaces and semantics, real GPU-backed D3D/GLES/Vulkan rendering, device evidence |
+| 2.6 | Real application and game demos | Independently sourced, licensed PC applications and a terminal or graphical game with reproducible device runs |
+| 2.7 | Runtime completeness | Wider ABI and thread correctness, memory safety and resource-limit checks |
+| 2.8 | Performance | Representative cold/warm execution and memory measurements versus native/reference baselines |
+| 2.9 | Hardening and portability | Full regression and fuzzing, documented compatibility matrix and packaging across supported hosts |
 
-## Branch Matrix & Execution Order
+These are scope targets, not promised dates or a claim that all components are complete. Reserve 3.0 for a later independently justified architectural milestone.
 
-| Track | Branch | Version | Core Deliverable | Depends On | Spec File |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **1** | `v2/sprint4-clean` | **v2.0** | Real Windows PE32+ (`win_fnv1a.exe`) native on Android | `cf9c2e5` | [v2.0-branch-sprint4-clean.md](./v2.0-branch-sprint4-clean.md) |
-| **2** | `v2.5/rust-lifter` | **v2.5** | Pure-Rust `chimera-lift` (`iced-x86` + `goblin`), x87/SSE2, hybrid AOT+JIT | Track 1 | [v2.5-branch-rust-lifter.md](./v2.5-branch-rust-lifter.md) |
-| **3** | `v2.5/win32-runtime` | **v2.5** | `chimera-rt` Win32 CRT, virtual `C:\`, DLL loader, threads/TSO/SEH | Track 1 (parallel w/ 2) | [v2.5-branch-win32-runtime.md](./v2.5-branch-win32-runtime.md) |
-| **4** | `v3.0/android-surface-audio` | **v3.0** | `user32`/`gdi32` -> `ANativeWindow`, `AAudio` ring buffer, touch/XInput | Track 3 | [v3.0-branch-android-surface-audio.md](./v3.0-branch-android-surface-audio.md) |
-| **5** | `v3.5/gpu-shaders` | **v3.5** | `chimera-gpu` (GLES 3.2 -> Vulkan 1.1) + `chimera-shader` (DXBC/DXIL -> SPIR-V) | Track 4 | [v3.5-branch-gpu-shaders.md](./v3.5-branch-gpu-shaders.md) |
+## Integration status and rules
 
-## Target Rust Workspace Layout
+- Preserves the earlier Step 5/Astra/Gemini physical-Android checkpoint `cf9c2e5`, GLM branch `5f77e2b`, and recovered Gemini source history `d2234e0`. The latter corresponds to sandbox tip `84ab0ee`.
+- Standalone F80 kernels, typed IR, explicit unsupported traps, restricted optimizer/lifter, Win32/media/GPU/shader scaffolds and Android native host source are retained. An implementation or cross-compiled library is not proof of application compatibility, a live GPU renderer or a working APK.
+- The merged F80 representation uses the shared Python/Rust contract; the interpreter currently admits exact integer/f64 conversions and comparisons only. Full rounding, state and exception semantics, strict x87 lifting, and native lowering remain open. Rust code generation rejects permitted guest directories until its checked native file runtime is implemented.
+- Preserve the Python reference implementation, all historical evidence and stable v1.7 behavior. Never silently lower unsupported instructions to guesses. Use QEMU only as an independent execution oracle, not in the final native execution path.
+- Previously recorded receipts apply to their original commits and environment; rerun the unified branch before claiming new parity. No release until milestone gates have passed.
 
-```text
-rust/crates/
-  chimera-core      # Stable metadata & error types (v1.7)
-  chimera-binary    # ELF/PE/Mach-O/APK/WASM inspector (v1.7)
-  chimera-ir        # Typed SSA IR, 80-bit F80 engine, interpreter (v2.0)
-  chimera-codegen   # AArch64 native emitter & ELF64/Android PIE linker (v2.0)
-  chimera-abi       # Win32 thunk registry, virtual C:, TSO/SEH, media traits (v2.5/v3.0 foundation)
-  chimera-lift      # [Branch 2] Pure-Rust x86-64/PE32+/ELF64 lifter + hybrid JIT fallback
-  chimera-rt        # [Branch 3] Live AArch64 Win32 runtime shims, DLL loader, threads, SEH
-  chimera-android   # [Branch 4] ANativeWindow/AHardwareBuffer, AAudio, Android input & APK shell
-  chimera-gpu       # [Branch 5] Internal GPU command-buffer IR, GLES 3.2 & Vulkan 1.1 backends
-  chimera-shader    # [Branch 5] Pure-Rust DXBC / DXIL -> SPIR-V shader translator
-```
+## Historical design specifications
 
-## Current Verified State
+Retained for engineering context, not as separate active development tracks:
+- [Initial release gate](history/release-gate.md)
+- [Rust lifter](history/rust-lifter.md)
+- [Windows runtime](history/win32-runtime.md)
+- [Android surface and audio](history/android-media.md)
+- [GPU and shader architecture](history/gpu-shaders.md)
 
-- **Active branch:** `v2/sprint4-clean` (forked from physical-Android-verified `cf9c2e5`).
-- **Committed milestones:**
-  - `ea2cf5e` — Stage 1: CLI hardening (16KB `PT_LOAD`, zero `DT_TEXTREL`, atomic staging, strict headers).
-  - `7638f18` — Stage 2: DBT block cap raised to `4096` + conditional join `maybe_defined` tracking.
-  - `a86f5bd` — Stage 3: Standalone Python & Rust 80-bit `F80` engine (1,152 hardware x87 vectors matched bit-for-bit).
-  - `c87457f` — v2.5/v3.0 Foundation: `chimera-abi` crate (thunks, virtual `C:\` & Registry, TSO/SEH, media traits).
-  - `b934cb3` — Stage 4: Live `Effect::F80` evaluation + `UnimplementedTrap` (`exit 124`) in `chimera-ir` and `chimera-codegen`.
-- **In progress:** Stage 5 (`win_fnv1a.exe` -> `win_fnv1a-arm64` verified 4/4 on `qemu-aarch64`; Android NDK r30 link + seccomp audit + receipt pending).
+See [v2 handover](../v2/HANDOVER.md) and [blockers](../v2/BLOCKERS.md) for earlier commands and evidence.

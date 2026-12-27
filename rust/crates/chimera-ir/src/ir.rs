@@ -285,12 +285,6 @@ pub enum Effect {
         /// 64-bit guest virtual address operand.
         addr: Atom,
     },
-    /// Verified IEEE 80-bit extended-precision (x87 F80) operation.
-    F80 {
-        f80_op: String,
-        outs: Vec<Value>,
-        ins: Vec<Atom>,
-    },
     /// Compare a guest scalar to one admitted static PC (never a dispatch key).
     CheckTarget {
         /// Guest scalar operand.
@@ -482,6 +476,17 @@ pub enum Effect {
         #[serde(default = "default_one")]
         alignment: u8,
     },
+    /// 80-bit x87 extended operation over `(se, m)` pairs (see `F80_SIGNATURES`
+    /// in the Python schema). `rm` operands are the x87 RC field.
+    F80 {
+        /// Operation name.
+        #[serde(rename = "f80", alias = "f80_op")]
+        f80_op: String,
+        /// Result values, in signature order.
+        outs: Vec<Value>,
+        /// Operands, in signature order.
+        ins: Vec<Atom>,
+    },
 }
 
 /// Block terminator.
@@ -581,10 +586,14 @@ pub enum Terminator {
     },
     /// Modeled user-mode HLT trap (status 125).
     GuestTrap,
-    /// Explicit unimplemented instruction or service trap (status 124).
+    /// Opt-in trap for an instruction or service this model lacks. Structurally
+    /// distinct from `GuestTrap`; exits 124 instead of 125.
     UnimplementedTrap {
+        /// `instruction` or `service`.
         kind: String,
+        /// Guest PC of the missing instruction or service.
         pc: u64,
+        /// Human-readable description, e.g. `fld xword ptr [rbp - 0x90]`.
         text: String,
     },
 }
@@ -673,6 +682,10 @@ pub struct Program {
     /// Native loader constructs the guest stack from host arguments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_entry: Option<ProcessEntry>,
+    /// Read-only host directories a guest may open; absolute, normalized, fixed
+    /// at translation time. Empty means no file access.
+    #[serde(default)]
+    pub permitted_dirs: Vec<String>,
 }
 
 impl Program {

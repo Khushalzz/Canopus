@@ -27,7 +27,8 @@ fn mask_bits(val: u64, bits: u8) -> u64 {
 fn eval_const_alu(alu: &str, lhs: u64, rhs: u64, bits: u8) -> Option<u64> {
     let l = mask_bits(lhs, bits);
     let r = mask_bits(rhs, bits);
-    let shift = (r & 63) as u32;
+    if matches!(alu, "shl" | "lshr") && !matches!(bits, 32 | 64) { return None; }
+    let shift = (r & u64::from(bits.saturating_sub(1))) as u32;
     let res = match alu {
         "add" => l.wrapping_add(r),
         "sub" => l.wrapping_sub(r),

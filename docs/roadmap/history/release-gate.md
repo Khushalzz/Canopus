@@ -1,3 +1,5 @@
+> Historical engineering proposal. Branch names, version labels and status claims below describe the original planning checkpoint, not current releases. See the [unified roadmap](../README.md).
+
 # Branch 1: `v2/sprint4-clean` (v2.0 Release Gate)
 
 **Goal:** Translate a real freestanding x86-64 Windows PE32+ executable (`win_fnv1a.exe`) into a standalone Android `arm64-v8a` PIE binary and verify byte-for-byte execution on physical Moto G51 hardware.

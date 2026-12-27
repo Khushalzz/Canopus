@@ -233,7 +233,7 @@ pub fn evaluate(program: &Program, options: &EvalOptions) -> Result<EvalResult, 
                         kind: kind.clone(),
                         pc: *pc,
                         text: text.clone(),
-                    });
+                    })
                 }
                 Terminator::Syscall {
                     service,
@@ -325,9 +325,13 @@ pub fn evaluate(program: &Program, options: &EvalOptions) -> Result<EvalResult, 
             fault: None,
         }),
         Err(fault) => {
-            let status = if matches!(fault, Fault::Unimplemented { .. }) { 124 } else { 125 };
             let message = fault.to_string();
             err.extend_from_slice(format!("CHIMERA: {message}\n").as_bytes());
+            // An unimplemented instruction or service is never reported as a guest fault.
+            let status = match fault {
+                Fault::Unimplemented { .. } => 124,
+                _ => 125,
+            };
             Ok(EvalResult {
                 status,
                 stdout: out,
@@ -809,78 +813,46 @@ fn apply_effect(
             state.memory.write(address, &data, pc)?;
         }
         Effect::F80 { f80_op, outs, ins } => {
-            let read_arg = |idx: usize| -> Result<u64, Fault> {
-                let a = ins.get(idx).ok_or_else(|| {
-                    Fault::InvalidIr(format!("f80 {f80_op}: missing input {idx}"))
-                })?;
-                atom(a, frame)
+            // Only exact conversions/comparisons are admitted under the shared
+            // contract. Arithmetic kernels alone do not model RC or exception outputs.
+            let (input_widths, output_widths): (&[u8], &[u8]) = match f80_op.as_str() {
+                "from_i16" => (&[16], &[16, 64]),
+                "from_i32" => (&[32], &[16, 64]),
+                "from_i64" | "from_f64" => (&[64], &[16, 64]),
+                "cmp" => (&[16, 64, 16, 64], &[8]),
+                _ => return Err(Fault::Unsupported(format!(
+                    "f80 effect {f80_op:?} needs rounding/exception integration"
+                ))),
             };
-            let write_out = |frame: &mut Frame, idx: usize, val: u64| -> Result<(), Fault> {
-                let v = outs.get(idx).ok_or_else(|| {
-                    Fault::InvalidIr(format!("f80 {f80_op}: missing output {idx}"))
-                })?;
-                frame.temps.insert(v.id, val);
-                Ok(())
-            };
-            match f80_op.as_str() {
-                "add" | "sub" | "mul" | "div" => {
-                    let a = F80::new(read_arg(0)? as u16, read_arg(1)?);
-                    let b = F80::new(read_arg(2)? as u16, read_arg(3)?);
-                    let r = match f80_op.as_str() {
-                        "add" => a.add(b),
-                        "sub" => a.sub(b),
-                        "mul" => a.mul(b),
-                        _ => a.div(b),
-                    };
-                    write_out(frame, 0, r.se as u64)?;
-                    write_out(frame, 1, r.sig)?;
-                }
-                "sqrt" | "neg" | "abs" => {
-                    let a = F80::new(read_arg(0)? as u16, read_arg(1)?);
-                    let r = match f80_op.as_str() {
-                        "sqrt" => a.sqrt(),
-                        "neg" => a.neg(),
-                        _ => a.abs(),
-                    };
-                    write_out(frame, 0, r.se as u64)?;
-                    write_out(frame, 1, r.sig)?;
-                }
-                "from_f64" => {
-                    let r = F80::from_f64_bits(read_arg(0)?);
-                    write_out(frame, 0, r.se as u64)?;
-                    write_out(frame, 1, r.sig)?;
-                }
-                "to_f64" => {
-                    let a = F80::new(read_arg(0)? as u16, read_arg(1)?);
-                    write_out(frame, 0, a.to_f64_bits())?;
-                }
-                "from_i64" => {
-                    let r = F80::from_i64(read_arg(0)? as i64);
-                    write_out(frame, 0, r.se as u64)?;
-                    write_out(frame, 1, r.sig)?;
-                }
-                "to_i64_trunc" => {
-                    let a = F80::new(read_arg(0)? as u16, read_arg(1)?);
-                    write_out(frame, 0, a.to_i64_trunc() as u64)?;
-                }
+            if ins.len() != input_widths.len() || outs.len() != output_widths.len()
+                || ins.iter().zip(input_widths).any(|(a,w)| a.ty() != Ty::Bits(*w))
+                || outs.iter().zip(output_widths).any(|(v,w)| v.ty != Ty::Bits(*w))
+            {
+                return Err(Fault::InvalidIr(format!("invalid f80 signature for {f80_op}")));
+            }
+            let args = ins.iter().map(|a| atom(a, frame)).collect::<Result<Vec<_>, _>>()?;
+            let results = match f80_op.as_str() {
                 "cmp" => {
-                    let a = F80::new(read_arg(0)? as u16, read_arg(1)?);
-                    let b = F80::new(read_arg(2)? as u16, read_arg(3)?);
-                    let code: u64 = match a.cmp_f80(b) {
-                        F80Cmp::Lt => 0,
-                        F80Cmp::Eq => 1,
-                        F80Cmp::Gt => 2,
+                    let a = F80::new(args[0] as u16, args[1]);
+                    let b = F80::new(args[2] as u16, args[3]);
+                    let code = match a.cmp_f80(b) {
+                        F80Cmp::Lt => 0, F80Cmp::Eq => 1, F80Cmp::Gt => 2,
                         F80Cmp::Unordered => 3,
                     };
-                    write_out(frame, 0, code)?;
+                    vec![code]
                 }
                 _ => {
-                    return Err(Fault::Unimplemented {
-                        kind: "instruction".into(),
-                        pc,
-                        text: format!("unknown f80 op {f80_op}"),
-                    });
+                    let r = match f80_op.as_str() {
+                        "from_i16" => F80::from_i64(args[0] as i16 as i64),
+                        "from_i32" => F80::from_i64(args[0] as i32 as i64),
+                        "from_i64" => F80::from_i64(args[0] as i64),
+                        _ => F80::from_f64_bits(args[0]),
+                    };
+                    vec![r.se as u64, r.sig]
                 }
+            };
+            for (out, result) in outs.iter().zip(results) {
+                frame.temps.insert(out.id, result);
             }
         }
     }

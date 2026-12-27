@@ -1,5 +1,7 @@
 # Chimera v2.0 — Sprint 4 Plan (`v2/sprint4-clean`)
 
+> Historical sprint plan. Use the [unified 2.x roadmap](../roadmap/README.md) for current branch names and release scope.
+
 **Base commit:** `cf9c2e5` (*Sprint 4: verify physical Android S3 execution and add unified chimera compile CLI*)  
 **Branch:** `v2/sprint4-clean` (clean fork off `cf9c2e5`; `main` stays on stable `v1.7.0`)  
 **Release target:** `v2.0.0-preview.1` — **1 real unmodified x86-64 Windows console `.exe` running natively on physical Android ARM64 hardware** (`moto g51 5G`, `arm64-v8a`, Android 12 / SDK 31) alongside the verified musl baseline.

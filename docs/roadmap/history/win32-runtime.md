@@ -1,3 +1,5 @@
+> Historical engineering proposal. Branch names, version labels and status claims below describe the original planning checkpoint, not current releases. See the [unified roadmap](../README.md).
+
 # Branch 3: `v2.5/win32-runtime` (Real Windows CLI, DLLs & Multi-Threading)
 
 **Forks from:** `v2/sprint4-clean` (can run in parallel with Branch 2, merges after M2.1)  

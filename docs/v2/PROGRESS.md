@@ -1,5 +1,7 @@
 # Chimera v2.0 — Progress Log
 
+> **Integration update:** GLM and recovered Gemini research histories are consolidated into `develop/v2`; see [the unified roadmap](../roadmap/README.md). Prior receipts remain scoped to their original commits.
+
 ## Sprint III, 2026-12-26
 
 Four musl binaries matched original x86, Python and generated Linux ARM64 under QEMU in 24 cases. One translation per application handled all arguments. String used 651 blocks, argv/stdio 22,442, malloc/free 22,303 and binary stdin with argc-sized allocation 2,184. The latter three used explicit unsupported-path traps. Eight over-budget starts were rejected. The ARM64 Android PIEs linked with 16 KiB segment alignment. No device was attached.

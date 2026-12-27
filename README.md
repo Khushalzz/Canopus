@@ -23,6 +23,8 @@ Inspect executable artifacts, resolve compatible runtimes, and execute trusted w
 
 ## Overview
 
+> **Development branch:** This checkout contains the experimental 2.x native recompiler research. The released v1.7.0 architecture described below remains stable on `main`. See the [unified 2.x roadmap](docs/roadmap/README.md) for current scope and verification gates.
+
 Chimera gives heterogeneous executable formats and runtime environments a common control plane. Instead of guessing which emulator, compatibility layer, or native loader to use, inspect the binary first. Discover the host's capabilities. Produce an explicit execution plan. Run only through the selected, admitted backend.
 
 | Compatibility | Performance | Security |

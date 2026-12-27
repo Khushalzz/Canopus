@@ -1,15 +1,7 @@
 use chimera_ir::{
-    evaluate, Atom, Block, ConstValue, Effect, EvalOptions, Key, Program, RegDecl, Terminator, Ty,
+    evaluate, Atom, Block, ConstValue, Effect, EvalOptions, Key, Program, Terminator, Ty,
     Value,
 };
-
-fn v(id: u16) -> Value {
-    Value { id, ty: Ty::Bits(64) }
-}
-
-fn va(id: u16) -> Atom {
-    Atom::Value { id, ty: Ty::Bits(64) }
-}
 
 fn ci(value: u64) -> Atom {
     Atom::Const {
@@ -19,67 +11,30 @@ fn ci(value: u64) -> Atom {
 }
 
 #[test]
-fn interpreter_evaluates_live_f80_pipeline_and_json_roundtrips() {
-    let entry = Key {
-        pc: 0x1000,
-        context: vec![],
-    };
+fn interpreter_evaluates_canonical_f80_comparison_and_json_roundtrips() {
+    let entry = Key { pc: 0x1000, context: vec![] };
+    let value = |id, width| Value { id, ty: Ty::Bits(width) };
+    let atom = |id, width| Atom::Value { id, ty: Ty::Bits(width) };
     let program = Program {
-        registers: vec![RegDecl {
-            name: "rax".into(),
-            width: 64,
-        }],
-        initial_regs: vec![],
-        initial_flags: vec![],
-        segments: vec![],
-        stack: None,
-        entry: entry.clone(),
+        registers: vec![], initial_regs: vec![], initial_flags: vec![],
+        segments: vec![], stack: None, entry: entry.clone(),
         blocks: vec![Block {
             key: entry,
             effects: vec![
-                // a = F80::from_i64(9)
-                Effect::F80 {
-                    f80_op: "from_i64".into(),
-                    outs: vec![v(1), v(2)],
-                    ins: vec![ci(9)],
-                },
-                // r = sqrt(a) = 3.0
-                Effect::F80 {
-                    f80_op: "sqrt".into(),
-                    outs: vec![v(3), v(4)],
-                    ins: vec![va(1), va(2)],
-                },
-                // b = F80::from_i64(4)
-                Effect::F80 {
-                    f80_op: "from_i64".into(),
-                    outs: vec![v(5), v(6)],
-                    ins: vec![ci(4)],
-                },
-                // sum = r + b = 7.0
-                Effect::F80 {
-                    f80_op: "add".into(),
-                    outs: vec![v(7), v(8)],
-                    ins: vec![va(3), va(4), va(5), va(6)],
-                },
-                // status = to_i64_trunc(sum) = 7
-                Effect::F80 {
-                    f80_op: "to_i64_trunc".into(),
-                    outs: vec![v(9)],
-                    ins: vec![va(7), va(8)],
-                },
+                Effect::F80 { f80_op: "from_i64".into(), outs: vec![value(1,16),value(2,64)], ins: vec![ci(7)] },
+                Effect::F80 { f80_op: "from_i64".into(), outs: vec![value(3,16),value(4,64)], ins: vec![ci(4)] },
+                Effect::F80 { f80_op: "cmp".into(), outs: vec![value(5,8)], ins: vec![atom(1,16),atom(2,64),atom(3,16),atom(4,64)] },
+                Effect::Cast { out: value(6,64), src: atom(5,8), kind: "zext".into() },
             ],
-            terminator: Terminator::Exit { status: va(9) },
+            terminator: Terminator::Exit { status: atom(6,64) },
         }],
-        vector_registers: vec![],
-        initial_vectors: vec![],
-        linux_runtime: false,
-        process_entry: None,
+        vector_registers: vec![], initial_vectors: vec![], linux_runtime: false,
+        process_entry: None, permitted_dirs: vec![],
     };
-
-    let json = program.to_json().expect("serialize F80 program");
-    let parsed = Program::from_json(&json).expect("deserialize F80 program");
-    let res = evaluate(&parsed, &EvalOptions::default()).expect("evaluate F80 program");
-    assert_eq!(res.status, 7);
+    let json = program.to_json().expect("serialize");
+    let parsed = Program::from_json(&json).expect("deserialize");
+    let res = evaluate(&parsed, &EvalOptions::default()).expect("evaluate");
+    assert_eq!(res.status, 2);
     assert!(res.fault.is_none());
 }
 
@@ -105,6 +60,7 @@ fn unimplemented_trap_exits_124_distinct_from_guest_hlt_125() {
         initial_vectors: vec![],
         linux_runtime: true,
         process_entry: None,
+        permitted_dirs: vec![],
     };
 
     let unimpl = make_prog(Terminator::UnimplementedTrap {

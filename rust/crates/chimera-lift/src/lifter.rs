@@ -363,22 +363,13 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                     bb.write_reg(reg, BlockBuilder::atom(out), 64);
                     pc = next_pc;
                 }
-                Op::X87Arith { op, st_index: _ } => {
-                    let lhs_s = bb.read_reg(Reg64::Rax, 64);
-                    let lhs_e = bb.read_reg(Reg64::Rcx, 16);
-                    let rhs_s = bb.read_reg(Reg64::Rdx, 64);
-                    let rhs_e = bb.read_reg(Reg64::Rbx, 16);
-                    let out_s = bb.fresh(Ty::Bits(64));
-                    let out_e = bb.fresh(Ty::Bits(16));
-                    let out_f = bb.fresh(Ty::Bits(8));
-                    bb.effects.push(Effect::F80 {
-                        f80_op: op.to_string(),
-                        outs: vec![out_s, out_e, out_f],
-                        ins: vec![lhs_s, lhs_e, rhs_s, rhs_e],
+                Op::X87Arith { .. } => {
+                    // The standalone F80 arithmetic exists, but architectural x87
+                    // stack, control-word and exception semantics are not lowered.
+                    return Err(LiftError::UnsupportedOpcode {
+                        pc,
+                        bytes: bytes[..insn.len].to_vec(),
                     });
-                    bb.write_reg(Reg64::Rax, BlockBuilder::atom(out_s), 64);
-                    bb.write_reg(Reg64::Rcx, BlockBuilder::atom(out_e), 16);
-                    pc = next_pc;
                 }
                 Op::CallRipMem(disp) => {
                     let slot_va = (next_pc as i64).wrapping_add(disp) as u64;
@@ -544,6 +535,7 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
         initial_vectors: Vec::new(),
         linux_runtime: cfg.linux_runtime,
         process_entry: None,
+        permitted_dirs: vec![],
     };
 
     Ok(LiftResult {

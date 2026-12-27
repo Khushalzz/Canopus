@@ -1,5 +1,7 @@
 # Chimera v2.0 — Blocker Ledger
 
+> **Current integration caveats:** strict x87 remains blocked, native F80 lowering and bounded native file access are incomplete, and the GPU/media prototypes require genuine device verification. See [unified roadmap](../roadmap/README.md). The earlier entries below retain their historical context.
+
 ## Sprint III current blockers, superseding older entries
 
 Strict admission stops at x87 FLD in printf, allocator 0x1003cf9 and argv 0x1003a59. Both commands exited 1 in WSL.

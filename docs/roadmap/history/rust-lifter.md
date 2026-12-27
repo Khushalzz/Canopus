@@ -1,3 +1,5 @@
+> Historical engineering proposal. Branch names, version labels and status claims below describe the original planning checkpoint, not current releases. See the [unified roadmap](../README.md).
+
 # Branch 2: `v2.5/rust-lifter` (100% Pure-Rust Compiler Engine)
 
 **Forks from:** `v2/sprint4-clean` (after Stage 5 host parity passes)  

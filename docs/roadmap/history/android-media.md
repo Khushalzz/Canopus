@@ -1,3 +1,5 @@
+> Historical engineering proposal. Branch names, version labels and status claims below describe the original planning checkpoint, not current releases. See the [unified roadmap](../README.md).
+
 # Branch 4: `v3.0/android-surface-audio` (2D GUI, Audio & Input on Android)
 
 **Forks from:** `v2.5/win32-runtime`  

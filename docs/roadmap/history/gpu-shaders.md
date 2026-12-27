@@ -1,3 +1,5 @@
+> Historical engineering proposal. Branch names, version labels and status claims below describe the original planning checkpoint, not current releases. See the [unified roadmap](../README.md).
+
 # Branch 5: `v3.5/gpu-shaders` (3D Graphics & Shader Compiler on Adreno 619)
 
 **Forks from:** `v3.0/android-surface-audio`  

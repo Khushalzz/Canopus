@@ -1,5 +1,4 @@
 use chimera_codegen::emit_aarch64;
-use chimera_ir::f80::F80;
 use chimera_ir::interp::{evaluate, EvalOptions};
 use chimera_ir::Segment;
 use chimera_lift::{
@@ -70,35 +69,11 @@ fn lifts_executes_and_emits_arm64_for_loop_and_call() {
 }
 
 #[test]
-fn lifts_and_evaluates_x87_f80_add_end_to_end() {
-    // Load 1.5 (F80) into rax/rcx and 2.25 (F80) into rdx/rbx, then execute D8 C1 (FADD st0, st1), then RET.
-    let a = F80::from_f64(1.5);
-    let b = F80::from_f64(2.25);
-    let mut code = Vec::new();
-    // movabs rax, a.sig
-    code.extend_from_slice(&[0x48, 0xB8]);
-    code.extend_from_slice(&a.sig.to_le_bytes());
-    // mov ecx, a.se
-    code.push(0xB9);
-    code.extend_from_slice(&(a.se as u32).to_le_bytes());
-    // movabs rdx, b.sig
-    code.extend_from_slice(&[0x48, 0xBA]);
-    code.extend_from_slice(&b.sig.to_le_bytes());
-    // mov ebx, b.se
-    code.push(0xBB);
-    code.extend_from_slice(&(b.se as u32).to_le_bytes());
-    // fadd st(0), st(1) -> D8 C1
-    code.extend_from_slice(&[0xD8, 0xC1]);
-    // ret
-    code.push(0xC3);
-
-    let img = synthetic_image(0x40_2000, code);
-    let lifted = lift_image(&img, &LiftConfig::default()).expect("x87 lift should succeed");
-    let outcome = evaluate(&lifted.program, &EvalOptions::default()).expect("x87 IR eval should succeed");
-    let expected = F80::from_f64(3.75);
-    assert_eq!(outcome.status, (expected.sig & 0xFF) as u8);
+fn x87_instruction_is_rejected_until_real_stack_semantics_are_implemented() {
+    let img = synthetic_image(0x40_2000, vec![0xD8, 0xC1, 0xC3]);
+    assert!(lift_image(&img, &LiftConfig::default()).is_err());
 }
-
+ 
 #[test]
 fn unimplemented_opcode_traps_with_124_when_enabled() {
     let img = synthetic_image(0x40_3000, vec![0xFF, 0xD0]); // call rax (indirect)

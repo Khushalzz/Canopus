@@ -1,5 +1,7 @@
 # Chimera v2.0 — Handover / Continuation
 
+> **Current continuation:** fetch and check out `develop/v2`. Read the [unified 2.x roadmap](../roadmap/README.md) first. Earlier commands and branch names below are historical context. The merged tree needs a fresh Rust build, parity tests and hardware verification before release.
+
 ## Sprint III checkpoint, 2026-12-26
 
 Use this section ahead of older notes. Recovered WSL edits in eda682d. Integration a2aa9f7 passed four compile-once musl checks. ea9f17f and 42ae0e4 preserve receipts, the stdin fixture, legacy profile checks and unmap tests. Workers sprint/a and sprint/b stopped cleanly. Their implementation commits were cherry-picked, excluding synchronization commits. Use the integration branch.

@@ -230,7 +230,8 @@ fn resolves_synthetic_guest_shared_library_and_fails_closed_when_missing() {
         &lib_c,
         r#"
 int helper_magic = 42;
-static int helper_ctor_flag = 0;
+/* Keep the constructor observable under both GCC and Clang optimization. */
+static volatile int helper_ctor_flag = 0;
 
 __attribute__((constructor))
 static void helper_init(void) {

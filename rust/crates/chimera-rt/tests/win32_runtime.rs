@@ -57,7 +57,10 @@ fn dll_loader_resolves_builtin_thunks_and_guest_dll_exports() {
         .get_proc_address(k32, "ExitProcess")
         .expect("ExitProcess");
     assert_eq!(exit_va, chimera_abi::WIN32_DYNAMIC_STUB_BASE);
-    assert_eq!(loader.get_proc_address(k32, "ExitProcess").unwrap(), exit_va);
+    assert_eq!(
+        loader.get_proc_address(k32, "ExitProcess").unwrap(),
+        exit_va
+    );
     assert!(exit_va < chimera_abi::WIN32_DYNAMIC_STUB_END);
 
     let mut helper_exports = BTreeMap::new();

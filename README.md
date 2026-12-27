@@ -106,10 +106,10 @@ Historical CLI application tests used the Python reference frontend and native R
 
 ### Build the native compiler
 
-Use a Linux or WSL development host, Rust 1.88+, and an appropriate linker (Zig or Android NDK). During release preparation, use the integration branch; after publication, use the version tag.
+Use a Linux or WSL development host, Rust 1.88+, and an appropriate linker (Zig or Android NDK). Use the default branch for the latest integrated release, or the version tag for reproducible builds.
 
 ```bash
-git clone --branch develop/v2.5-integration https://github.com/Khushalzz/Canopus.git
+git clone https://github.com/Khushalzz/Canopus.git
 cd Canopus
 cargo build --manifest-path rust/Cargo.toml --locked --release -p chimera-cli
 ```

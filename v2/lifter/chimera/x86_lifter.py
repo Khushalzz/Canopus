@@ -7,6 +7,7 @@ from capstone.x86_const import X86_OP_REG, X86_OP_IMM, X86_OP_MEM, X86_REG_RIP, 
 from .elf import load_elf, PF_R, PF_W, PF_X, Segment
 from .memory import STACK_TOP, STACK_SIZE, VIRTUAL_ARENA_LO, VIRTUAL_ARENA_SIZE
 from .ir import schema as ir
+from . import pcode_rules
 
 STACK_LO = STACK_TOP - STACK_SIZE
 MAX_CALL_DEPTH = ir.MAX_CONTEXT
@@ -77,6 +78,8 @@ class Facts:
     maybe_defined:frozenset[str]=frozenset()
     rodata_hints:tuple[tuple[str,tuple[int,...]],...]=()
     stack_alias_values:tuple[tuple[int,int],...]=()
+    x87_top:int=0
+    x87_valid:int=0
     def mmap_result(self,name):
         return self.track_constants and name in self.defined and name in self.mmap_results
     def stack_alias(self,name):
@@ -201,7 +204,8 @@ class Facts:
         rodata=tuple((r,c) for r,c in bounded_union(self.rodata_hints,other.rodata_hints) if r in full and r!='rsp') if track else ()
         maybe=(self.defined|other.defined|self.maybe_defined|other.maybe_defined)-full
         alias_vals=tuple((off,al) for off,al in self.stack_alias_values if track and (off,al) in other.stack_alias_values)
-        return Facts(full,flags,self.rax if 'rax' in self.defined and 'rax' in other.defined and self.rax==other.rax else None,partial,self.vectors&other.vectors,constants,track,values,slots,aliases,(self.mmap_results&other.mmap_results&full) if track else frozenset(),self.rsp_mod16 if track and 'rsp' in full and self.rsp_mod16==other.rsp_mod16 else None,merged,history,hints,maybe,rodata,alias_vals)
+        x87_same=self.x87_top==other.x87_top
+        return Facts(full,flags,self.rax if 'rax' in self.defined and 'rax' in other.defined and self.rax==other.rax else None,partial,self.vectors&other.vectors,constants,track,values,slots,aliases,(self.mmap_results&other.mmap_results&full) if track else frozenset(),self.rsp_mod16 if track and 'rsp' in full and self.rsp_mod16==other.rsp_mod16 else None,merged,history,hints,maybe,rodata,alias_vals,self.x87_top if x87_same else 0,(self.x87_valid&other.x87_valid) if x87_same else 0)
     def put(self,dst,constant=None,*,w=64,lsb=0,stack_delta=None,stack_alias=None,mmap_result=False):
         old=self.known(dst);field=ir.mask(w)<<lsb;new=MASK if w>=32 else old|field
         full=(self.defined|{dst}) if new==MASK else (self.defined-{dst})
@@ -342,7 +346,8 @@ def decode(image, cap, pc,*,allow_vector=False,allow_linux_runtime=False):
     if fs_load_disp(insn) is not None or fs_store_disp(insn) is not None:
         if allow_linux_runtime:return insn
         raise Unsupported(f'0x{pc:x}: virtual FS access disabled')
-    if insn.mnemonic in SCALAR_FP_FORMS:
+    is_string_op=pcode_rules.is_string_instruction(insn)
+    if insn.mnemonic in SCALAR_FP_FORMS and not is_string_op:
         if allow_vector and allow_linux_runtime:return insn
         raise Unsupported(f'0x{pc:x}: unsupported or disabled scalar FP encoding')
     if insn.mnemonic in VECTOR_FORMS:
@@ -351,9 +356,11 @@ def decode(image, cap, pc,*,allow_vector=False,allow_linux_runtime=False):
     prefixes=[x for x in insn.prefix if x]
     # Exact Intel multi-byte no-op padding: 66 90 or 0F 1F /0 with only 66/CS prefixes.
     nop_padding=(insn.mnemonic=='nop' and all(x in (0x66,0x2e) for x in prefixes) and (bytes(insn.bytes)==b'\x66\x90' or (tuple(insn.opcode[:2])==(0x0f,0x1f) and ((insn.modrm>>3)&7)==0)))
-    locked_rmw=(allow_linux_runtime and insn.mnemonic in ('cmpxchg','lock cmpxchg','xadd','lock xadd','lock or','lock and','lock add','lock sub','lock inc','lock dec') and len(insn.operands)>=1
+    locked_rmw=(allow_linux_runtime and insn.mnemonic in ('cmpxchg','lock cmpxchg','xadd','lock xadd','lock or','lock and','lock xor','lock add','lock sub','lock inc','lock dec','lock neg','lock not') and len(insn.operands)>=1
                 and insn.operands[0].type==X86_OP_MEM and all(x in (0xf0,0x66) for x in prefixes))
-    if prefixes and not nop_padding and not locked_rmw and (prefixes!=[0x66] or not (insn.mnemonic in ('mov','lea','movzx','movsx','add','sub','adc','sbb','div','idiv','and','or','xor','cmp','test','not','neg','inc','dec','imul','shl','sal','shr','sar','rol','ror') or insn.mnemonic.startswith('cmov'))):
+    popcnt_ok=(insn.mnemonic=='popcnt' and all(x in (0xf3,0x66) for x in prefixes))
+    string_ok=(is_string_op and all(x in (0xf3,0xf2,0x66) for x in prefixes))
+    if prefixes and not nop_padding and not locked_rmw and not popcnt_ok and not string_ok and (prefixes!=[0x66] or not (insn.mnemonic in ('mov','lea','movzx','movsx','add','sub','adc','sbb','div','idiv','and','or','xor','cmp','test','not','neg','inc','dec','imul','shl','sal','shr','sar','rol','ror') or insn.mnemonic.startswith('cmov'))):
         if allow_linux_runtime:
             raise Unimplemented(f'0x{pc:x}: legacy instruction prefix unsupported', kind='instruction', pc=pc, text=f'{insn.mnemonic} {insn.op_str}'.strip())
         raise Unsupported(f'0x{pc:x}: legacy instruction prefix unsupported')
@@ -411,7 +418,7 @@ def popcount64(b,x):
     return b.binary('lshr',b.binary('mul',v,b.const(0x0101010101010101,64),64),b.const(56,64),64)
 
 
-def lower(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux_runtime=False,synth=None,dynamic_calls=False):
+def lower(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux_runtime=False,allow_x87=False,synth=None,dynamic_calls=False):
     """Decode one admitted instruction into typed effects and a terminator."""
     b=Builder();ops,mn=ins.operands,ins.mnemonic.removeprefix('lock ');nxt=(ins.address+ins.size)&MASK
     key=ir.Key(ins.address,returns)
@@ -979,7 +986,7 @@ def lower(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux
         b.write(dst,b.binary(mn,a,c,w,True),lsb);after=facts.put(dst,v,w=w,lsb=lsb,stack_delta=delta,stack_alias=alias).with_flags(fs)
         for ra in ro_keep:after=after.with_rodata(dst,ra)
         return go(nxt,after)
-    if mn in ('inc','dec'):
+    if mn in ('inc','dec') and not (ins.mnemonic.startswith('lock ') and ops and ops[0].type==X86_OP_MEM):
         check(1);dst,w,lsb=reg(ops[0])
         # Register-only FE /0,/1 (8-bit) or FF /0,/1 (16/32/64-bit).
         # Match the legacy opcode bytes and ModRM, not a mnemonic alone.
@@ -993,7 +1000,7 @@ def lower(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux
         if k is not None:k=(k+(1 if mn=='inc' else -1))&ir.mask(w)
         flags=(ALL_FLAGS-{'CF'})|(facts.flags&{'CF'})
         return go(nxt,facts.put(dst,k,w=w,lsb=lsb).with_flags(flags,(('CF',facts.flag_value('CF')),)))
-    if mn in ('not','neg'):
+    if mn in ('not','neg') and not (ins.mnemonic.startswith('lock ') and ops and ops[0].type==X86_OP_MEM):
         check(1);dst,w,lsb=reg(ops[0]);a,k=read(ops[0],w)
         v=b.binary('xor',a,b.const(ir.mask(w),w),w) if mn=='not' else b.binary('sub',b.const(0,w),a,w,True)
         k=None if k is None else (~k if mn=='not' else -k)&ir.mask(w)
@@ -1365,6 +1372,11 @@ def lower(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux
         if sv is not None:
             known=(ov if sv==0 else (sv.bit_length()-1 if mn=='bsr' else (sv&-sv).bit_length()-1))&ir.mask(w)
         return go(nxt,facts.put(dst,known,w=w,lsb=lsb).with_flags(('ZF',),(('ZF',sv==0),) if sv is not None else ()))
+    fallback=pcode_rules.try_lower_pcode_rule(
+        ins,facts,returns,b=b,allow_vector=allow_vector,allow_linux_runtime=allow_linux_runtime,
+        allow_x87=allow_x87,synth=synth,popcount64_fn=popcount64,reg_fn=reg,read_fn=read,
+        addr_fn=addr,after_store_fn=after_store,go_fn=go,err_fn=err,unimpl_cls=Unimplemented)
+    if fallback is not None:return fallback
     raise Unimplemented(f'0x{ins.address:x} {mn} {ins.op_str}: instruction unsupported',
                         kind='instruction',pc=ins.address,text=' '.join((mn,ins.op_str)).rstrip())
 
@@ -1386,6 +1398,7 @@ class Synth:
         self.segments=tuple(image.segments)
         self._next=SYNTH_PC_BASE
         self.msg_addr=None
+        self.x87_addr=None
         self._field_cache={}
 
     def next(self):
@@ -1431,6 +1444,25 @@ class Synth:
         self.segments=self.segments+(Segment(base,DISPATCH_FAULT_MESSAGE,MSG_SEG_SIZE,PF_R),)
         self.msg_addr=base
         return base,len(DISPATCH_FAULT_MESSAGE)
+
+    def x87_state(self):
+        """Allocate a 4 KiB RW guest segment holding x87 CW/SW and ST0..ST7 slots."""
+        if self.x87_addr is not None:return self.x87_addr
+        base=MSG_SEG_BASE+MSG_SEG_SIZE
+        for _ in range(0x1000):
+            if (all(base+MSG_SEG_SIZE<=s.vaddr or base>=s.vaddr+s.memsz for s in self.segments)
+                    and (base+MSG_SEG_SIZE<=STACK_LO or base>=STACK_TOP)
+                    and (base+MSG_SEG_SIZE<=VIRTUAL_ARENA_LO or base>=VIRTUAL_ARENA_LO+VIRTUAL_ARENA_SIZE)
+                    and (base+MSG_SEG_SIZE<=SYNTH_PC_BASE or base>=SYNTH_PC_LIMIT)):
+                break
+            base+=0x1000
+        else:
+            raise Unsupported('cannot allocate x87 state segment')
+        # Initialize CW=0x037F (default RNE, 64-bit precision, all masked), SW=0x0000
+        init_bytes=(0x037F).to_bytes(2,'little')+(0).to_bytes(2,'little')
+        self.segments=self.segments+(Segment(base,init_bytes,MSG_SEG_SIZE,PF_R|PF_W),)
+        self.x87_addr=base
+        return base
 
     def is_rodata_ptr(self,addr):
         return any((s.flags&PF_R) and not (s.flags&(PF_W|PF_X)) and s.vaddr<=addr<s.vaddr+s.memsz for s in self.segments)
@@ -1627,8 +1659,10 @@ def _lower_indirect_dynamic(ins,facts,returns,*,kind):
     term=ir.IndirectJump(target,())
     return ir.Block(ir.Key(ins.address,returns),tuple(b.ops),term),[],needs,[]
 
-def lower_multi(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux_runtime=False,synth=None,dynamic_calls=False):
+def lower_multi(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux_runtime=False,allow_x87=False,synth=None,dynamic_calls=False):
     """Lower one instruction, optionally emitting bounded runtime-checked dispatch."""
+    str_res=pcode_rules.try_lower_string_multi(ins,facts,returns,builder_cls=Builder,synth=synth,unimpl_cls=Unimplemented)
+    if str_res is not None:return str_res
     if allow_linux_runtime and synth is not None and ins.mnemonic in ('call','jmp') and len(ins.operands)==1 and ins.operands[0].type!=X86_OP_IMM:
         if dynamic_calls and not returns and ins.mnemonic=='call':
             dyn=_lower_indirect_dynamic(ins,facts,returns,kind='call')
@@ -1638,7 +1672,7 @@ def lower_multi(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow
         if dynamic_calls and not returns:
             dyn=_lower_indirect_dynamic(ins,facts,returns,kind=ins.mnemonic)
             if dyn is not None:return dyn
-    block,edges,needs=lower(ins,facts,returns,allow_read=allow_read,allow_vector=allow_vector,allow_linux_runtime=allow_linux_runtime,synth=synth,dynamic_calls=dynamic_calls)
+    block,edges,needs=lower(ins,facts,returns,allow_read=allow_read,allow_vector=allow_vector,allow_linux_runtime=allow_linux_runtime,allow_x87=allow_x87,synth=synth,dynamic_calls=dynamic_calls)
     if (ins.mnemonic in ('shl','sal','shr','sar') and ins.operands[1].type==X86_OP_REG
             and facts.value('rcx') is None):
         # A masked count of zero retains ALL prior flag values and definedness,
@@ -1654,7 +1688,7 @@ def lower_multi(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow
     return block,edges,needs,[]
 
 
-def lift_x86_image(image,*,allow_read=False,linux_entry=False,allow_vector=False,allow_linux_runtime=False,allow_unsupported_traps=False,call_mode='static'):
+def lift_x86_image(image,*,allow_read=False,linux_entry=False,allow_vector=False,allow_linux_runtime=False,allow_unsupported_traps=False,allow_x87=False,call_mode='static'):
     if allow_unsupported_traps and not allow_linux_runtime:raise Unsupported('unsupported traps require Linux runtime')
     if getattr(image,'tls',None) is not None and not (linux_entry and allow_linux_runtime):raise Unsupported('TLS metadata requires explicit Linux runtime and entry profile')
     if (linux_entry or allow_linux_runtime) and image.machine!=62:raise Unsupported('Linux entry profile requires static x86-64 guest')
@@ -1682,7 +1716,7 @@ def lift_x86_image(image,*,allow_read=False,linux_entry=False,allow_vector=False
     callers_of={image.entry:set()};cont_caller_cset={};out_cfg={};ret_facts_at={};ret_nodes=set()
     visit_counts={}
     def widen_dynamic(f):
-        return Facts(defined=f.defined,flags=f.flags,rax=f.rax,partial=f.partial,vectors=f.vectors,track_constants=f.track_constants)
+        return Facts(defined=f.defined,flags=f.flags,rax=f.rax,partial=f.partial,vectors=f.vectors,track_constants=f.track_constants,x87_top=f.x87_top,x87_valid=f.x87_valid)
     def flow_edge(dest,context,f,backedge=False):
         k=(dest,context);f=clean_facts(f);old=facts_at.get(k)
         if old==f:return
@@ -1789,7 +1823,7 @@ def lift_x86_image(image,*,allow_read=False,linux_entry=False,allow_vector=False
                 if ccs:prop_cset(nxt_pc,ccs)
             continue
         try:
-            body,edges,needs,extras=lower_multi(ins,fcur,returns,allow_read=allow_read,allow_vector=allow_vector,allow_linux_runtime=allow_linux_runtime,synth=synth,dynamic_calls=dynamic_mode)
+            body,edges,needs,extras=lower_multi(ins,fcur,returns,allow_read=allow_read,allow_vector=allow_vector,allow_linux_runtime=allow_linux_runtime,allow_x87=allow_x87,synth=synth,dynamic_calls=dynamic_mode)
         except Unsupported as exc:
             if allow_unsupported_traps and isinstance(exc,Unimplemented):
                 trap_pc=exc.pc if exc.pc is not None else pc

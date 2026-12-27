@@ -1,0 +1,148 @@
+{
+  "schema": "chimera.ghidra_pcode_provenance.v1",
+  "generated_at": "2026-12-27T13:10:38Z",
+  "ghidra": {
+    "version": "11.0.3_PUBLIC_20240410",
+    "license": "Apache-2.0",
+    "url": "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_11.0.3_build/ghidra_11.0.3_PUBLIC_20240410.zip",
+    "zip_sha256": "2462a2d0ab11e30f9e907cd3b4aa6b48dd2642f325617e3d922c28e752be6761",
+    "language_id": "x86:LE:64:default",
+    "sla_file": "Ghidra/Processors/x86/data/languages/x86-64.sla",
+    "sla_sha256": "cdf32fc13cc85fd6ec7fefa5f4c9f81d33415f444518b5ad32a1f0248953d698"
+  },
+  "artifacts": {
+    "exporter_script": "tools/v2/ghidra_export_pcode.py",
+    "generator_script": "v2/lifter/scripts/gen_pcode_rules.py",
+    "rule_table": "v2/lifter/chimera/ghidra_pcode_rules.json",
+    "rule_table_sha256": "5226edc6decb6c79f5ad203cf3bb31fc7352c5a3d76894fd79f39e77fad0fa1e",
+    "rule_table_bytes": 1026495,
+    "runtime_adapter": "v2/lifter/chimera/pcode_rules.py",
+    "attribution_notice": "NOTICE"
+  },
+  "export_counts": {
+    "constructors_scanned": 2662,
+    "exported_prototypes": 1945,
+    "exported_mnemonics": 679,
+    "excluded_total": 717,
+    "excluded_forms": {
+      "avx_source:avx.sinc": 354,
+      "avx_source:avx2.sinc": 149,
+      "avx_source:avx2_manual.sinc": 19,
+      "avx_source:avx_manual.sinc": 30,
+      "avx_source:fma.sinc": 96,
+      "avx_vex_evex_xop": 20,
+      "avx_ymm_operand": 7,
+      "prefix_wrappers": 42
+    }
+  },
+  "rule_table_summary": {
+    "admitted_mnemonics": 205,
+    "family_counts": {
+      "handwritten_core": 343,
+      "lock_rmw": 87,
+      "popcnt": 3,
+      "sse_existing": 191,
+      "string": 49,
+      "x87": 108
+    },
+    "status_counts": {
+      "admitted": 438,
+      "handwritten": 343,
+      "unimplemented": 910
+    },
+    "total_mnemonics": 680,
+    "total_rules": 1691,
+    "unimplemented_reasons": {
+      "requires_new_effect": 150,
+      "unmappable_pcode": 496,
+      "unmapped_mnemonic": 179,
+      "unsupported_extension": 49,
+      "unsupported_x87_subop": 36
+    }
+  },
+  "coverage_metrics": {
+    "rules_admitted_plus_handwritten": 781,
+    "rules_total": 1691,
+    "rules_admitted_pct": 46.19,
+    "mnemonics_admitted": 205,
+    "mnemonics_total": 680,
+    "mnemonics_admitted_pct": 30.15
+  },
+  "lua_x86_corpus_weighted": {
+    "binary": "lua-x86 (Lua 5.4 static x86-64 musl ELF)",
+    "sha256": "fab1c12fa1077e049fe0060d406239cb619f84861a25a909b246e07e02de5a70",
+    "total_instructions": 71977,
+    "body_instructions_excl_ret_int3_syscall": 70156,
+    "before_supported": 69588,
+    "before_pct_total": 96.681,
+    "before_pct_body": 99.19,
+    "after_default_allow_x87_false_supported": 69590,
+    "after_default_allow_x87_false_pct_total": 96.684,
+    "after_optin_allow_x87_true_supported": 70096,
+    "after_optin_allow_x87_true_pct_total": 97.387,
+    "after_optin_allow_x87_true_pct_body": 99.914,
+    "delta_optin_allow_x87_true": 508,
+    "remaining_trapped_body_top": [
+      {
+        "mnemonic": "unpckhpd",
+        "count": 22,
+        "reason": "requires_new_effect"
+      },
+      {
+        "mnemonic": "psrlw",
+        "count": 9,
+        "reason": "requires_new_effect"
+      },
+      {
+        "mnemonic": "cvttpd2dq",
+        "count": 7,
+        "reason": "requires_new_effect"
+      },
+      {
+        "mnemonic": "cvtdq2pd",
+        "count": 7,
+        "reason": "requires_new_effect"
+      },
+      {
+        "mnemonic": "shufpd",
+        "count": 3,
+        "reason": "requires_new_effect"
+      },
+      {
+        "mnemonic": "shld",
+        "count": 3,
+        "reason": "unmappable_pcode"
+      },
+      {
+        "mnemonic": "fcmovne",
+        "count": 2,
+        "reason": "unsupported_x87_subop"
+      },
+      {
+        "mnemonic": "movhpd",
+        "count": 2,
+        "reason": "requires_new_effect"
+      },
+      {
+        "mnemonic": "divpd",
+        "count": 1,
+        "reason": "requires_new_effect"
+      },
+      {
+        "mnemonic": "cwde",
+        "count": 1,
+        "reason": "unmapped_mnemonic"
+      },
+      {
+        "mnemonic": "movlpd",
+        "count": 1,
+        "reason": "requires_new_effect"
+      },
+      {
+        "mnemonic": "tzcnt",
+        "count": 1,
+        "reason": "unmappable_pcode"
+      }
+    ]
+  }
+}

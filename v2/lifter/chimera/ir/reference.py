@@ -12,8 +12,40 @@ from ..virtual_stdin import input_for_program
 class IRFault(ValueError):pass
 class IRUnimplemented(IRFault):
     """An admitted-by-opt-in instruction or service was reached; distinct from guest faults."""
+def _f80_round_int_exact(f80_mod, x, rm):
+    """Round finite nonzero F80 to (sign, magnitude_int) under x87 RC (0=RNE,1=floor,2=ceil,3=trunc)."""
+    sign, exp, sig = f80_mod._unpack_finite_nonzero(x)
+    unbiased = exp - f80_mod.BIAS
+    if unbiased >= 63:
+        return sign, sig << (unbiased - 63)
+    if unbiased < 0:
+        if rm == 3:
+            return sign, 0
+        if rm == 1:
+            return sign, 1 if sign else 0
+        if rm == 2:
+            return sign, 0 if sign else 1
+        # rm == 0 (RNE): exact 0.5 rounds to even 0
+        if unbiased == -1 and sig > f80_mod.BIT63:
+            return sign, 1
+        return sign, 0
+    shift = 63 - unbiased
+    q = sig >> shift
+    rem = sig & ((1 << shift) - 1)
+    if rm == 3:
+        mag = q
+    elif rm == 1:
+        mag = q + (1 if sign and rem != 0 else 0)
+    elif rm == 2:
+        mag = q + (1 if (not sign) and rem != 0 else 0)
+    else:
+        half = 1 << (shift - 1)
+        mag = q + (1 if (rem > half or (rem == half and (q & 1))) else 0)
+    return sign, mag
+
 def f80_eval(op,args):
-    """Exact conversions/comparisons; other IR effects need rounding and exception integration."""
+    """IEEE-754 80-bit extended evaluation backed by `chimera.f80`."""
+    import struct
     from .. import f80
     pair=lambda i:f80.F80(args[i],args[i+1])
     if op=='cmp':
@@ -24,9 +56,69 @@ def f80_eval(op,args):
         signed=args[0]-(1<<width) if args[0]>>(width-1) else args[0]
         result=f80.from_i64(signed)
         return (result.se,result.sig)
+    if op=='from_f32':
+        bits=args[0]&0xffffffff
+        sign=(bits>>31)&1
+        exp=(bits>>23)&0xff
+        frac=bits&0x7fffff
+        if exp==0xff:
+            if frac==0:
+                result=f80.F80.inf(sign)
+            else:
+                result=f80.F80((sign<<15)|f80.EXP_MAX,f80.BIT63|(1<<62)|(frac<<40))
+        else:
+            val=struct.unpack('<f',struct.pack('<I',bits))[0]
+            result=f80.from_f64(float(val))
+        return (result.se,result.sig)
     if op=='from_f64':
         result=f80.from_f64_bits(args[0])
         return (result.se,result.sig)
+    if op in ('add','sub','mul','div'):
+        fn={'add':f80.add,'sub':f80.sub,'mul':f80.mul,'div':f80.div}[op]
+        result=fn(pair(0),pair(2))
+        return (result.se,result.sig,0)
+    if op=='sqrt':
+        result=f80.sqrt_f80(pair(0))
+        return (result.se,result.sig,0)
+    if op=='round_to_int':
+        x=pair(0);rm=args[2]&3
+        if x.is_nan() or x.is_inf() or x.is_zero():
+            result=x
+        else:
+            sign,mag=_f80_round_int_exact(f80,x,rm)
+            result=f80.F80.zero(sign) if mag==0 else f80._normalize_and_round(sign,f80.BIAS+63,mag)
+        return (result.se,result.sig,0)
+    if op=='to_f64':
+        return (f80.to_f64_bits(pair(0)),0)
+    if op=='to_f32':
+        x=pair(0)
+        if x.is_nan():
+            bits=(x.sign<<31)|(0xff<<23)|(1<<22)|((x.sig>>40)&0x3fffff)
+        elif x.is_inf():
+            bits=(x.sign<<31)|(0xff<<23)
+        elif x.is_zero():
+            bits=x.sign<<31
+        else:
+            f64_val=f80.to_f64(x)
+            try:
+                bits=struct.unpack('<I',struct.pack('<f',f64_val))[0]
+            except OverflowError:
+                bits=(x.sign<<31)|(0xff<<23)
+        return (bits,0)
+    if op in ('to_i16','to_i32','to_i64'):
+        width={'to_i16':16,'to_i32':32,'to_i64':64}[op]
+        lo=-(1<<(width-1));hi=(1<<(width-1))-1
+        x=pair(0);rm=args[2]&3
+        if x.is_nan() or x.is_inf():
+            val=lo
+        elif x.is_zero():
+            val=0
+        else:
+            sign,mag=_f80_round_int_exact(f80,x,rm)
+            val=-mag if sign else mag
+            if val<lo or val>hi:
+                val=lo
+        return (val&mask(width),0)
     raise IRFault(f'f80 effect {op!r} needs rounding/exception integration')
 @dataclass(frozen=True,slots=True)
 class EvalResult:
@@ -200,6 +292,25 @@ def evaluate(p:Program,*,max_steps:int=1000000,output_limit:int=4*1024*1024,stdi
                 elif type(op) is VUnpackLo8:
                     a,c=vatom(op.lhs),vatom(op.rhs)
                     vtemps[op.out.id]=b''.join(a[i:i+1]+c[i:i+1] for i in range(8))
+                elif type(op) is VUnpackLo64:
+                    a,c=vatom(op.lhs),vatom(op.rhs)
+                    vtemps[op.out.id]=a[:8]+c[:8]
+                elif type(op) in (VAddPD,VSubPD,VMulPD):
+                    import struct as _st
+                    a0,a1=_st.unpack('<dd',vatom(op.lhs));c0,c1=_st.unpack('<dd',vatom(op.rhs))
+                    if type(op) is VAddPD:r0,r1=a0+c0,a1+c1
+                    elif type(op) is VSubPD:r0,r1=a0-c0,a1-c1
+                    else:r0,r1=a0*c0,a1*c1
+                    vtemps[op.out.id]=_st.pack('<dd',r0,r1)
+                elif type(op) is VF64ToInt:
+                    import math as _m, struct as _st
+                    val=_st.unpack('<d',vatom(op.src)[:8])[0]
+                    w=op.out.ty;lo=-(1<<(w-1));hi=(1<<(w-1))-1
+                    if _m.isnan(val) or _m.isinf(val):iv=lo
+                    else:
+                        iv=int(val) if op.trunc else int(round(val))
+                        if iv<lo or iv>hi:iv=lo
+                    temps[op.out.id]=iv&mask(w)
                 elif type(op) is VShuffleLo16:
                     data=vatom(op.src)
                     lanes=[data[i:i+2] for i in range(0,8,2)]

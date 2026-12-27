@@ -1,0 +1,88 @@
+{
+  "schema": "chimera.v2.sprint4.win_pe_host_parity.v1",
+  "generated_utc": "2026-12-26T21:14:09.993349+00:00",
+  "verification_scope": "host_qemu_aarch64_and_ndk_preflight_not_physical_android",
+  "physical_android_verified": false,
+  "fixture_source": "tools/v2/fixtures/win_fnv1a.c",
+  "pe_input": {
+    "path": "build/sprint4/win_fnv1a.exe",
+    "size_bytes": 3584,
+    "sha256": "2f6d840a493dd173b1af7c746d748b49dbbe8defbc828c3bd4845ec01c41a732"
+  },
+  "musl_translation": {
+    "blocks": 137,
+    "effects": 650,
+    "guest_trap_pcs": [],
+    "validation": {
+      "elf_type": "ET_EXEC",
+      "machine": "aarch64",
+      "interpreter": null,
+      "load_alignments": [
+        65536
+      ],
+      "size_bytes": 192784,
+      "sha256": "27500a27749f14e45ecc9b4ea7d063e3e8ab1acb45f024680b3b659c1e7f8126"
+    }
+  },
+  "android_translation": {
+    "blocks": 137,
+    "effects": 650,
+    "guest_trap_pcs": [],
+    "validation": {
+      "elf_type": "ET_DYN",
+      "machine": "aarch64",
+      "interpreter": "/system/bin/linker64",
+      "load_alignments": [
+        16384
+      ],
+      "size_bytes": 186168,
+      "sha256": "2aaf2329721bfc95f27abbbcc205c96da0438dcc508367618ccf174321ca3c22"
+    }
+  },
+  "qemu_host_parity": {
+    "cases": [
+      {
+        "case": "empty",
+        "input_bytes": 0,
+        "expected_stdout": "fnv1a=811c9dc5 len=0",
+        "actual_stdout": "fnv1a=811c9dc5 len=0",
+        "exit_code": 0,
+        "passed": true
+      },
+      {
+        "case": "hello",
+        "input_bytes": 5,
+        "expected_stdout": "fnv1a=4f9f2cab len=5",
+        "actual_stdout": "fnv1a=4f9f2cab len=5",
+        "exit_code": 0,
+        "passed": true
+      },
+      {
+        "case": "sentence_48b",
+        "input_bytes": 48,
+        "expected_stdout": "fnv1a=06019c47 len=48",
+        "actual_stdout": "fnv1a=06019c47 len=48",
+        "exit_code": 0,
+        "passed": true
+      },
+      {
+        "case": "all_256_bytes",
+        "input_bytes": 256,
+        "expected_stdout": "fnv1a=90a458c5 len=256",
+        "actual_stdout": "fnv1a=90a458c5 len=256",
+        "exit_code": 0,
+        "passed": true
+      }
+    ],
+    "passed": true
+  },
+  "android_seccomp_preflight": {
+    "observed_syscalls": [
+      "exit",
+      "read",
+      "write"
+    ],
+    "disallowed_syscalls": [],
+    "passed": true
+  }
+}

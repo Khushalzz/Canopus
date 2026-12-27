@@ -369,7 +369,7 @@ def compile_binary(
     })
 
     with tempfile.TemporaryDirectory(prefix=".chimera-compile-", dir=output_path.parent) as td:
-        work = Path(td)
+        work = Path(td).resolve()
         ir_file = work / "program.ir.json"
         ir_text = json.dumps(payload, separators=(",", ":"))
         ir_file.write_text(ir_text, encoding="utf-8")

@@ -1,5 +1,6 @@
 //! Pure-Rust CFG and block-local SSA lifter emitting `chimera_ir::Program`.
 
+use crate::iced_lower::{try_lower_iced, IcedLowerOutcome, LowerCtx};
 use crate::loader::LoadedImage;
 use crate::x86_decode::{decode_one, Cond, MemAddr, Op, Reg64};
 use chimera_ir::ir::{VRegDecl, VValue};
@@ -100,7 +101,7 @@ fn all_vreg_decls() -> Vec<VRegDecl> {
     (0..16)
         .map(|i| VRegDecl {
             name: format!("xmm{i}"),
-            width: 128,
+            width: 256,
         })
         .collect()
 }
@@ -907,15 +908,53 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                     });
                 }
                 Op::Unknown(raw) => {
-                    if cfg.allow_unimplemented_traps {
-                        unimplemented_pcs.push(pc);
-                        break Terminator::UnimplementedTrap {
-                            kind: "opcode".into(),
-                            pc,
-                            text: format!("{raw:02x?}"),
-                        };
+                    let mut lctx = LowerCtx {
+                        next_id: &mut bb.next_id,
+                        next_vid: &mut bb.next_vid,
+                        effects: &mut bb.effects,
+                    };
+                    match try_lower_iced(bytes, pc, cfg.dynamic_calls, &mut lctx) {
+                        IcedLowerOutcome::Continue { next_pc: iced_next } => {
+                            pc = iced_next;
+                            continue;
+                        }
+                        IcedLowerOutcome::IndirectJump { target } => {
+                            break Terminator::IndirectJump {
+                                target,
+                                allowed: Vec::new(),
+                            };
+                        }
+                        IcedLowerOutcome::IndirectCall {
+                            target,
+                            next_pc: iced_next,
+                        } => {
+                            let cont = Key {
+                                pc: iced_next,
+                                context: Vec::new(),
+                            };
+                            dynamic_continuations.insert(cont.clone());
+                            if visited.insert(cont.clone()) {
+                                queue.push_back(cont.clone());
+                            }
+                            break Terminator::IndirectCall {
+                                target,
+                                continuation: cont,
+                                stack_reg: "rsp".into(),
+                                allowed: Vec::new(),
+                            };
+                        }
+                        IcedLowerOutcome::Unsupported { text, .. } => {
+                            if cfg.allow_unimplemented_traps {
+                                unimplemented_pcs.push(pc);
+                                break Terminator::UnimplementedTrap {
+                                    kind: "instruction".into(),
+                                    pc,
+                                    text,
+                                };
+                            }
+                            return Err(LiftError::UnsupportedOpcode { pc, bytes: raw });
+                        }
                     }
-                    return Err(LiftError::UnsupportedOpcode { pc, bytes: raw });
                 }
             }
         };

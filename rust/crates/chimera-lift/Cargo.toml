@@ -9,6 +9,9 @@ repository.workspace = true
 description = "Pure-Rust x86-64 ELF64/PE32+ binary loader and SSA lifter into chimera-ir"
 
 [dependencies]
+iced-x86.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 chimera-abi = { path = "../chimera-abi" }
 chimera-ir = { path = "../chimera-ir" }
 goblin.workspace = true

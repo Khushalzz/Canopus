@@ -1,0 +1,143 @@
+name: Publish Canopus v2.5.0 (gated)
+
+# One-time publication of the experimental v2.5 release. The promotion job
+# fails closed unless both existing regression workflows pass on this exact
+# integration commit and the two destination branches have not moved.
+on:
+  push:
+    branches: [develop/v2.5-integration]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: canopus-v25-publication
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'Khushalzz/Canopus' && github.ref == 'refs/heads/develop/v2.5-integration'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: v2.5.0
+      EXPECTED_MAIN: 7e8ceeb4bbf4887e80952fc86f8e3f99ab298e0f
+      EXPECTED_DEVELOP: cb6570386ff1ffb97f379d0cf4dfdbc8c518459d
+      INTEGRATION: develop/v2.5-integration
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify release scope and wait for both exact-commit workflows
+        id: gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "v2.5.0 is already published; no changes made."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          grep -Fx 'version = "2.5.0"' pyproject.toml
+          grep -Fx 'version = "2.5.0"' rust/Cargo.toml
+          git merge-base --is-ancestor "$EXPECTED_MAIN" "$GITHUB_SHA"
+          git merge-base --is-ancestor "$EXPECTED_DEVELOP" "$GITHUB_SHA"
+          for attempt in $(seq 1 105); do
+            current="$(git ls-remote origin "refs/heads/$INTEGRATION" | cut -f1)"
+            [[ "$current" == "$GITHUB_SHA" ]] || { echo "Candidate superseded"; exit 1; }
+            ci="$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" -f head_sha="$GITHUB_SHA" -f event=push --jq '.workflow_runs | map(select(.head_branch == "develop/v2.5-integration")) | first // {}')"
+            rust="$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/rust.yml/runs" -f head_sha="$GITHUB_SHA" -f event=push --jq '.workflow_runs | map(select(.head_branch == "develop/v2.5-integration")) | first // {}')"
+            ci_result="$(jq -r '.conclusion // "pending"' <<< "$ci")"
+            rust_result="$(jq -r '.conclusion // "pending"' <<< "$rust")"
+            echo "Attempt $attempt: CI=$ci_result Rust=$rust_result"
+            [[ "$ci_result" == pending || "$ci_result" == success ]] || exit 1
+            [[ "$rust_result" == pending || "$rust_result" == success ]] || exit 1
+            if [[ "$ci_result" == success && "$rust_result" == success ]]; then
+              ci_id="$(jq -r '.id' <<< "$ci")"
+              rust_id="$(jq -r '.id' <<< "$rust")"
+              gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ci_id/jobs" | jq -e '
+                .jobs | length == 4 and all(.[]; .conclusion == "success")
+                and any(.[]; .name == "reference-lifter")'
+              gh api "repos/$GITHUB_REPOSITORY/actions/runs/$rust_id/jobs" | jq -e '
+                .jobs | length == 6 and all(.[]; .conclusion == "success")'
+              echo "publish=true" >> "$GITHUB_OUTPUT"
+              echo "ci_id=$ci_id" >> "$GITHUB_OUTPUT"
+              echo "rust_id=$rust_id" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 20
+          done
+          echo "Regression gate timed out; main and tags unchanged."
+          exit 1
+
+      - name: Download verified inspector wheels
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          VERIFIED_RUN: ${{ steps.gate.outputs.rust_id }}
+        run: gh run download "$VERIFIED_RUN" --pattern 'wheel-*' --dir verified-wheels
+
+      - name: Validate wheel metadata and package text-only verification evidence
+        if: steps.gate.outputs.publish == 'true'
+        run: |
+          mkdir -p release-assets
+          python3 - <<'PY'
+          from email import message_from_bytes
+          from pathlib import Path
+          import shutil
+          from zipfile import ZipFile, ZIP_DEFLATED
+
+          wheels = sorted(Path("verified-wheels").rglob("*.whl"))
+          platforms = set()
+          for wheel in wheels:
+              prefix = "chimera_exec-2.5.0-cp310-abi3-"
+              assert wheel.name.startswith(prefix), wheel.name
+              tag = wheel.stem.removeprefix(prefix)
+              if tag.startswith("manylinux_"):
+                  tag = tag.split("_", 3)[-1]
+              elif tag.startswith("macosx_") and tag.endswith("_arm64"):
+                  tag = "macos_arm64"
+              platforms.add(tag)
+              with ZipFile(wheel) as archive:
+                  metadata = message_from_bytes(archive.read("chimera_exec-2.5.0.dist-info/METADATA"))
+                  assert metadata["Version"] == "2.5.0", wheel.name
+              shutil.copy2(wheel, Path("release-assets") / wheel.name)
+          assert len(wheels) == 4 and platforms == {"x86_64", "aarch64", "win_amd64", "macos_arm64"}, wheels
+          with ZipFile("release-assets/canopus-v2.5.0-verification.zip", "w", ZIP_DEFLATED) as archive:
+              for path in sorted(Path("evidence/v2").rglob("*.json")):
+                  archive.write(path, path.as_posix())
+              for path in [Path("docs/v2/V25-RECOVERY.md"), Path("docs/v2/V25-SHARED-ABI.md")]:
+                  archive.write(path, path.as_posix())
+          PY
+          (cd release-assets && sha256sum *.whl *.zip > SHA256SUMS.txt)
+
+      - name: Promote verified source and publish experimental release
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          CI_RUN: ${{ steps.gate.outputs.ci_id }}
+          RUST_RUN: ${{ steps.gate.outputs.rust_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git ls-remote origin "refs/heads/$INTEGRATION" | cut -f1)" == "$GITHUB_SHA" ]]
+          [[ "$(git ls-remote origin refs/heads/main | cut -f1)" == "$EXPECTED_MAIN" ]]
+          [[ "$(git ls-remote origin refs/heads/develop/v2 | cut -f1)" == "$EXPECTED_DEVELOP" ]]
+          [[ -z "$(git ls-remote origin "refs/tags/$TAG")" ]]
+          git -c user.name="Canopus release" -c user.email="actions@users.noreply.github.com" tag -a "$TAG" "$GITHUB_SHA" -m "Canopus v2.5.0 — Beyond Architecture (experimental)"
+          # The atomic, non-force push preserves both existing histories.
+          git push --atomic origin "$GITHUB_SHA:refs/heads/main" "$GITHUB_SHA:refs/heads/develop/v2" "refs/tags/$TAG"
+          cat > release-notes.md <<'EOF'
+          Experimental cross-architecture compiler and runtime release.
+
+          - Rust-native ELF lifting and Cranelift AOT AArch64 compilation, demonstrated on a precompiled dynamic SDL2 graphical application on physical ARM64 Android.
+          - Existing sbase tr and Lua hardware receipts, Linux dynamic ELF loading, expanded PE/Win32 groundwork, and hardware Vulkan pixel-shader verification.
+          - Windows application CLI wiring, physical audio testing, translated vertex rendering, strict x87, and broad runtime compatibility remain incomplete.
+          - The four downloadable wheels are legacy-compatible inspector packages, not standalone native compilers. Build the compiler from source.
+          - Verification archive contains JSON receipts and technical documentation only; no game APK or screenshots are attached.
+          EOF
+          printf '\nVerified source: `%s`\n\n- [CI](https://github.com/%s/actions/runs/%s)\n- [Rust core](https://github.com/%s/actions/runs/%s)\n' "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$CI_RUN" "$GITHUB_REPOSITORY" "$RUST_RUN" >> release-notes.md
+          gh release create "$TAG" --verify-tag --prerelease --title "Canopus v2.5.0 — Beyond Architecture" --notes-file release-notes.md release-assets/*
+          gh release view "$TAG" --json tagName,isPrerelease,url,assets

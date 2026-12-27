@@ -1,0 +1,81 @@
+{
+  "schema": "chimera.v25.pe_suite.v1",
+  "generated_utc": "2026-12-26T21:31:34.766468+00:00",
+  "verification_scope": "host_qemu_aarch64_and_ndk_preflight_not_physical_android",
+  "physical_android_verified": false,
+  "companion_dll": {
+    "path": "build/v25/win_helper.dll",
+    "exports": [
+      "chimera_mix32"
+    ],
+    "sha256": "d5ecff492b07cb4d57be46e37a1fdcd356198cd620cf4823d3dce7e759372218"
+  },
+  "benchmarks": {
+    "win_crc32_rle": {
+      "pe_sha256": "a6f6dc2ddadd75c5a5919ff2f80b0c7be7882a3e792cbe1c31de3c38b9888567",
+      "blocks": 285,
+      "effects": 1400,
+      "android_validation": {
+        "elf_type": "ET_DYN",
+        "machine": "aarch64",
+        "interpreter": "/system/bin/linker64",
+        "load_alignments": [
+          16384
+        ],
+        "size_bytes": 215408,
+        "sha256": "b2e2c625a7c0a2a288b7ec1eb3ad97ddf300b19b2f226f0dabfe889954903a9e"
+      },
+      "cases": [
+        {
+          "case": "empty",
+          "stdout": "crc32=00000000 rle_ok=1 len=0",
+          "passed": true
+        },
+        {
+          "case": "repeated_rle",
+          "stdout": "crc32=1bda45ca rle_ok=1 len=28",
+          "passed": true
+        },
+        {
+          "case": "binary_128",
+          "stdout": "crc32=10d44338 rle_ok=1 len=128",
+          "passed": true
+        }
+      ],
+      "passed": true
+    },
+    "win_adler32_xtea": {
+      "pe_sha256": "ccb1ce231f1577221c490f89957b45de5672013f7a7c01c17764e3459fa77c08",
+      "blocks": 222,
+      "effects": 1311,
+      "android_validation": {
+        "elf_type": "ET_DYN",
+        "machine": "aarch64",
+        "interpreter": "/system/bin/linker64",
+        "load_alignments": [
+          16384
+        ],
+        "size_bytes": 207912,
+        "sha256": "042f594a7517d9d5b70eece294a1230c2be62cdfbd2e258af87ee9a515ffb2e3"
+      },
+      "cases": [
+        {
+          "case": "empty",
+          "stdout": "adler32=00000001 xtea=96a7096a len=0",
+          "passed": true
+        },
+        {
+          "case": "repeated_rle",
+          "stdout": "adler32=655506b0 xtea=f15e4cc5 len=28",
+          "passed": true
+        },
+        {
+          "case": "binary_128",
+          "stdout": "adler32=58a13dc1 xtea=1e02a121 len=128",
+          "passed": true
+        }
+      ],
+      "passed": true
+    }
+  }
+}

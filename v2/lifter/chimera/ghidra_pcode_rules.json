@@ -6014,13 +6014,13 @@
       "opt_in_gate": null,
       "prefix_class": "none",
       "reason": null,
-      "status": "handwritten",
+      "status": "admitted",
       "template": {
-        "family": "handwritten_core",
+        "family": "tier1_flags",
         "flags_written": [
           "CF"
         ],
-        "mnemonic": "clc"
+        "op": "clc"
       }
     },
     {
@@ -6183,9 +6183,15 @@
       "operands": [],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:cmc",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_flags",
+        "flags_written": [
+          "CF"
+        ],
+        "op": "cmc"
+      }
     },
     {
       "capstone_id": null,
@@ -6754,9 +6760,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "lock",
-      "reason": "unmapped_mnemonic:cmpxchg16b",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "bytes": 16,
+        "family": "tier1_cmpxchg_wide",
+        "flags_written": [
+          "ZF"
+        ],
+        "op": "cmpxchg16b"
+      }
     },
     {
       "capstone_id": 115,
@@ -6779,9 +6792,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "lock",
-      "reason": "unmapped_mnemonic:cmpxchg8b",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "bytes": 8,
+        "family": "tier1_cmpxchg_wide",
+        "flags_written": [
+          "ZF"
+        ],
+        "op": "cmpxchg8b"
+      }
     },
     {
       "capstone_id": 114,
@@ -7832,9 +7852,13 @@
       "operands": [],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmappable_pcode:CALLOTHER",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_cpuid",
+        "flags_written": [],
+        "op": "cpuid"
+      }
     },
     {
       "capstone_id": 124,
@@ -15202,9 +15226,13 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:jecxz",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_loop_branch",
+        "flags_written": [],
+        "op": "jecxz"
+      }
     },
     {
       "capstone_id": null,
@@ -15437,9 +15465,13 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:jrcxz",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_loop_branch",
+        "flags_written": [],
+        "op": "jrcxz"
+      }
     },
     {
       "capstone_id": null,
@@ -15517,9 +15549,13 @@
       "operands": [],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:lahf",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_flags",
+        "flags_written": [],
+        "op": "lahf"
+      }
     },
     {
       "capstone_id": 325,
@@ -15628,9 +15664,13 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:ldmxcsr",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_mxcsr",
+        "flags_written": [],
+        "op": "ldmxcsr"
+      }
     },
     {
       "capstone_id": 328,
@@ -15960,9 +16000,13 @@
       "operands": [],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:lfence",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_fence_hint",
+        "flags_written": [],
+        "op": "lfence"
+      }
     },
     {
       "capstone_id": 336,
@@ -16463,9 +16507,13 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:loopnz",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_loop_branch",
+        "flags_written": [],
+        "op": "loopnz"
+      }
     },
     {
       "capstone_id": null,
@@ -16482,9 +16530,13 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:loopz",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_loop_branch",
+        "flags_written": [],
+        "op": "loopz"
+      }
     },
     {
       "capstone_id": 348,
@@ -16501,9 +16553,13 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:loop",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_loop_branch",
+        "flags_written": [],
+        "op": "loop"
+      }
     },
     {
       "capstone_id": 353,
@@ -16984,9 +17040,13 @@
       "operands": [],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:mfence",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_fence_hint",
+        "flags_written": [],
+        "op": "mfence"
+      }
     },
     {
       "capstone_id": 365,
@@ -17972,11 +18032,16 @@
           "kind": "xmm_m"
         }
       ],
-      "opt_in_gate": null,
+      "opt_in_gate": "allow_vector",
       "prefix_class": "none",
-      "reason": "requires_new_effect:sse:movntdq",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_nt_store",
+        "flags_written": [],
+        "op": "movntdq",
+        "vector": true
+      }
     },
     {
       "capstone_id": 480,
@@ -17996,9 +18061,14 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:movnti",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_nt_store",
+        "flags_written": [],
+        "op": "movnti",
+        "vector": false
+      }
     },
     {
       "capstone_id": 480,
@@ -18018,9 +18088,14 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:movnti",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_nt_store",
+        "flags_written": [],
+        "op": "movnti",
+        "vector": false
+      }
     },
     {
       "capstone_id": 481,
@@ -18039,11 +18114,16 @@
           "kind": "xmm_m"
         }
       ],
-      "opt_in_gate": null,
+      "opt_in_gate": "allow_vector",
       "prefix_class": "none",
-      "reason": "requires_new_effect:sse:movntpd",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_nt_store",
+        "flags_written": [],
+        "op": "movntpd",
+        "vector": true
+      }
     },
     {
       "capstone_id": 482,
@@ -18062,11 +18142,16 @@
           "kind": "xmm_m"
         }
       ],
-      "opt_in_gate": null,
+      "opt_in_gate": "allow_vector",
       "prefix_class": "none",
-      "reason": "requires_new_effect:sse:movntps",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_nt_store",
+        "flags_written": [],
+        "op": "movntps",
+        "vector": true
+      }
     },
     {
       "capstone_id": 380,
@@ -23499,9 +23584,13 @@
       "operands": [],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:pause",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_fence_hint",
+        "flags_written": [],
+        "op": "pause"
+      }
     },
     {
       "capstone_id": 399,
@@ -28962,9 +29051,20 @@
       "operands": [],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:popfq",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_flags",
+        "flags_written": [
+          "CF",
+          "PF",
+          "AF",
+          "ZF",
+          "SF",
+          "OF"
+        ],
+        "op": "popfq"
+      }
     },
     {
       "capstone_id": 589,
@@ -29182,9 +29282,13 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:prefetchnta",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_fence_hint",
+        "flags_written": [],
+        "op": "prefetchnta"
+      }
     },
     {
       "capstone_id": 594,
@@ -29201,9 +29305,13 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:prefetcht0",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_fence_hint",
+        "flags_written": [],
+        "op": "prefetcht0"
+      }
     },
     {
       "capstone_id": 595,
@@ -29220,9 +29328,13 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:prefetcht1",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_fence_hint",
+        "flags_written": [],
+        "op": "prefetcht1"
+      }
     },
     {
       "capstone_id": 596,
@@ -29239,9 +29351,13 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:prefetcht2",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_fence_hint",
+        "flags_written": [],
+        "op": "prefetcht2"
+      }
     },
     {
       "capstone_id": 598,
@@ -29258,9 +29374,13 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:prefetchwt1",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_fence_hint",
+        "flags_written": [],
+        "op": "prefetchwt1"
+      }
     },
     {
       "capstone_id": 597,
@@ -29277,9 +29397,13 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:prefetchw",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_fence_hint",
+        "flags_written": [],
+        "op": "prefetchw"
+      }
     },
     {
       "capstone_id": 592,
@@ -29299,9 +29423,13 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:prefetch",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_fence_hint",
+        "flags_written": [],
+        "op": "prefetch"
+      }
     },
     {
       "capstone_id": 592,
@@ -29318,9 +29446,13 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:prefetch",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_fence_hint",
+        "flags_written": [],
+        "op": "prefetch"
+      }
     },
     {
       "capstone_id": 428,
@@ -32501,9 +32633,13 @@
       "operands": [],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:pushfq",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_flags",
+        "flags_written": [],
+        "op": "pushfq"
+      }
     },
     {
       "capstone_id": 612,
@@ -32791,9 +32927,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:rcl",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcl"
+      }
     },
     {
       "capstone_id": 615,
@@ -32815,9 +32958,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:rcl",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcl"
+      }
     },
     {
       "capstone_id": 615,
@@ -32839,9 +32989,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmappable_pcode:int_width_128",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcl"
+      }
     },
     {
       "capstone_id": 615,
@@ -32863,9 +33020,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:rcl",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcl"
+      }
     },
     {
       "capstone_id": 615,
@@ -32886,9 +33050,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:rcl",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcl"
+      }
     },
     {
       "capstone_id": 615,
@@ -32908,9 +33079,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:rcl",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcl"
+      }
     },
     {
       "capstone_id": 615,
@@ -32931,9 +33109,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:rcl",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcl"
+      }
     },
     {
       "capstone_id": 615,
@@ -32953,9 +33138,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:rcl",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcl"
+      }
     },
     {
       "capstone_id": 615,
@@ -32976,9 +33168,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmappable_pcode:int_width_128",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcl"
+      }
     },
     {
       "capstone_id": 615,
@@ -32998,9 +33197,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:rcl",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcl"
+      }
     },
     {
       "capstone_id": 615,
@@ -33021,9 +33227,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:rcl",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcl"
+      }
     },
     {
       "capstone_id": 615,
@@ -33043,9 +33256,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:rcl",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcl"
+      }
     },
     {
       "capstone_id": 616,
@@ -33159,9 +33379,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:rcr",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcr"
+      }
     },
     {
       "capstone_id": 618,
@@ -33183,9 +33410,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:rcr",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcr"
+      }
     },
     {
       "capstone_id": 618,
@@ -33207,9 +33441,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmappable_pcode:int_width_128",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcr"
+      }
     },
     {
       "capstone_id": 618,
@@ -33231,9 +33472,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:rcr",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcr"
+      }
     },
     {
       "capstone_id": 618,
@@ -33254,9 +33502,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:rcr",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcr"
+      }
     },
     {
       "capstone_id": 618,
@@ -33276,9 +33531,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:rcr",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcr"
+      }
     },
     {
       "capstone_id": 618,
@@ -33299,9 +33561,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:rcr",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcr"
+      }
     },
     {
       "capstone_id": 618,
@@ -33321,9 +33590,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:rcr",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcr"
+      }
     },
     {
       "capstone_id": 618,
@@ -33344,9 +33620,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmappable_pcode:int_width_128",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcr"
+      }
     },
     {
       "capstone_id": 618,
@@ -33366,9 +33649,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:rcr",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcr"
+      }
     },
     {
       "capstone_id": 618,
@@ -33389,9 +33679,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:rcr",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcr"
+      }
     },
     {
       "capstone_id": 618,
@@ -33411,9 +33708,16 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:rcr",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_rot_carry",
+        "flags_written": [
+          "CF",
+          "OF"
+        ],
+        "op": "rcr"
+      }
     },
     {
       "capstone_id": 619,
@@ -34950,9 +35254,20 @@
       "operands": [],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:sahf",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_flags",
+        "flags_written": [
+          "CF",
+          "PF",
+          "AF",
+          "ZF",
+          "SF",
+          "OF"
+        ],
+        "op": "sahf"
+      }
     },
     {
       "capstone_id": 648,
@@ -36556,9 +36871,13 @@
       "operands": [],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:sfence",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_fence_hint",
+        "flags_written": [],
+        "op": "sfence"
+      }
     },
     {
       "capstone_id": 675,
@@ -38449,13 +38768,13 @@
       "opt_in_gate": null,
       "prefix_class": "none",
       "reason": null,
-      "status": "handwritten",
+      "status": "admitted",
       "template": {
-        "family": "handwritten_core",
+        "family": "tier1_flags",
         "flags_written": [
           "CF"
         ],
-        "mnemonic": "stc"
+        "op": "stc"
       }
     },
     {
@@ -38519,9 +38838,13 @@
       ],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:stmxcsr",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_mxcsr",
+        "flags_written": [],
+        "op": "stmxcsr"
+      }
     },
     {
       "capstone_id": 708,
@@ -41907,9 +42230,13 @@
       "operands": [],
       "opt_in_gate": null,
       "prefix_class": "none",
-      "reason": "unmapped_mnemonic:xgetbv",
-      "status": "unimplemented",
-      "template": null
+      "reason": null,
+      "status": "admitted",
+      "template": {
+        "family": "tier1_cpuid",
+        "flags_written": [],
+        "op": "xgetbv"
+      }
     },
     {
       "capstone_id": null,
@@ -43165,26 +43492,34 @@
   "schema": "chimera.pcode_rules.v1",
   "sla_sha256": "cdf32fc13cc85fd6ec7fefa5f4c9f81d33415f444518b5ad32a1f0248953d698",
   "summary": {
-    "admitted_mnemonics": 205,
+    "admitted_mnemonics": 238,
     "family_counts": {
-      "handwritten_core": 343,
+      "handwritten_core": 341,
       "lock_rmw": 87,
       "popcnt": 3,
       "sse_existing": 191,
       "string": 49,
+      "tier1_cmpxchg_wide": 2,
+      "tier1_cpuid": 2,
+      "tier1_fence_hint": 12,
+      "tier1_flags": 7,
+      "tier1_loop_branch": 5,
+      "tier1_mxcsr": 2,
+      "tier1_nt_store": 5,
+      "tier1_rot_carry": 24,
       "x87": 108
     },
     "status_counts": {
-      "admitted": 438,
-      "handwritten": 343,
-      "unimplemented": 910
+      "admitted": 497,
+      "handwritten": 341,
+      "unimplemented": 853
     },
     "total_mnemonics": 680,
     "total_rules": 1691,
     "unimplemented_reasons": {
-      "requires_new_effect": 150,
-      "unmappable_pcode": 496,
-      "unmapped_mnemonic": 179,
+      "requires_new_effect": 147,
+      "unmappable_pcode": 491,
+      "unmapped_mnemonic": 130,
       "unsupported_extension": 49,
       "unsupported_x87_subop": 36
     }

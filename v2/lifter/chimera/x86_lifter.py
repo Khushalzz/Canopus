@@ -356,11 +356,12 @@ def decode(image, cap, pc,*,allow_vector=False,allow_linux_runtime=False):
     prefixes=[x for x in insn.prefix if x]
     # Exact Intel multi-byte no-op padding: 66 90 or 0F 1F /0 with only 66/CS prefixes.
     nop_padding=(insn.mnemonic=='nop' and all(x in (0x66,0x2e) for x in prefixes) and (bytes(insn.bytes)==b'\x66\x90' or (tuple(insn.opcode[:2])==(0x0f,0x1f) and ((insn.modrm>>3)&7)==0)))
-    locked_rmw=(allow_linux_runtime and insn.mnemonic in ('cmpxchg','lock cmpxchg','xadd','lock xadd','lock or','lock and','lock xor','lock add','lock sub','lock inc','lock dec','lock neg','lock not') and len(insn.operands)>=1
+    locked_rmw=(allow_linux_runtime and insn.mnemonic in ('cmpxchg','lock cmpxchg','cmpxchg8b','lock cmpxchg8b','cmpxchg16b','lock cmpxchg16b','xadd','lock xadd','lock or','lock and','lock xor','lock add','lock sub','lock inc','lock dec','lock neg','lock not') and len(insn.operands)>=1
                 and insn.operands[0].type==X86_OP_MEM and all(x in (0xf0,0x66) for x in prefixes))
     popcnt_ok=(insn.mnemonic=='popcnt' and all(x in (0xf3,0x66) for x in prefixes))
     string_ok=(is_string_op and all(x in (0xf3,0xf2,0x66) for x in prefixes))
-    if prefixes and not nop_padding and not locked_rmw and not popcnt_ok and not string_ok and (prefixes!=[0x66] or not (insn.mnemonic in ('mov','lea','movzx','movsx','add','sub','adc','sbb','div','idiv','and','or','xor','cmp','test','not','neg','inc','dec','imul','shl','sal','shr','sar','rol','ror') or insn.mnemonic.startswith('cmov'))):
+    tier1_ok=((insn.mnemonic=='jecxz' and prefixes==[0x67]) or (allow_vector and insn.mnemonic in ('movntdq','movntpd') and prefixes==[0x66]))
+    if prefixes and not nop_padding and not locked_rmw and not popcnt_ok and not string_ok and not tier1_ok and (prefixes!=[0x66] or not (insn.mnemonic in ('mov','lea','movzx','movsx','add','sub','adc','sbb','div','idiv','and','or','xor','cmp','test','not','neg','inc','dec','imul','shl','sal','shr','sar','rol','ror','rcl','rcr') or insn.mnemonic.startswith('cmov'))):
         if allow_linux_runtime:
             raise Unimplemented(f'0x{pc:x}: legacy instruction prefix unsupported', kind='instruction', pc=pc, text=f'{insn.mnemonic} {insn.op_str}'.strip())
         raise Unsupported(f'0x{pc:x}: legacy instruction prefix unsupported')
@@ -1272,7 +1273,7 @@ def lower(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux
         dest,context=returns[-1],returns[:-1]
         return block(ir.Ret(ir.Key(dest,context),dest,'rsp'),[(dest,context,facts.shift_stack(8))],True)
     if mn=='jmp':check(1);return go(target(ops[0],'jmp'),facts)
-    if mn.startswith('j') and mn!='jmp':
+    if mn.startswith('j') and mn not in ('jmp','jrcxz','jecxz'):
         check(1);dest=target(ops[0]);v=condition(mn[1:])
         resolved=None if dynamic_calls else known_condition(v)
         if resolved is not None:
@@ -1459,7 +1460,7 @@ class Synth:
         else:
             raise Unsupported('cannot allocate x87 state segment')
         # Initialize CW=0x037F (default RNE, 64-bit precision, all masked), SW=0x0000
-        init_bytes=(0x037F).to_bytes(2,'little')+(0).to_bytes(2,'little')
+        init_bytes=(0x037F).to_bytes(2,'little')+(0).to_bytes(2,'little')+(0x00001F80).to_bytes(4,'little')
         self.segments=self.segments+(Segment(base,init_bytes,MSG_SEG_SIZE,PF_R|PF_W),)
         self.x87_addr=base
         return base

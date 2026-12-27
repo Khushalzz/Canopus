@@ -355,7 +355,7 @@ class TestPackedDoubleSSE2AndFailClosed(unittest.TestCase):
         cases = [
             ("avx_vaddps", ".byte 0xc5, 0xf8, 0x58, 0xc1\nxor edi, edi"),
             ("avx_vpxor", ".byte 0xc5, 0xf9, 0xef, 0xc0\nxor edi, edi"),
-            ("cpuid", "xor eax, eax\ncpuid\nxor edi, edi"),
+            ("wbinvd", "wbinvd\nxor edi, edi"),
             ("rdtsc", "rdtsc\nxor edi, edi"),
             ("sse_shufpd", "shufpd xmm0, xmm1, 1\nxor edi, edi"),
         ]
@@ -428,6 +428,236 @@ class TestAlreadySupportedRegressions(unittest.TestCase):
             got = _lift_and_eval(elf, allow_vector=True, allow_linux_runtime=True)
             self.assertIsNone(got.fault)
             self.assertEqual(got.status, exp_status)
+
+
+
+
+class TestTier1WindowsNonAvx(unittest.TestCase):
+    def test_tier1_flags_sahf_lahf_pushfq_popfq_oracle(self) -> None:
+        asm = """
+            sub rsp, 32
+            stc
+            cmc                 # CF = 0
+            cmc                 # CF = 1
+            setc r8b
+            clc                 # CF = 0
+            setc r9b
+            # lahf / sahf roundtrip
+            mov rax, 0
+            sub rax, 1          # CF=1, SF=1, ZF=0, PF=1, AF=1
+            lahf                # AH gets flags
+            mov r10, rax
+            shr r10, 8
+            and r10, 0xD5       # SF|ZF|AF|PF|CF
+            clc
+            sahf                # restore flags from AH
+            setc r11b
+            # pushfq / popfq roundtrip
+            pushfq
+            clc
+            popfq
+            setc r12b
+            movzx r8, r8b
+            movzx r9, r9b
+            movzx r11, r11b
+            movzx r12, r12b
+            mov rdi, r8
+            shl rdi, 1
+            add rdi, r9
+            shl rdi, 1
+            add rdi, r11
+            shl rdi, 1
+            add rdi, r12
+            add rdi, r10
+            and rdi, 0xFF
+        """
+        with tempfile.TemporaryDirectory() as td:
+            elf = _compile_asm_elf(asm, Path(td), "tier1_flags")
+            exp_status, _ = _run_native_oracle(elf)
+            got = _lift_and_eval(elf)
+            self.assertIsNone(got.fault)
+            self.assertEqual(got.status, exp_status)
+
+    def test_tier1_rcl_rcr_imm_and_cl_oracle(self) -> None:
+        asm = """
+            sub rsp, 32
+            # 64-bit rcl by 1 with CF=1
+            stc
+            mov rax, 0x8000000000000001
+            rcl rax, 1
+            setc r8b
+            # 64-bit rcr by imm8 (3)
+            rcr rax, 3
+            setc r9b
+            # 32-bit rcl by cl (dynamic)
+            stc
+            mov ebx, 0xA55A1234
+            mov cl, 5
+            rcl ebx, cl
+            setc r10b
+            # 16-bit rcr by cl (dynamic, wraps mod 17)
+            mov dx, 0x1357
+            mov cl, 20
+            rcr dx, cl
+            setc r11b
+            # 8-bit rcl on memory by imm8
+            mov byte ptr [rsp], 0x85
+            stc
+            rcl byte ptr [rsp], 2
+            movzx r12, byte ptr [rsp]
+            # Combine
+            movzx r8, r8b
+            movzx r9, r9b
+            movzx r10, r10b
+            movzx r11, r11b
+            mov rdi, rax
+            xor rdi, rbx
+            movzx rdx, dx
+            xor rdi, rdx
+            add rdi, r12
+            add rdi, r8
+            add rdi, r9
+            add rdi, r10
+            add rdi, r11
+            and rdi, 0xFF
+        """
+        with tempfile.TemporaryDirectory() as td:
+            elf = _compile_asm_elf(asm, Path(td), "tier1_rcl_rcr")
+            exp_status, _ = _run_native_oracle(elf)
+            got = _lift_and_eval(elf)
+            self.assertIsNone(got.fault)
+            self.assertEqual(got.status, exp_status)
+
+    def test_tier1_cmpxchg16b_and_cmpxchg8b_oracle(self) -> None:
+        asm = """
+            sub rsp, 64
+            and rsp, -16
+            # Initialize 16-byte cell [rsp] = (lo=11, hi=22)
+            mov qword ptr [rsp], 11
+            mov qword ptr [rsp+8], 22
+            # 1) Mismatch cmpxchg16b (expected 10:22 -> fails, loads 11:22 into rax:rdx, ZF=0)
+            mov rax, 10
+            mov rdx, 22
+            mov rbx, 33
+            mov rcx, 44
+            lock cmpxchg16b xmmword ptr [rsp]
+            setz r8b
+            # 2) Match cmpxchg16b (rax:rdx now 11:22 -> succeeds, stores 33:44, ZF=1)
+            lock cmpxchg16b xmmword ptr [rsp]
+            setz r9b
+            # 3) Match cmpxchg8b on [rsp+16] = (lo=5, hi=6) -> replace with (7, 8)
+            mov dword ptr [rsp+16], 5
+            mov dword ptr [rsp+20], 6
+            mov eax, 5
+            mov edx, 6
+            mov ebx, 7
+            mov ecx, 8
+            lock cmpxchg8b qword ptr [rsp+16]
+            setz r10b
+            # Combine
+            movzx r8, r8b
+            movzx r9, r9b
+            movzx r10, r10b
+            mov rdi, qword ptr [rsp]
+            add rdi, qword ptr [rsp+8]
+            mov r11d, dword ptr [rsp+16]
+            add rdi, r11
+            mov r12d, dword ptr [rsp+20]
+            add rdi, r12
+            add rdi, r8
+            add rdi, r9
+            add rdi, r10
+            and rdi, 0xFF
+        """
+        with tempfile.TemporaryDirectory() as td:
+            elf = _compile_asm_elf(asm, Path(td), "tier1_cmpxchg_wide")
+            exp_status, _ = _run_native_oracle(elf)
+            got = _lift_and_eval(elf)
+            self.assertIsNone(got.fault)
+            self.assertEqual(got.status, exp_status)
+
+    def test_tier1_loops_fences_nt_stores_mxcsr_oracle(self) -> None:
+        asm = """
+            sub rsp, 64
+            and rsp, -16
+            # Fences & hints
+            pause
+            mfence
+            lfence
+            sfence
+            prefetcht0 byte ptr [rsp]
+            # MXCSR store / modify / load / store
+            stmxcsr dword ptr [rsp]
+            mov eax, dword ptr [rsp]
+            or eax, 0x2000
+            mov dword ptr [rsp+4], eax
+            ldmxcsr dword ptr [rsp+4]
+            stmxcsr dword ptr [rsp+8]
+            mov r8d, dword ptr [rsp+8]
+            shr r8d, 8
+            and r8d, 0xFF
+            # Non-temporal stores (movnti + movntdq)
+            mov r9, 42
+            movnti qword ptr [rsp+16], r9
+            movq xmm0, r9
+            movntdq xmmword ptr [rsp+32], xmm0
+            # loop + jrcxz
+            xor r10, r10
+            mov rcx, 5
+        L_loop1:
+            add r10, rcx
+            loop L_loop1
+            jrcxz L_after_zero
+            add r10, 100
+        L_after_zero:
+            mov rdi, r10
+            add rdi, qword ptr [rsp+16]
+            add rdi, qword ptr [rsp+32]
+            add rdi, r8
+            and rdi, 0xFF
+        """
+        with tempfile.TemporaryDirectory() as td:
+            elf = _compile_asm_elf(asm, Path(td), "tier1_loops_mxcsr")
+            exp_status, _ = _run_native_oracle(elf)
+            got = _lift_and_eval(elf, allow_vector=True, allow_linux_runtime=True)
+            self.assertIsNone(got.fault)
+            self.assertEqual(got.status, exp_status)
+
+    def test_tier1_cpuid_and_xgetbv_sse42_capped_contract(self) -> None:
+        asm = """
+            # Leaf 1: verify SSE4.2 (bit 20) and POPCNT (bit 23) are set, AVX (bit 28) is 0
+            mov eax, 1
+            cpuid
+            mov r8d, ecx
+            # Check SSE4.2 (bit 20) -> 1
+            mov r9d, r8d
+            shr r9d, 20
+            and r9d, 1
+            # Check POPCNT (bit 23) -> 1
+            mov r10d, r8d
+            shr r10d, 23
+            and r10d, 1
+            # Check AVX (bit 28) -> 0
+            mov r11d, r8d
+            shr r11d, 28
+            and r11d, 1
+            # Check xgetbv(0) -> eax = 3 (x87 + SSE, no AVX bit 2)
+            xor ecx, ecx
+            xgetbv
+            mov rdi, rax
+            shl rdi, 3
+            shl r9, 2
+            shl r10, 1
+            add rdi, r9
+            add rdi, r10
+            add rdi, r11
+            # Expected: (3 << 3) + (1 << 2) + (1 << 1) + 0 = 24 + 4 + 2 = 30
+        """
+        with tempfile.TemporaryDirectory() as td:
+            elf = _compile_asm_elf(asm, Path(td), "tier1_cpuid")
+            got = _lift_and_eval(elf)
+            self.assertIsNone(got.fault)
+            self.assertEqual(got.status, 30)
 
 
 if __name__ == "__main__":

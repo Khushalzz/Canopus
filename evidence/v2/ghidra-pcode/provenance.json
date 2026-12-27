@@ -1,6 +1,6 @@
 {
   "schema": "chimera.ghidra_pcode_provenance.v1",
-  "generated_at": "2026-12-27T13:10:38Z",
+  "generated_at": "2026-12-27T13:32:35Z",
   "ghidra": {
     "version": "11.0.3_PUBLIC_20240410",
     "license": "Apache-2.0",
@@ -14,8 +14,8 @@
     "exporter_script": "tools/v2/ghidra_export_pcode.py",
     "generator_script": "v2/lifter/scripts/gen_pcode_rules.py",
     "rule_table": "v2/lifter/chimera/ghidra_pcode_rules.json",
-    "rule_table_sha256": "5226edc6decb6c79f5ad203cf3bb31fc7352c5a3d76894fd79f39e77fad0fa1e",
-    "rule_table_bytes": 1026495,
+    "rule_table_sha256": "13904f90345e6ca8b14b4bd5988a26d365ffd76371f6bd0604fc840deab786d5",
+    "rule_table_bytes": 1031868,
     "runtime_adapter": "v2/lifter/chimera/pcode_rules.py",
     "attribution_notice": "NOTICE"
   },
@@ -36,37 +36,45 @@
     }
   },
   "rule_table_summary": {
-    "admitted_mnemonics": 205,
+    "admitted_mnemonics": 238,
     "family_counts": {
-      "handwritten_core": 343,
+      "handwritten_core": 341,
       "lock_rmw": 87,
       "popcnt": 3,
       "sse_existing": 191,
       "string": 49,
+      "tier1_cmpxchg_wide": 2,
+      "tier1_cpuid": 2,
+      "tier1_fence_hint": 12,
+      "tier1_flags": 7,
+      "tier1_loop_branch": 5,
+      "tier1_mxcsr": 2,
+      "tier1_nt_store": 5,
+      "tier1_rot_carry": 24,
       "x87": 108
     },
     "status_counts": {
-      "admitted": 438,
-      "handwritten": 343,
-      "unimplemented": 910
+      "admitted": 497,
+      "handwritten": 341,
+      "unimplemented": 853
     },
     "total_mnemonics": 680,
     "total_rules": 1691,
     "unimplemented_reasons": {
-      "requires_new_effect": 150,
-      "unmappable_pcode": 496,
-      "unmapped_mnemonic": 179,
+      "requires_new_effect": 147,
+      "unmappable_pcode": 491,
+      "unmapped_mnemonic": 130,
       "unsupported_extension": 49,
       "unsupported_x87_subop": 36
     }
   },
   "coverage_metrics": {
-    "rules_admitted_plus_handwritten": 781,
+    "rules_admitted_plus_handwritten": 838,
     "rules_total": 1691,
-    "rules_admitted_pct": 46.19,
-    "mnemonics_admitted": 205,
+    "rules_admitted_pct": 49.56,
+    "mnemonics_admitted": 238,
     "mnemonics_total": 680,
-    "mnemonics_admitted_pct": 30.15
+    "mnemonics_admitted_pct": 35.0
   },
   "lua_x86_corpus_weighted": {
     "binary": "lua-x86 (Lua 5.4 static x86-64 musl ELF)",

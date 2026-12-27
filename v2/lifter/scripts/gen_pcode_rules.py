@@ -36,7 +36,7 @@ HANDWRITTEN_CORE_MNEMONICS = frozenset({
     "shl", "sal", "shr", "sar", "rol", "ror", "shld", "shrd",
     "cbw", "cwde", "cdqe", "cwd", "cdq", "cqo", "bswap",
     "bt", "bts", "btr", "btc", "bsf", "bsr",
-    "jmp", "call", "ret", "syscall", "hlt", "ud2", "clc", "stc", "cld", "std",
+    "jmp", "call", "ret", "syscall", "hlt", "ud2", "cld", "std",
     "cmpxchg", "xadd",
     # All standard Jcc, SETcc, CMOVcc
     "jo", "jno", "jb", "jc", "jnae", "jnb", "jnc", "jae", "je", "jz", "jne", "jnz",
@@ -145,6 +145,20 @@ LOCK_ALU_MNEMONICS = frozenset({
 })
 
 UNMAPPABLE_PCODE_OPS = frozenset({"CALLOTHER", "UNIMPLEMENTED"})
+
+# Tier 1 Windows/MSVC CRT non-AVX families expressible with existing IR Effects/Terminators.
+TIER1_FLAGS_MNEMONICS = frozenset({"clc", "stc", "cmc", "sahf", "lahf", "pushfq", "popfq"})
+TIER1_ROT_CARRY_MNEMONICS = frozenset({"rcl", "rcr"})
+TIER1_CMPXCHG_WIDE_MNEMONICS = frozenset({"cmpxchg16b", "cmpxchg8b"})
+TIER1_LOOP_BRANCH_MNEMONICS = frozenset({"jrcxz", "jecxz", "loop", "loopz", "loopnz"})
+TIER1_FENCE_HINT_MNEMONICS = frozenset({
+    "pause", "mfence", "lfence", "sfence",
+    "prefetch", "prefetchnta", "prefetcht0", "prefetcht1", "prefetcht2", "prefetchw", "prefetchwt1",
+})
+TIER1_NT_STORE_MNEMONICS = frozenset({"movnti", "movntdq", "movntps", "movntpd"})
+TIER1_MXCSR_MNEMONICS = frozenset({"ldmxcsr", "stmxcsr"})
+TIER1_CPUID_MNEMONICS = frozenset({"cpuid", "xgetbv"})
+
 
 # Flags tracked by Chimera IR schema
 CHIMERA_FLAGS = ("CF", "PF", "AF", "ZF", "SF", "OF")
@@ -278,6 +292,33 @@ def generate_rules(export_data: dict[str, object]) -> dict[str, object]:
                 unmap = _check_unmappable_pcode(proto)
                 status = "unimplemented"
                 reason = unmap or f"requires_new_effect:sse:{mn}"
+
+        # 5b. Tier 1 Windows/MSVC non-AVX families (all using existing IR Effects/Terminators)
+        elif mn in TIER1_FLAGS_MNEMONICS:
+            status = "admitted"
+            template = {"family": "tier1_flags", "op": mn, "flags_written": list(CHIMERA_FLAGS) if mn in ("sahf", "popfq") else (["CF"] if mn in ("clc", "stc", "cmc") else [])}
+        elif mn in TIER1_ROT_CARRY_MNEMONICS:
+            status = "admitted"
+            template = {"family": "tier1_rot_carry", "op": mn, "flags_written": ["CF", "OF"]}
+        elif mn in TIER1_CMPXCHG_WIDE_MNEMONICS:
+            status = "admitted"
+            template = {"family": "tier1_cmpxchg_wide", "op": mn, "bytes": 16 if mn == "cmpxchg16b" else 8, "flags_written": ["ZF"]}
+        elif mn in TIER1_LOOP_BRANCH_MNEMONICS:
+            status = "admitted"
+            template = {"family": "tier1_loop_branch", "op": mn, "flags_written": []}
+        elif mn in TIER1_FENCE_HINT_MNEMONICS:
+            status = "admitted"
+            template = {"family": "tier1_fence_hint", "op": mn, "flags_written": []}
+        elif mn in TIER1_NT_STORE_MNEMONICS:
+            status = "admitted"
+            opt_in_gate = "allow_vector" if mn != "movnti" else None
+            template = {"family": "tier1_nt_store", "op": mn, "vector": mn != "movnti", "flags_written": []}
+        elif mn in TIER1_MXCSR_MNEMONICS:
+            status = "admitted"
+            template = {"family": "tier1_mxcsr", "op": mn, "flags_written": []}
+        elif mn in TIER1_CPUID_MNEMONICS:
+            status = "admitted"
+            template = {"family": "tier1_cpuid", "op": mn, "flags_written": []}
 
         # 6. Hand-written core integer / control-flow forms already lowered in x86_lifter.py
         elif mn in HANDWRITTEN_CORE_MNEMONICS and enc == "legacy":

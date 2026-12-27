@@ -51,6 +51,7 @@ X87_CONSTANTS: dict[str, tuple[int, int]] = {
 #   +0x10 + slot*16: m (u64 at +0), se (u16 at +8) for physical slots 0..7
 X87_OFF_CW = 0x00
 X87_OFF_SW = 0x02
+X87_OFF_MXCSR = 0x04
 X87_OFF_SLOTS = 0x10
 X87_SLOT_STRIDE = 16
 
@@ -86,6 +87,8 @@ def load_rules() -> dict[str, Any]:
 _CAPSTONE_MNEMONIC_ALIASES = {
     "fcompi": "fcomip",
     "fucompi": "fucomip",
+    "loope": "loopz",
+    "loopne": "loopnz",
 }
 
 
@@ -689,6 +692,335 @@ def _lower_string_op(
     return guard_blk, [(nxt, returns, after)], True, [(body_blk, [])]
 
 
+
+
+def _bit_is_set(b: Any, val: Any, bit_idx: int, width: int) -> Any:
+    z = b.value("bool")
+    b.ops.append(ir.Alu(b.value(width), "and", val, b.const(1 << bit_idx, width), (("zero", z),)))
+    return b.boolnot(z)
+
+
+def _lower_tier1_flags(
+    ins: Any,
+    op_name: str,
+    facts: Any,
+    *,
+    b: Any,
+    go_fn: Any,
+    err_fn: Any,
+) -> tuple[Any, list[Any], bool]:
+    nxt = ins.address + ins.size
+    if op_name == "clc":
+        b.ops.append(ir.WriteFlag("CF", ir.Const(False, "bool")))
+        return go_fn(nxt, facts.with_flags(facts.flags | {"CF"}), False)
+    if op_name == "stc":
+        b.ops.append(ir.WriteFlag("CF", ir.Const(True, "bool")))
+        return go_fn(nxt, facts.with_flags(facts.flags | {"CF"}), False)
+    if op_name == "cmc":
+        if "CF" not in facts.flags:
+            err_fn("cmc reads undefined CF")
+        cf = b.value("bool")
+        b.ops.append(ir.ReadFlag(cf, "CF"))
+        b.ops.append(ir.WriteFlag("CF", b.boolnot(cf)))
+        return go_fn(nxt, facts.with_flags(facts.flags), False)
+    if op_name == "sahf":
+        if not facts.has("rax", 8, 8):
+            err_fn("sahf reads undefined AH")
+        ah = b.read("rax", 8, 8)
+        for fl, bit in (("CF", 0), ("PF", 2), ("AF", 4), ("ZF", 6), ("SF", 7)):
+            b.ops.append(ir.WriteFlag(fl, _bit_is_set(b, ah, bit, 8)))
+        return go_fn(nxt, facts.with_flags(facts.flags | {"CF", "PF", "AF", "ZF", "SF"}), False)
+    if op_name == "lahf":
+        res = b.const(0x02, 8)  # bit 1 is always 1
+        for fl, bit in (("CF", 0), ("PF", 2), ("AF", 4), ("ZF", 6), ("SF", 7)):
+            if fl in facts.flags:
+                fv = b.value("bool")
+                b.ops.append(ir.ReadFlag(fv, fl))
+                res = b.binary("or", res, b.select(fv, b.const(1 << bit, 8), b.const(0, 8)), 8)
+        b.write("rax", res, 8)
+        return go_fn(nxt, facts.put("rax", w=8, lsb=8), False)
+    if op_name == "pushfq":
+        res = b.const(0x0202, 64)  # bit 1 (reserved=1) + IF(9)=1
+        for fl, bit in (("CF", 0), ("PF", 2), ("AF", 4), ("ZF", 6), ("SF", 7), ("OF", 11)):
+            if fl in facts.flags:
+                fv = b.value("bool")
+                b.ops.append(ir.ReadFlag(fv, fl))
+                res = b.binary("or", res, b.select(fv, b.const(1 << bit, 64), b.const(0, 64)), 64)
+        b.ops.append(ir.Push64("rsp", res))
+        return go_fn(nxt, facts.push_value(None), True)
+    if op_name == "popfq":
+        v = b.value(64)
+        b.ops.append(ir.Pop64(v, "rsp"))
+        for fl, bit in (("CF", 0), ("PF", 2), ("AF", 4), ("ZF", 6), ("SF", 7), ("OF", 11)):
+            b.ops.append(ir.WriteFlag(fl, _bit_is_set(b, v, bit, 64)))
+        return go_fn(nxt, facts.shift_stack(8).with_flags(frozenset(ir.FLAGS)), True)
+    err_fn(f"unsupported tier1 flag op {op_name}")
+
+
+def _lower_tier1_rot_carry(
+    ins: Any,
+    op_name: str,
+    facts: Any,
+    *,
+    b: Any,
+    reg_fn: Any,
+    read_fn: Any,
+    addr_fn: Any,
+    after_store_fn: Any,
+    go_fn: Any,
+    err_fn: Any,
+) -> tuple[Any, list[Any], bool]:
+    if "CF" not in facts.flags:
+        err_fn(f"{op_name} reads undefined CF")
+    ops = list(ins.operands)
+    if len(ops) != 2:
+        err_fn(f"{op_name} requires 2 operands")
+    nxt = ins.address + ins.size
+    is_mem = ops[0].type == X86_OP_MEM
+    if is_mem:
+        w = ops[0].size * 8
+        a = addr_fn(ops[0])
+        val = b.value(w)
+        b.ops.append(ir.Load(val, a))
+        dst = None
+        dl = 0
+    else:
+        dst, w, dl = reg_fn(ops[0])
+        val, _ = read_fn(ops[0], w)
+    if w not in (8, 16, 32, 64):
+        err_fn(f"unsupported {op_name} width {w}")
+
+    cf_in = b.value("bool")
+    b.ops.append(ir.ReadFlag(cf_in, "CF"))
+    cf64 = b.select(cf_in, b.const(1, 64), b.const(0, 64))
+    val64 = b.cast(val, 64, "zext") if w < 64 else val
+    c_mask = 63 if w == 64 else 31
+
+    if ops[1].type == X86_OP_IMM:
+        raw_c = ops[1].imm & c_mask
+        r = raw_c % (w + 1)
+        if r == 0:
+            if raw_c > 1:
+                b.ops.append(ir.WriteFlag("OF", None))
+                return go_fn(nxt, facts.with_flags(facts.flags - {"OF"}), is_mem)
+            return go_fn(nxt, facts, is_mem)
+        if w < 64:
+            ring = b.binary("or", val64, b.binary("shl", cf64, b.const(w, 64), 64), 64)
+            if op_name == "rcl":
+                rot = b.binary("or", b.binary("shl", ring, b.const(r, 64), 64), b.binary("lshr", ring, b.const(w + 1 - r, 64), 64), 64)
+                cf_bit = b.binary("and", b.binary("lshr", ring, b.const(w - r, 64), 64), b.const(1, 64), 64)
+            else:
+                rot = b.binary("or", b.binary("lshr", ring, b.const(r, 64), 64), b.binary("shl", ring, b.const(w + 1 - r, 64), 64), 64)
+                cf_bit = b.binary("and", b.binary("lshr", ring, b.const(r - 1, 64), 64), b.const(1, 64), 64)
+            new_val = b.cast(rot, w, "trunc")
+        else:
+            if op_name == "rcl":
+                hi = b.binary("shl", val64, b.const(r, 64), 64) if r < 64 else b.const(0, 64)
+                cf_p = b.binary("shl", cf64, b.const(r - 1, 64), 64)
+                lo = b.binary("lshr", val64, b.const(65 - r, 64), 64) if r >= 2 else b.const(0, 64)
+                new_val = b.binary("or", b.binary("or", hi, cf_p, 64), lo, 64)
+                cf_bit = b.binary("and", b.binary("lshr", val64, b.const(64 - r, 64), 64), b.const(1, 64), 64)
+            else:
+                lo = b.binary("lshr", val64, b.const(r, 64), 64) if r < 64 else b.const(0, 64)
+                cf_p = b.binary("shl", cf64, b.const(64 - r, 64), 64)
+                hi = b.binary("shl", val64, b.const(65 - r, 64), 64) if r >= 2 else b.const(0, 64)
+                new_val = b.binary("or", b.binary("or", lo, cf_p, 64), hi, 64)
+                cf_bit = b.binary("and", b.binary("lshr", val64, b.const(r - 1, 64), 64), b.const(1, 64), 64)
+        new_cf = _bit_is_set(b, cf_bit, 0, 64)
+        b.ops.append(ir.WriteFlag("CF", new_cf))
+        if raw_c == 1:
+            if op_name == "rcl":
+                msb = _bit_is_set(b, new_val, w - 1, w)
+                of_v = b.select(msb, b.boolnot(new_cf), new_cf)
+            else:
+                msb_old = _bit_is_set(b, val, w - 1, w)
+                of_v = b.select(msb_old, b.boolnot(cf_in), cf_in)
+            b.ops.append(ir.WriteFlag("OF", of_v))
+            out_flags = facts.flags | {"CF", "OF"}
+        else:
+            b.ops.append(ir.WriteFlag("OF", None))
+            out_flags = (facts.flags | {"CF"}) - {"OF"}
+    else:
+        # Dynamic CL count (branchless exact SSA)
+        cl_val, _ = read_fn(ops[1], 8)
+        raw_c = b.binary("and", b.cast(cl_val, 64, "zext"), b.const(c_mask, 64), 64)
+        if w < 64:
+            r = b.value(64)
+            b.ops.append(ir.Div(r, raw_c, b.const(0, 64), b.const(w + 1, 64), signed=False, remainder=True))
+            r_zero = b.value("bool")
+            b.ops.append(ir.Alu(b.value(64), "sub", r, b.const(0, 64), (("zero", r_zero),)))
+            ring = b.binary("or", val64, b.binary("shl", cf64, b.const(w, 64), 64), 64)
+            inv_r = b.binary("sub", b.const(w + 1, 64), r, 64)
+            if op_name == "rcl":
+                rot = b.binary("or", b.binary("shl", ring, r, 64), b.binary("lshr", ring, inv_r, 64), 64)
+                cf_sh = b.select(r_zero, b.const(0, 64), b.binary("sub", b.const(w, 64), r, 64))
+            else:
+                rot = b.binary("or", b.binary("lshr", ring, r, 64), b.binary("shl", ring, inv_r, 64), 64)
+                cf_sh = b.select(r_zero, b.const(0, 64), b.binary("sub", r, b.const(1, 64), 64))
+            new_val64 = b.select(r_zero, val64, rot)
+            new_val = b.cast(new_val64, w, "trunc")
+            cf_bit = b.select(r_zero, cf64, b.binary("and", b.binary("lshr", ring, cf_sh, 64), b.const(1, 64), 64))
+        else:
+            r = raw_c  # 0..63 < 65
+            r_zero = b.value("bool")
+            r_one = b.value("bool")
+            b.ops.append(ir.Alu(b.value(64), "sub", r, b.const(0, 64), (("zero", r_zero),)))
+            b.ops.append(ir.Alu(b.value(64), "sub", r, b.const(1, 64), (("zero", r_one),)))
+            le_one = b.select(r_zero, ir.Const(True, "bool"), r_one)
+            r_m1 = b.select(r_zero, b.const(0, 64), b.binary("sub", r, b.const(1, 64), 64))
+            c64_mr = b.select(r_zero, b.const(0, 64), b.binary("sub", b.const(64, 64), r, 64))
+            c65_mr = b.select(le_one, b.const(0, 64), b.binary("sub", b.const(65, 64), r, 64))
+            if op_name == "rcl":
+                hi = b.binary("shl", val64, r, 64)
+                cf_p = b.binary("shl", cf64, r_m1, 64)
+                lo = b.select(le_one, b.const(0, 64), b.binary("lshr", val64, c65_mr, 64))
+                rot = b.binary("or", b.binary("or", hi, cf_p, 64), lo, 64)
+                cf_bit = b.select(r_zero, cf64, b.binary("and", b.binary("lshr", val64, c64_mr, 64), b.const(1, 64), 64))
+            else:
+                lo = b.binary("lshr", val64, r, 64)
+                cf_p = b.binary("shl", cf64, c64_mr, 64)
+                hi = b.select(le_one, b.const(0, 64), b.binary("shl", val64, c65_mr, 64))
+                rot = b.binary("or", b.binary("or", lo, cf_p, 64), hi, 64)
+                cf_bit = b.select(r_zero, cf64, b.binary("and", b.binary("lshr", val64, r_m1, 64), b.const(1, 64), 64))
+            new_val = b.select(r_zero, val64, rot)
+        b.ops.append(ir.WriteFlag("CF", _bit_is_set(b, cf_bit, 0, 64)))
+        b.ops.append(ir.WriteFlag("OF", None))
+        out_flags = (facts.flags | {"CF"}) - {"OF"}
+
+    if is_mem:
+        b.ops.append(ir.Store(a, new_val))
+        after = after_store_fn(ops[0], w // 8).with_flags(out_flags)
+        return go_fn(nxt, after, True)
+    b.write(dst, new_val, dl)
+    return go_fn(nxt, facts.put(dst, w=w, lsb=dl).with_flags(out_flags), False)
+
+
+def _lower_tier1_cmpxchg_wide(
+    ins: Any,
+    width_bytes: int,
+    facts: Any,
+    *,
+    b: Any,
+    addr_fn: Any,
+    after_store_fn: Any,
+    go_fn: Any,
+    err_fn: Any,
+) -> tuple[Any, list[Any], bool]:
+    ops = list(ins.operands)
+    if len(ops) != 1 or ops[0].type != X86_OP_MEM:
+        err_fn("cmpxchg8b/16b requires memory operand")
+    nxt = ins.address + ins.size
+    hw = 64 if width_bytes == 16 else 32
+    step = hw // 8
+    a = addr_fn(ops[0])
+    a_hi = b.binary("add", a, b.const(step, 64), 64)
+    mem_lo = b.value(hw)
+    mem_hi = b.value(hw)
+    b.ops.append(ir.Load(mem_lo, a))
+    b.ops.append(ir.Load(mem_hi, a_hi))
+    exp_lo = b.read("rax", hw)
+    exp_hi = b.read("rdx", hw)
+    rep_lo = b.read("rbx", hw)
+    rep_hi = b.read("rcx", hw)
+    eq_lo = b.value("bool")
+    eq_hi = b.value("bool")
+    b.ops.append(ir.Alu(b.value(hw), "sub", mem_lo, exp_lo, (("zero", eq_lo),)))
+    b.ops.append(ir.Alu(b.value(hw), "sub", mem_hi, exp_hi, (("zero", eq_hi),)))
+    eq = b.select(eq_lo, eq_hi, ir.Const(False, "bool"))
+    b.ops.append(ir.Store(a, b.select(eq, rep_lo, mem_lo)))
+    b.ops.append(ir.Store(a_hi, b.select(eq, rep_hi, mem_hi)))
+    b.write("rax", b.select(eq, exp_lo, mem_lo))
+    b.write("rdx", b.select(eq, exp_hi, mem_hi))
+    b.ops.append(ir.WriteFlag("ZF", eq))
+    after = after_store_fn(ops[0], width_bytes).put("rax", w=64).put("rdx", w=64).with_flags(facts.flags | {"ZF"})
+    return go_fn(nxt, after, True)
+
+
+def _lower_tier1_loop_branch(
+    ins: Any,
+    op_name: str,
+    facts: Any,
+    returns: tuple[int, ...],
+    *,
+    b: Any,
+    err_fn: Any,
+) -> tuple[Any, list[Any], bool]:
+    ops = list(ins.operands)
+    if len(ops) != 1 or ops[0].type != X86_OP_IMM:
+        err_fn(f"{op_name} requires rel8 immediate target")
+    dst = ops[0].imm & ((1 << 64) - 1)
+    nxt = (ins.address + ins.size) & ((1 << 64) - 1)
+    if op_name in ("jrcxz", "jecxz"):
+        w = 64 if op_name == "jrcxz" else 32
+        rcx = b.read("rcx", w)
+        is_zero = b.value("bool")
+        b.ops.append(ir.Alu(b.value(w), "sub", rcx, b.const(0, w), (("zero", is_zero),)))
+        blk = ir.Block(ir.Key(ins.address, returns), tuple(b.ops), ir.Branch(is_zero, ir.Key(dst, returns), ir.Key(nxt, returns)))
+        return blk, [(dst, returns, facts), (nxt, returns, facts)], False
+    # loop / loopz / loopnz
+    rcx1 = b.binary("sub", b.read("rcx", 64), b.const(1, 64), 64)
+    b.write("rcx", rcx1)
+    is_zero = b.value("bool")
+    b.ops.append(ir.Alu(b.value(64), "sub", rcx1, b.const(0, 64), (("zero", is_zero),)))
+    cond = b.boolnot(is_zero)
+    if op_name in ("loopz", "loopnz"):
+        if "ZF" not in facts.flags:
+            err_fn(f"{op_name} reads undefined ZF")
+        zf = b.value("bool")
+        b.ops.append(ir.ReadFlag(zf, "ZF"))
+        zf_ok = zf if op_name == "loopz" else b.boolnot(zf)
+        cond = b.select(cond, zf_ok, ir.Const(False, "bool"))
+    after = facts.put("rcx", w=64)
+    blk = ir.Block(ir.Key(ins.address, returns), tuple(b.ops), ir.Branch(cond, ir.Key(dst, returns), ir.Key(nxt, returns)))
+    return blk, [(dst, returns, after), (nxt, returns, after)], False
+
+
+def _lower_tier1_cpuid(
+    ins: Any,
+    op_name: str,
+    facts: Any,
+    *,
+    b: Any,
+    go_fn: Any,
+) -> tuple[Any, list[Any], bool]:
+    nxt = ins.address + ins.size
+    if op_name == "xgetbv":
+        # Advertise x87 + SSE enabled (XCR0 = 0x3); AVX bit 2 = 0 so CRT stays on SSE4.2
+        b.write("rax", b.const(0x3, 32))
+        b.write("rdx", b.const(0x0, 32))
+        after = facts.put("rax", w=64).put("rdx", w=64)
+        return go_fn(nxt, after, False)
+    # Deterministic virtual SSE4.2-capped CPUID (no AVX/AVX2/FMA/AVX-512 advertised)
+    leaf = b.read("rax", 32)
+    is_l0 = b.value("bool")
+    is_l1 = b.value("bool")
+    is_ext0 = b.value("bool")
+    is_ext1 = b.value("bool")
+    b.ops.append(ir.Alu(b.value(32), "sub", leaf, b.const(0, 32), (("zero", is_l0),)))
+    b.ops.append(ir.Alu(b.value(32), "sub", leaf, b.const(1, 32), (("zero", is_l1),)))
+    b.ops.append(ir.Alu(b.value(32), "sub", leaf, b.const(0x80000000, 32), (("zero", is_ext0),)))
+    b.ops.append(ir.Alu(b.value(32), "sub", leaf, b.const(0x80000001, 32), (("zero", is_ext1),)))
+
+    def pick(v0: int, v1: int, ve0: int, ve1: int) -> Any:
+        out = b.const(0, 32)
+        out = b.select(is_ext1, b.const(ve1, 32), out)
+        out = b.select(is_ext0, b.const(ve0, 32), out)
+        out = b.select(is_l1, b.const(v1, 32), out)
+        out = b.select(is_l0, b.const(v0, 32), out)
+        return out
+
+    # Leaf 0: max_leaf=1, "GenuineIntel"
+    # Leaf 1: Comet Lake family/model, ECX=SSE3|SSSE3|CX16|SSE4.1|SSE4.2|POPCNT (0x00982201), EDX=FPU..SSE2 (0x078BFBFF)
+    # Leaf 0x80000000: max_ext=0x80000001
+    # Leaf 0x80000001: ECX=LAHF_LM (0x1), EDX=SYSCALL|NX|LM (0x20100800)
+    b.write("rax", pick(1, 0x000A0653, 0x80000001, 0))
+    b.write("rbx", pick(0x756E6547, 0x00010800, 0, 0))
+    b.write("rcx", pick(0x6C65746E, 0x00982201, 0, 0x00000001))
+    b.write("rdx", pick(0x49656E69, 0x078BFBFF, 0, 0x20100800))
+    after = facts.put("rax", w=64).put("rbx", w=64).put("rcx", w=64).put("rdx", w=64)
+    return go_fn(nxt, after, False)
+
+
 def try_lower_string_multi(
     ins: Any,
     facts: Any,
@@ -847,5 +1179,70 @@ def try_lower_pcode_rule(
         b.ops.append(ir.Store(a, res))
         after = after_store_fn(ops[0], w // 8).with_flags(fl)
         return go_fn(nxt, after, True)
+
+    if fam == "tier1_flags":
+        return _lower_tier1_flags(ins, tpl["op"], facts, b=b, go_fn=go_fn, err_fn=err_fn)
+
+    if fam == "tier1_rot_carry":
+        return _lower_tier1_rot_carry(
+            ins, tpl["op"], facts,
+            b=b, reg_fn=reg_fn, read_fn=read_fn, addr_fn=addr_fn,
+            after_store_fn=after_store_fn, go_fn=go_fn, err_fn=err_fn,
+        )
+
+    if fam == "tier1_cmpxchg_wide":
+        return _lower_tier1_cmpxchg_wide(
+            ins, int(tpl["bytes"]), facts,
+            b=b, addr_fn=addr_fn, after_store_fn=after_store_fn, go_fn=go_fn, err_fn=err_fn,
+        )
+
+    if fam == "tier1_loop_branch":
+        return _lower_tier1_loop_branch(ins, tpl["op"], facts, returns, b=b, err_fn=err_fn)
+
+    if fam == "tier1_fence_hint":
+        return go_fn(nxt, facts, False)
+
+    if fam == "tier1_nt_store":
+        ops = list(ins.operands)
+        if len(ops) != 2 or ops[0].type != X86_OP_MEM:
+            err_fn(f"{tpl['op']} requires m, reg")
+        a = addr_fn(ops[0])
+        if tpl.get("vector"):
+            if ops[1].type != X86_OP_REG or not ins.reg_name(ops[1].reg).startswith("xmm"):
+                err_fn(f"{tpl['op']} requires xmm source")
+            v = b.vread(ins.reg_name(ops[1].reg))
+            b.ops.append(ir.VStore(a, v, 16))
+            return go_fn(nxt, after_store_fn(ops[0], 16), True)
+        w = ops[0].size * 8
+        if w not in (32, 64):
+            err_fn("movnti requires m32/m64")
+        v, _ = read_fn(ops[1], w)
+        b.ops.append(ir.Store(a, v))
+        return go_fn(nxt, after_store_fn(ops[0], w // 8), True)
+
+    if fam == "tier1_mxcsr":
+        if synth is None:
+            raise unimpl_cls(
+                f"0x{ins.address:x} {ins.mnemonic}: mxcsr lowering requires Synth",
+                kind="instruction", pc=ins.address, text=f"{ins.mnemonic} {ins.op_str}".strip(),
+            )
+        ops = list(ins.operands)
+        if len(ops) != 1 or ops[0].type != X86_OP_MEM or ops[0].size != 4:
+            err_fn(f"{tpl['op']} requires m32")
+        x87_base = synth.x87_state()
+        mx_addr = b.const(x87_base + X87_OFF_MXCSR, 64)
+        a = addr_fn(ops[0])
+        if tpl["op"] == "ldmxcsr":
+            val = b.value(32)
+            b.ops.append(ir.Load(val, a))
+            b.ops.append(ir.Store(mx_addr, val))
+            return go_fn(nxt, facts, True)
+        val = b.value(32)
+        b.ops.append(ir.Load(val, mx_addr))
+        b.ops.append(ir.Store(a, val))
+        return go_fn(nxt, after_store_fn(ops[0], 4), True)
+
+    if fam == "tier1_cpuid":
+        return _lower_tier1_cpuid(ins, tpl["op"], facts, b=b, go_fn=go_fn)
 
     return None

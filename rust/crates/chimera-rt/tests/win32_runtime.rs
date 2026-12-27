@@ -59,13 +59,13 @@ fn dll_loader_resolves_builtin_thunks_and_guest_dll_exports() {
     assert!(exit_va >= 0x7100_0000);
 
     let mut helper_exports = BTreeMap::new();
-    helper_exports.insert("fnv1a_step".to_string(), 0x18000_1200);
+    helper_exports.insert("fnv1a_step".to_string(), 0x0001_8000_1200);
     let helper = loader.register_guest_dll("helper.dll", helper_exports);
     assert_eq!(
         loader
             .get_proc_address(helper, "fnv1a_step")
             .expect("guest export"),
-        0x18000_1200
+        0x0001_8000_1200
     );
     loader.free_library(helper).expect("free");
     assert!(loader.get_proc_address(helper, "fnv1a_step").is_err());
@@ -99,13 +99,16 @@ fn multithreaded_critical_section_interlocked_and_seh_dispatch() {
     assert_eq!(atomic.load(), 20_000);
 
     let seh = SehDispatcher::new(
-        0x14000_0000,
+        0x0001_4000_0000,
         vec![SehEntry {
             begin_rva: 0x1000,
             end_rva: 0x1200,
             handler_rva: 0x2500,
         }],
     );
-    assert_eq!(seh.resolve_handler(0x14000_1080), Some(0x14000_2500));
-    assert_eq!(seh.resolve_handler(0x14000_3000), None);
+    assert_eq!(
+        seh.resolve_handler(0x0001_4000_1080),
+        Some(0x0001_4000_2500)
+    );
+    assert_eq!(seh.resolve_handler(0x0001_4000_3000), None);
 }

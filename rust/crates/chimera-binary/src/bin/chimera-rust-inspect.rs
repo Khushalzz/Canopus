@@ -68,10 +68,7 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                eprintln!(
-                    "{{\"code\":\"internal\",\"message\":\"serialization failed: {}\"}}",
-                    err
-                );
+                eprintln!("{{\"code\":\"internal\",\"message\":\"serialization failed: {err}\"}}");
                 ExitCode::from(1)
             }
         },

@@ -65,7 +65,7 @@ impl VirtualHeap {
         if size == 0 {
             return Err(MemError::ZeroSize);
         }
-        let rounded = ((size as u64 + PAGE_GRANULARITY - 1) / PAGE_GRANULARITY) * PAGE_GRANULARITY;
+        let rounded = (size as u64).div_ceil(PAGE_GRANULARITY) * PAGE_GRANULARITY;
         let va = self.next_va;
         self.next_va = self.next_va.saturating_add(rounded);
         self.regions.insert(

@@ -53,8 +53,10 @@ fn run() -> Result<(), String> {
 
     let raw = fs::read(&input).map_err(|e| format!("failed to read {}: {e}", input.display()))?;
     let image = load_binary(&raw).map_err(|e| format!("load error: {e}"))?;
-    let mut cfg = LiftConfig::default();
-    cfg.allow_unimplemented_traps = allow_traps;
+    let cfg = LiftConfig {
+        allow_unimplemented_traps: allow_traps,
+        ..Default::default()
+    };
     let lifted = lift_image(&image, &cfg).map_err(|e| format!("lift error: {e}"))?;
 
     let (program, opt_stats) = if do_opt {

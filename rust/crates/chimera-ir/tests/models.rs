@@ -251,21 +251,21 @@ fn alu_flags_match_x86_semantics() {
     // 0x7f + 1 in 8-bit: result 0x80, signed overflow, sign set, zero clear
     let (r, f) = alu_flags("add", 8, 0x7f, 1).unwrap();
     assert_eq!(r, 0x80);
-    assert_eq!(f["overflow"], true);
-    assert_eq!(f["sign"], true);
-    assert_eq!(f["zero"], false);
-    assert_eq!(f["carry"], false);
-    assert_eq!(f["aux"], true);
+    assert!(f["overflow"]);
+    assert!(f["sign"]);
+    assert!(!f["zero"]);
+    assert!(!f["carry"]);
+    assert!(f["aux"]);
     // 0xff + 1: wraps to 0, carry set, zero set
     let (r, f) = alu_flags("add", 8, 0xff, 1).unwrap();
     assert_eq!(r, 0);
-    assert_eq!(f["carry"], true);
-    assert_eq!(f["zero"], true);
+    assert!(f["carry"]);
+    assert!(f["zero"]);
     // 0 - 1 in 8-bit: 0xff, borrow set, sign set
     let (r, f) = alu_flags("sub", 8, 0, 1).unwrap();
     assert_eq!(r, 0xff);
-    assert_eq!(f["borrow"], true);
-    assert_eq!(f["sign"], true);
+    assert!(f["borrow"]);
+    assert!(f["sign"]);
     // arithmetic shift right keeps sign
     let (r, _) = alu_flags("ashr", 64, (-8i64) as u64, 1).unwrap();
     assert_eq!(r, (-4i64) as u64);

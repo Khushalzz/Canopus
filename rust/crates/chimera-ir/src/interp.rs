@@ -403,7 +403,7 @@ pub fn alu_flags(
     let parity = |r: u64| ((r & 0xFF).count_ones() % 2) == 0;
     let sign_bit = 1u64 << (width - 1);
     match op {
-        "mul" => return Ok(((a.wrapping_mul(b)) & m, flags)),
+        "mul" => Ok(((a.wrapping_mul(b)) & m, flags)),
         "shl" | "lshr" | "ashr" => {
             if width != 32 && width != 64 {
                 return Err(Fault::InvalidIr("unsupported shift width".into()));
@@ -418,7 +418,7 @@ pub fn alu_flags(
                     ((signed >> n) as u64) & m
                 }
             };
-            return Ok((r, flags));
+            Ok((r, flags))
         }
         "add" | "sub" | "and" | "or" | "xor" => {
             let r = match op {

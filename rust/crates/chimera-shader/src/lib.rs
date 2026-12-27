@@ -91,8 +91,10 @@ pub fn decode_shex_opcodes(payload: &[u8]) -> Result<(ShaderStage, Vec<DxbcInsn>
         return Err(MediaError::UnsupportedShader);
     }
     let words: Vec<u32> = payload
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect();
     let stage = match (words[0] >> 16) & 0xFFFF {
         0 => ShaderStage::Fragment,

@@ -133,9 +133,7 @@ impl F80 {
         let shift = (63 - unbiased) as u32;
         let mag = sig >> shift;
         if sign != 0 {
-            if mag > (1u64 << 63) {
-                i64::MIN
-            } else if mag == (1u64 << 63) {
+            if mag >= (1u64 << 63) {
                 i64::MIN
             } else {
                 -(mag as i64)
@@ -214,7 +212,7 @@ impl F80 {
         f64::from_bits(self.to_f64_bits())
     }
 
-    pub fn add(self, other: Self) -> Self {
+    pub fn f80_add(self, other: Self) -> Self {
         if self.is_nan() || other.is_nan() {
             return propagate_nan(self, Some(other));
         }
@@ -274,14 +272,14 @@ impl F80 {
         }
     }
 
-    pub fn sub(self, other: Self) -> Self {
+    pub fn f80_sub(self, other: Self) -> Self {
         if self.is_nan() || other.is_nan() {
             return propagate_nan(self, Some(other));
         }
-        self.add(other.neg())
+        self.f80_add(other.neg())
     }
 
-    pub fn mul(self, other: Self) -> Self {
+    pub fn f80_mul(self, other: Self) -> Self {
         if self.is_nan() || other.is_nan() {
             return propagate_nan(self, Some(other));
         }
@@ -301,7 +299,7 @@ impl F80 {
         normalize_and_round_u128(sign, ea + eb - BIAS - 63, prod)
     }
 
-    pub fn div(self, other: Self) -> Self {
+    pub fn f80_div(self, other: Self) -> Self {
         if self.is_nan() || other.is_nan() {
             return propagate_nan(self, Some(other));
         }
@@ -540,6 +538,34 @@ fn propagate_nan(a: F80, b: Option<F80>) -> F80 {
     F80::QNAN
 }
 
+impl std::ops::Add for F80 {
+    type Output = Self;
+    fn add(self, other: Self) -> Self {
+        self.f80_add(other)
+    }
+}
+
+impl std::ops::Sub for F80 {
+    type Output = Self;
+    fn sub(self, other: Self) -> Self {
+        self.f80_sub(other)
+    }
+}
+
+impl std::ops::Mul for F80 {
+    type Output = Self;
+    fn mul(self, other: Self) -> Self {
+        self.f80_mul(other)
+    }
+}
+
+impl std::ops::Div for F80 {
+    type Output = Self;
+    fn div(self, other: Self) -> Self {
+        self.f80_div(other)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,10 +574,10 @@ mod tests {
     fn basic_arithmetic_and_conversions() {
         let a = F80::from_f64(1.5);
         let b = F80::from_f64(2.25);
-        assert_eq!(a.add(b).to_f64(), 3.75);
-        assert_eq!(b.sub(a).to_f64(), 0.75);
-        assert_eq!(a.mul(b).to_f64(), 3.375);
-        assert_eq!(b.div(a).to_f64(), 1.5);
+        assert_eq!((a + b).to_f64(), 3.75);
+        assert_eq!((b - a).to_f64(), 0.75);
+        assert_eq!((a * b).to_f64(), 3.375);
+        assert_eq!((b / a).to_f64(), 1.5);
         assert_eq!(F80::from_f64(9.0).sqrt().to_f64(), 3.0);
         assert_eq!(
             F80::from_i64(-123456789012345).to_i64_trunc(),
@@ -563,21 +589,24 @@ mod tests {
 
     #[test]
     fn special_values_and_comparisons() {
-        assert!(F80::inf(0).sub(F80::inf(0)).is_nan());
-        assert!(F80::inf(0).mul(F80::zero(0)).is_nan());
-        assert!(F80::zero(0).div(F80::zero(0)).is_nan());
+        assert!((F80::inf(0) - F80::inf(0)).is_nan());
+        assert!((F80::inf(0) * F80::zero(0)).is_nan());
+        assert!((F80::zero(0) / F80::zero(0)).is_nan());
         assert!(F80::from_f64(-1.0).sqrt().is_nan());
         assert_eq!(F80::zero(0).cmp_f80(F80::zero(1)), F80Cmp::Eq);
         assert_eq!(F80::QNAN.cmp_f80(F80::from_f64(1.0)), F80Cmp::Unordered);
-        let bytes = F80::from_f64(3.141592653589793).to_le_bytes();
-        assert_eq!(F80::from_le_bytes(bytes), F80::from_f64(3.141592653589793));
+        let bytes = F80::from_f64(std::f64::consts::PI).to_le_bytes();
+        assert_eq!(
+            F80::from_le_bytes(bytes),
+            F80::from_f64(std::f64::consts::PI)
+        );
     }
 
     #[test]
     fn subnormal_single_rounding_matches_x87_hardware() {
         let a = F80::new(0xBFFF, 1u64 << 63);
         let b = F80::new(0x7FFE, 17653616973036015169u64);
-        let q = a.div(b);
+        let q = a / b;
         assert_eq!(q, F80::new(0x8000, 0x2170_0b1c_3f0d_ab83));
     }
 }

@@ -72,8 +72,10 @@ fn unimplemented_opcode_traps_with_124_when_enabled() {
     assert!(lift_image(&img, &LiftConfig::default()).is_err());
 
     // Opt-in trap mode emits UnimplementedTrap (exit 124).
-    let mut cfg = LiftConfig::default();
-    cfg.allow_unimplemented_traps = true;
+    let cfg = LiftConfig {
+        allow_unimplemented_traps: true,
+        ..Default::default()
+    };
     let lifted = lift_image(&img, &cfg).expect("trap mode should lift");
     assert_eq!(lifted.unimplemented_pcs, vec![0x40_3000]);
     let outcome =

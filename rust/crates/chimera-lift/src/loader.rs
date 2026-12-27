@@ -114,7 +114,7 @@ pub fn load_binary(bytes: &[u8]) -> Result<LoadedImage, LoadError> {
             {
                 return Err(LoadError::Unsupported("expected PE32+ x86-64".into()));
             }
-            let image_base = pe.image_base as u64;
+            let image_base = pe.image_base;
             let entry_pc = image_base.saturating_add(pe.entry as u64);
             let mut segments = Vec::new();
             for sec in &pe.sections {

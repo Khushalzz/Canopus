@@ -1,12 +1,19 @@
 #![forbid(unsafe_code)]
 //! Pure-Rust x86-64 ELF64 / Windows PE32+ loader and SSA lifter into `chimera-ir`.
 
+pub mod dyn_elf;
 pub mod iced_lower;
 pub mod lifter;
 pub mod loader;
 pub mod pcode_rules;
 pub mod x86_decode;
 
+pub use dyn_elf::{
+    is_bridged_native_lib, is_linux_stub_va, parse_dyn_elf, resolve_dyn_closure,
+    resolve_plt_stub_map, resolve_plt_thunk_at, strip_symbol_version, DynElfError, DynElfInfo,
+    DynLoadConfig, ElfDynSym, ElfRela, GuestLibrary, ResolvedDynClosure, BRIDGED_NATIVE_LIBS,
+    GUEST_SO_BASE, GUEST_SO_END, LINUX_DYN_STUB_BASE, LINUX_DYN_STUB_END, LINUX_DYN_STUB_STRIDE,
+};
 pub use lifter::{lift_image, IndirectDispatchTable, LiftConfig, LiftError, LiftResult};
 pub use loader::{load_binary, BinaryFormat, BoundImport, LoadError, LoadedImage};
 pub use pcode_rules::{PcodeRule, PcodeRuleTable};

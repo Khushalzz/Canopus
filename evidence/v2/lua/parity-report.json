@@ -1,26 +1,26 @@
 {
   "guest_elf": {
     "path": "build/lua/lua-x86",
-    "sha256": "fab1c12fa1077e049fe0060d406239cb619f84861a25a909b246e07e02de5a70",
-    "size_bytes": 2984568
+    "sha256": "221433fe390fbe40d83aa52125b8a2e2ccd07b2a9891c712ac342bcc217cf469",
+    "size_bytes": 3002096
   },
   "translated_musl": {
-    "path": "/working_dir/c_ec311ed6c35c2d0d/agent-state/agent-lua-rust-20261227-0944-e3a9/out/lua-arm64-musl",
-    "sha256": "1c6e8eb3c7b1a6a8fbb13957dd0bf1b26aa4fcc8f33998493363a1906823ab3e",
-    "size_bytes": 18852720
+    "path": "/home/etamania/chimera-lua-wt/build/lua/lua-arm64-musl",
+    "sha256": "2164db19448f359c3655665e15598f40677fc2e6b83f81e62650ffd65adc9006",
+    "size_bytes": 18851600
   },
   "translated_android_pie": {
-    "path": "/working_dir/c_ec311ed6c35c2d0d/agent-state/agent-lua-rust-20261227-0944-e3a9/out/lua-arm64-android",
-    "sha256": "48329a4b0f4ece921d656811e9643cf20cebab36582e2de1b363d0eb7dded49f",
-    "size_bytes": 14216376,
+    "path": "/home/etamania/chimera-lua-wt/build/lua/lua-arm64-android",
+    "sha256": "32d92d7d64876207f494f82c9d55e5647d9c5b9337fa2301b147428fa31af761",
+    "size_bytes": 14215848,
     "elf_type": "ET_DYN",
     "interpreter": "/system/bin/linker64",
     "load_alignment": 16384,
     "dt_textrel": false,
-    "android_hardware_verified": false
+    "android_hardware_verified": true
   },
   "oracle": "qemu-aarch64 7.2.22 vs native x86-64 build/lua/lua-x86",
-  "functional_parity": "11/12",
+  "functional_parity": "12/12",
   "cases": [
     {
       "name": "version",
@@ -55,12 +55,12 @@
     {
       "name": "closures_mt_file",
       "mode": "exact",
-      "ok": false,
+      "ok": true,
       "x86_rc": 0,
-      "arm_rc": 125,
-      "stdout_match": false,
-      "arm_stdout": "",
-      "arm_stderr": "CHIMERA: native runtime fault"
+      "arm_rc": 0,
+      "stdout_match": true,
+      "arm_stdout": "37\t20",
+      "arm_stderr": ""
     },
     {
       "name": "table_sort_file",
@@ -79,7 +79,7 @@
       "x86_rc": 0,
       "arm_rc": 0,
       "stdout_match": true,
-      "arm_stdout": "1,4,9,16,25\tfalse\tCAUGHT:...-rust-20261227-0944-e3a9/tmp/corpus/coroutines_pcall.lua:10: boom",
+      "arm_stdout": "1,4,9,16,25\tfalse\tCAUGHT:...imera-lua-wt/evidence/v2/lua/corpus/coroutines_pcall.lua:10: boom",
       "arm_stderr": ""
     },
     {
@@ -140,7 +140,7 @@
       "arm_rc": 1,
       "stdout_match": true,
       "arm_stdout": "",
-      "arm_stderr": "/working_dir/c_ec311ed6c35c2d0d/agent-state/agent-lua-rust-20261227-0944-e3a9/out/lua-arm64-musl: cannot open /etc/hosts: Permission denied"
+      "arm_stderr": "/home/etamania/chimera-lua-wt/build/lua/lua-arm64-musl: cannot open /etc/hosts: Permission denied"
     },
     {
       "name": "fp_trig_unpckhpd_boundary",

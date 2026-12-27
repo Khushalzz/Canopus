@@ -27,6 +27,7 @@ R8=('al','bl','cl','dl','sil','dil','bpl','spl',*(f'r{i}b' for i in range(8,16))
 REGMAP={**{r:(r,64,0) for r in REGS},**{a:(r,32,0) for a,r in zip(R32,REGS)},**{a:(r,16,0) for a,r in zip(R16,REGS)},**{a:(r,8,0) for a,r in zip(R8,REGS)},**{a:(r,8,8) for a,r in zip(('ah','bh','ch','dh'),REGS[:4])}}
 XMM=tuple(f'xmm{i}' for i in range(16))
 VECTOR_FORMS={'pxor':(0x66,0xef),'xorps':(None,0x57),'xorpd':(0x66,0x57),'pand':(0x66,0xdb),'andps':(None,0x54),'andpd':(0x66,0x54),'por':(0x66,0xeb),'orps':(None,0x56),'orpd':(0x66,0x56),'andnps':(None,0x55),'andnpd':(0x66,0x55),'movd':(0x66,(0x6e,0x7e)),'movq':(None,0x7e),'pmuludq':(0x66,0xf4),'punpckldq':(0x66,0x62),'pcmpgtd':(0x66,0x66),'pcmpeqd':(0x66,0x76),'pcmpeqb':(0x66,0x74),'paddd':(0x66,0xfe),'pminub':(0x66,0xda),'pminsw':(0x66,0xea),'pslld':(0x66,0x72),'psrad':(0x66,0x72),'psrld':(0x66,0x72),'addpd':(0x66,0x58),'mulpd':(0x66,0x59),'subpd':(0x66,0x5c),'pextrw':(0x66,0xc5),'pmovmskb':(0x66,0xd7),'pandn':(0x66,0xdf),'punpcklbw':(0x66,0x60),'punpcklwd':(0x66,0x61),'punpcklqdq':(0x66,0x6c),'unpcklpd':(0x66,0x14),'pshuflw':(0xf2,0x70),'pshufd':(0x66,0x70),'movdqu':(0xf3,(0x6f,0x7f)),'movdqa':(0x66,(0x6f,0x7f)),'movups':(None,(0x10,0x11)),'movaps':(None,(0x28,0x29)),'movupd':(0x66,(0x10,0x11)),'movapd':(0x66,(0x28,0x29))}
+RUNTIME_VECTOR_ONLY=frozenset(('xorpd','movupd','movapd','andps','andpd','orps','orpd','andnps','andnpd','pcmpeqd','pcmpeqb','paddd','pminub','pminsw','pslld','psrad','psrld','addpd','mulpd','subpd','pextrw','pmovmskb','punpcklwd','punpcklqdq','unpcklpd'))
 SCALAR_FP_FORMS=frozenset(('movsd','movss','addsd','subsd','mulsd','divsd','minsd','maxsd','sqrtsd','ucomisd','comisd','cvtsi2sd','cvttsd2si','cvtsd2si','addss','subss','mulss','divss','minss','maxss','sqrtss','ucomiss','comiss','cvtsi2ss','cvttss2si','cvtss2si','cvtsd2ss','cvtss2sd','roundsd','cmpsd','cmpeqsd','cmpltsd','cmplesd','cmpunordsd','cmpneqsd','cmpnltsd','cmpnlesd','cmpordsd'))
 LOGIC_FLAGS=frozenset(ir.FLAGS)-{'AF'}
 ALL_FLAGS=frozenset(ir.FLAGS)
@@ -257,7 +258,8 @@ def label(pc, returns=()):
     return f'L_{pc:x}' + ''.join(f'_r{r:x}' for r in returns)
 
 
-def vector_encoding(ins):
+def vector_encoding(ins,*,allow_linux_runtime=False):
+    if ins.mnemonic in RUNTIME_VECTOR_ONLY and not allow_linux_runtime:return False
     """Exact required legacy prefix (or none) and optional non-W REX."""
     form=VECTOR_FORMS.get(ins.mnemonic)
     if form is None:return False
@@ -285,7 +287,8 @@ def vector_encoding(ins):
         if ins.mnemonic in ('movdqu','movdqa'):return mod!=3 or opcode==0x6f
         if ins.mnemonic in ('movups','movupd'):return mod!=3 or opcode==0x10
         return mod!=3 or opcode==0x28
-    if ins.mnemonic in ('pand','por','xorps','xorpd','andps','andpd','orps','orpd','andnps','andnpd','pandn','pcmpeqb','paddd','pminub','pminsw','addpd','mulpd','subpd','punpcklbw','punpcklwd','punpcklqdq','unpcklpd'):return len(raw)>=i+3
+    if ins.mnemonic=='punpcklbw':return mod==3 or (allow_linux_runtime and len(raw)>=i+3)
+    if ins.mnemonic in ('pand','por','xorps','xorpd','andps','andpd','orps','orpd','andnps','andnpd','pandn','pcmpeqb','paddd','pminub','pminsw','addpd','mulpd','subpd','punpcklwd','punpcklqdq','unpcklpd'):return len(raw)>=i+3
     if mod!=3:return False
     return len(raw)==i+3+(ins.mnemonic in ('pshuflw','pshufd','pslld','psrad','psrld','pextrw'))
 
@@ -343,7 +346,7 @@ def decode(image, cap, pc,*,allow_vector=False,allow_linux_runtime=False):
         if allow_vector and allow_linux_runtime:return insn
         raise Unsupported(f'0x{pc:x}: unsupported or disabled scalar FP encoding')
     if insn.mnemonic in VECTOR_FORMS:
-        if allow_vector and vector_encoding(insn):return insn
+        if allow_vector and vector_encoding(insn,allow_linux_runtime=allow_linux_runtime):return insn
         raise Unsupported(f'0x{pc:x}: unsupported or disabled vector encoding')
     prefixes=[x for x in insn.prefix if x]
     # Exact Intel multi-byte no-op padding: 66 90 or 0F 1F /0 with only 66/CS prefixes.
@@ -643,7 +646,7 @@ def lower(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux
             b.ops.append(ir.VF64Round(v,dval,sval,mode))
             b.vwrite(dst,v);return go(nxt,facts.with_vector(dst),mem)
     if mn in VECTOR_FORMS:
-        if not allow_vector or not vector_encoding(ins):err('unsupported or disabled vector encoding')
+        if not allow_vector or not vector_encoding(ins,allow_linux_runtime=allow_linux_runtime):err('unsupported or disabled vector encoding')
         def xmm(op):
             if op.type!=X86_OP_REG or op.size!=16:err('expected 128-bit XMM register')
             name=ins.reg_name(op.reg)
@@ -1282,10 +1285,8 @@ def lower(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux
             services.update({9:('mmap_anon',('rdi','rsi','rdx','r10','r8','r9')),
                              158:('arch_prctl',('rdi','rsi')),218:('set_tid_address',('rdi',)),
                              7:('poll_stdio',('rdi','rsi','rdx')),2:('open_denied',('rdi','rsi','rdx')),
-                             16:('ioctl_nontty',('rdi','rsi','rdx')),19:('readv',('rdi','rsi','rdx')),20:('writev_stdio',('rdi','rsi','rdx')),
+                             16:('ioctl_nontty',('rdi','rsi','rdx')),20:('writev_stdio',('rdi','rsi','rdx')),
                              3:('close',('rdi',)),
-                             5:('fstat',('rdi','rsi')),
-                             8:('lseek',('rdi','rsi','rdx')),
                              12:('brk',('rdi',)),
                              13:('rt_sigaction',('rdi','rsi','rdx','r10')),
                              14:('rt_sigprocmask',('rdi','rsi','rdx','r10')),
@@ -1294,14 +1295,18 @@ def lower(ins,facts,returns=(),*,allow_read=False,allow_vector=False,allow_linux
                              11:('munmap',('rdi','rsi')),
                              204:('sched_getaffinity',('rdi','rsi','rdx')),
                              228:('clock_gettime',('rdi','rsi')),
-                             231:('exit',('rdi',)),
-                             257:('openat',('rdi','rsi','rdx','r10'))})
+                             231:('exit',('rdi',))})
+            if allow_read:
+                services.update({5:('fstat',('rdi','rsi')),
+                                 8:('lseek',('rdi','rsi','rdx')),
+                                 19:('readv',('rdi','rsi','rdx')),
+                                 257:('openat',('rdi','rsi','rdx','r10'))})
         if allow_linux_runtime and facts.rax is not None and facts.rax not in services:
             number=facts.rax;name=syscall_names.get(number)
             raise Unimplemented(f'0x{ins.address:x} syscall {number}: service unsupported',kind='service',pc=ins.address,
                                 text=f'syscall {number} ({name})' if name else f'syscall {number}')
         if 'rax' not in facts.defined or facts.rax not in services:
-            if allow_linux_runtime and 'rax' in facts.defined and facts.rax is None:
+            if allow_linux_runtime and dynamic_calls and 'rax' in facts.defined and facts.rax is None:
                 raise Unimplemented(f'0x{ins.address:x} syscall: dynamic syscall number unsupported', kind='service', pc=ins.address, text='dynamic syscall')
             err('only statically resolved Linux x86-64 permitted syscalls supported' if allow_read or allow_linux_runtime else 'only statically resolved Linux x86-64 syscall write(1)/exit(60) supported')
         service,regs=services[facts.rax]

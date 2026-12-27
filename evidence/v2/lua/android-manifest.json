@@ -4,8 +4,8 @@
   "remote_dir": "/data/local/tmp/chimera-lua",
   "binary": {
     "local_name": "lua-arm64-android",
-    "sha256": "48329a4b0f4ece921d656811e9643cf20cebab36582e2de1b363d0eb7dded49f",
-    "size_bytes": 14216376,
+    "sha256": "32d92d7d64876207f494f82c9d55e5647d9c5b9337fa2301b147428fa31af761",
+    "size_bytes": 14215848,
     "permitted_dirs": [
       "/data/local/tmp/chimera-lua"
     ]

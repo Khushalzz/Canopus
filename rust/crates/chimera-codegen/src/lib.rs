@@ -1480,7 +1480,7 @@ pub fn emit_aarch64(p: &Program, android: bool) -> Result<String, String> {
             e.line(format!("cmp x0, x3\nb.lo {next}"));
             e.imm(4, *end);
             e.line(format!("cmp x2, x4\nb.hi {next}\nsub x0, x0, x3"));
-            if label == ".stack" && !helper.starts_with("probe") {
+            if label == ".stack" && !helper.starts_with("probe") && p.process_entry.is_none() {
                 let loop_label = e.label();
                 let done = e.label();
                 e.line(format!("adrp x5, .stack_defined\nadd x5, x5, :lo12:.stack_defined\nadd x5, x5, x0\nmov x6, x1\ncbz x6, {done}\n{loop_label}:"));
@@ -1873,6 +1873,29 @@ mod tests {
             "fcmp d0, d1\ncset x0, vs\ncset x1, eq\norr x1, x1, x0\ncset x2, mi\norr x2, x2, x0"
         ));
         assert!(asm.contains("fcvtzs x0, d0"));
+    }
+
+    #[test]
+    fn process_entry_models_zero_filled_stack_without_padding_traps() {
+        let mut p = minimal();
+        p.registers.push(chimera_ir::ir::RegDecl {
+            name: "rsp".into(),
+            width: 64,
+        });
+        p.linux_runtime = true;
+        p.process_entry = Some(chimera_ir::ir::ProcessEntry { phdr: None });
+        p.stack = Some(chimera_ir::Stack {
+            base: 0x7ffe_0000,
+            size: 65536,
+            initial: vec![],
+        });
+
+        let asm = emit_aarch64(&p, false).expect("process_entry emit");
+        assert!(!asm.contains("ldrb w7, [x5], #1"));
+        assert!(!asm.contains("mov w7, #1\nstrb w7, [x5], #1"));
+        p.process_entry = None;
+        let synth_asm = emit_aarch64(&p, false).expect("synthetic stack emit");
+        assert!(synth_asm.contains("ldrb w7, [x5], #1"));
     }
 
     #[test]

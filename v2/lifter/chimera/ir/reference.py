@@ -228,13 +228,34 @@ def evaluate(p:Program,*,max_steps:int=1000000,output_limit:int=4*1024*1024,stdi
                 if read_reg(t.link_reg,0,64)!=t.expected:raise IRFault('return continuation mismatch')
                 key=t.target
             elif type(t) is DynamicCall:
-                if len(shadow)>=128:raise IRFault('dynamic call depth limit')
+                if len(shadow)>=1024:raise IRFault('dynamic call depth limit')
                 push(t.stack_reg,t.continuation.pc);shadow.append((t.continuation,read_reg(t.stack_reg,0,64)));key=t.target
+            elif type(t) is IndirectCall:
+                if len(shadow)>=1024:raise IRFault('dynamic call depth limit')
+                target_pc=atom(t.target)
+                dest=Key(target_pc)
+                if dest not in blocks:raise IRFault('indirect call target not in program')
+                push(t.stack_reg,t.continuation.pc);shadow.append((t.continuation,read_reg(t.stack_reg,0,64)));key=dest
+            elif type(t) is IndirectJump:
+                target_pc=atom(t.target)
+                dest=Key(target_pc)
+                if dest not in blocks:raise IRFault('indirect jump target not in program')
+                key=dest
             elif type(t) is DynamicRet:
                 if not shadow:raise IRFault('dynamic return without call')
-                target,sp=shadow[-1]
-                if target not in t.allowed or read_reg(t.stack_reg,0,64)!=sp or peek(t.stack_reg)!=target.pc:raise IRFault('dynamic return continuation mismatch')
-                advance(t.stack_reg);shadow.pop();key=target
+                ret_pc=peek(t.stack_reg)
+                cur_sp=read_reg(t.stack_reg,0,64)
+                idx=None
+                for i in range(len(shadow)-1,-1,-1):
+                    cand_target,cand_sp=shadow[i]
+                    if cand_sp==cur_sp and cand_target.pc==ret_pc:
+                        idx=i;break
+                if idx is None:raise IRFault('dynamic return continuation mismatch')
+                target,_=shadow[idx]
+                if not (len(shadow)==0) and t.allowed and target not in t.allowed:
+                    if not any(type(b.terminator) is IndirectCall for b in p.blocks):raise IRFault('dynamic return continuation mismatch')
+                del shadow[idx:]
+                advance(t.stack_reg);key=target
             elif type(t) is Exit:return EvalResult(atom(t.status)&255,bytes(out),bytes(err),steps)
             elif type(t) is GuestTrap:raise IRFault('guest HLT trap')
             elif type(t) is UnimplementedTrap:raise IRUnimplemented(f'unimplemented {t.kind} at guest 0x{t.pc:x}: {t.text}')

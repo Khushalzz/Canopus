@@ -1,0 +1,536 @@
+{
+  "tool": "tools/v2/android_run.py",
+  "label": "Chimera v2.1 Lua 5.4.7 ARM64 native Android execution (11/11 cases incl. closures_mt)",
+  "compiler_commit": null,
+  "started_utc": "2026-12-27T11:15:37Z",
+  "finished_utc": "2026-12-27T11:15:45Z",
+  "adb": {
+    "path": "/mnt/c/Users/Ketamania/AppData/Local/Microsoft/WinGet/Packages/Genymobile.scrcpy_Microsoft.Winget.Source_8wekyb3d8bbwe/scrcpy-win64-v5.0.1/adb.exe",
+    "windows_exe": true,
+    "version": "Android Debug Bridge version 1.0.41\r\nVersion 37.0.1-15733141\r\nInstalled as C:\\Users\\Ketamania\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Genymobile.scrcpy_Microsoft.Winget.Source_8wekyb3d8bbwe\\scrcpy-win64-v5.0.1\\adb.exe\r\nRunning on Windows 10.0.26300",
+    "serial": "ZD2224M2ZX",
+    "transport": "adb",
+    "stream_transfer": "cat",
+    "status_capture": "echo __CHIMERA_EXIT__=$?"
+  },
+  "device": {
+    "model": "moto g51 5G",
+    "brand": "motorola",
+    "device": "cypfq",
+    "android_release": "12",
+    "sdk": 31,
+    "abi": "arm64-v8a",
+    "abilist": "arm64-v8a,armeabi-v7a,armeabi",
+    "uname_m": "aarch64",
+    "fingerprint": "motorola/cypfq_gn/cypfq:12/S2RYA32.58-13-12-5-9/3eda93-8aae5:user/release-keys",
+    "serial": "ZD2224M2ZX"
+  },
+  "device_root": "/data/local/tmp/chimera-lua",
+  "run_name": "r1",
+  "run_dir": "/data/local/tmp/chimera-lua/r1",
+  "kept": false,
+  "manifest": {
+    "path": "/home/etamania/chimera-lua-wt/build/lua/android_run_manifest.json",
+    "sha256": "0deceb227286d83cef1df5828844f3326813b64c39ba4a1ac9435f56a1962e21"
+  },
+  "expect_from": null,
+  "artifacts": [
+    {
+      "name": "lua",
+      "host_path": "/home/etamania/chimera-lua-wt/build/lua/lua-arm64-android",
+      "bytes": 14215848,
+      "host_sha256": "32d92d7d64876207f494f82c9d55e5647d9c5b9337fa2301b147428fa31af761",
+      "device_path": "/data/local/tmp/chimera-lua/r1/lua",
+      "device_sha256": "32d92d7d64876207f494f82c9d55e5647d9c5b9337fa2301b147428fa31af761",
+      "hash_match": true,
+      "mode": "700"
+    }
+  ],
+  "binaries": {
+    "lua": "32d92d7d64876207f494f82c9d55e5647d9c5b9337fa2301b147428fa31af761"
+  },
+  "total_cases": 11,
+  "cases_with_expectation": 11,
+  "passed_count": 11,
+  "failed_count": 0,
+  "recorded_only": 0,
+  "passed": true,
+  "cases": [
+    {
+      "name": "version",
+      "bin": "lua",
+      "argv": [
+        "-v"
+      ],
+      "env": {},
+      "cwd": null,
+      "timeout": null,
+      "stdin_bytes": 0,
+      "stdin_sha256": null,
+      "files": [],
+      "mismatches": [],
+      "started_utc": "2026-12-27T11:15:39Z",
+      "device_command": "cd '/data/local/tmp/chimera-lua/r1' && cat /dev/null | './lua' '-v' >'/data/local/tmp/chimera-lua/r1/stdout.version.bin' 2>'/data/local/tmp/chimera-lua/r1/stderr.version.bin'; echo __CHIMERA_EXIT__=$?",
+      "stream_retrieval": {
+        "stdout": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stdout.version.bin''",
+        "stderr": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stderr.version.bin''"
+      },
+      "adb_shell_exit": 0,
+      "actual": {
+        "exit": 0,
+        "timed_out": false,
+        "stdout_bytes": 52,
+        "stdout_hex": "4c756120352e342e372020436f707972696768742028432920313939342d32303234204c75612e6f72672c205055432d52696f0a",
+        "stdout_b64": "THVhIDUuNC43ICBDb3B5cmlnaHQgKEMpIDE5OTQtMjAyNCBMdWEub3JnLCBQVUMtUmlvCg==",
+        "stderr_bytes": 0,
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "expected": {
+        "exit": 0,
+        "stdout_hex": "4c756120352e342e372020436f707972696768742028432920313939342d32303234204c75612e6f72672c205055432d52696f0a",
+        "stdout_b64": "THVhIDUuNC43ICBDb3B5cmlnaHQgKEMpIDE5OTQtMjAyNCBMdWEub3JnLCBQVUMtUmlvCg==",
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "pass": true,
+      "finished_utc": "2026-12-27T11:15:39Z",
+      "duration_s": 0.492
+    },
+    {
+      "name": "arith_bitwise",
+      "bin": "lua",
+      "argv": [
+        "-e",
+        "print(2+3*4, 100//7, 100%7, (0xff & 0x0f) | (1 << 8), ~0)"
+      ],
+      "env": {},
+      "cwd": null,
+      "timeout": null,
+      "stdin_bytes": 0,
+      "stdin_sha256": null,
+      "files": [],
+      "mismatches": [],
+      "started_utc": "2026-12-27T11:15:39Z",
+      "device_command": "cd '/data/local/tmp/chimera-lua/r1' && cat /dev/null | './lua' '-e' 'print(2+3*4, 100//7, 100%7, (0xff & 0x0f) | (1 << 8), ~0)' >'/data/local/tmp/chimera-lua/r1/stdout.arith_bitwise.bin' 2>'/data/local/tmp/chimera-lua/r1/stderr.arith_bitwise.bin'; echo __CHIMERA_EXIT__=$?",
+      "stream_retrieval": {
+        "stdout": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stdout.arith_bitwise.bin''",
+        "stderr": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stderr.arith_bitwise.bin''"
+      },
+      "adb_shell_exit": 0,
+      "actual": {
+        "exit": 0,
+        "timed_out": false,
+        "stdout_bytes": 15,
+        "stdout_hex": "3134093134093209323731092d310a",
+        "stdout_b64": "MTQJMTQJMgkyNzEJLTEK",
+        "stderr_bytes": 0,
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "expected": {
+        "exit": 0,
+        "stdout_hex": "3134093134093209323731092d310a",
+        "stdout_b64": "MTQJMTQJMgkyNzEJLTEK",
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "pass": true,
+      "finished_utc": "2026-12-27T11:15:40Z",
+      "duration_s": 0.463
+    },
+    {
+      "name": "loops_fib",
+      "bin": "lua",
+      "argv": [
+        "-e",
+        "local function fib(n) local a,b=0,1; for i=1,n do a,b=b,a+b end; return a end; print(fib(30))"
+      ],
+      "env": {},
+      "cwd": null,
+      "timeout": null,
+      "stdin_bytes": 0,
+      "stdin_sha256": null,
+      "files": [],
+      "mismatches": [],
+      "started_utc": "2026-12-27T11:15:40Z",
+      "device_command": "cd '/data/local/tmp/chimera-lua/r1' && cat /dev/null | './lua' '-e' 'local function fib(n) local a,b=0,1; for i=1,n do a,b=b,a+b end; return a end; print(fib(30))' >'/data/local/tmp/chimera-lua/r1/stdout.loops_fib.bin' 2>'/data/local/tmp/chimera-lua/r1/stderr.loops_fib.bin'; echo __CHIMERA_EXIT__=$?",
+      "stream_retrieval": {
+        "stdout": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stdout.loops_fib.bin''",
+        "stderr": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stderr.loops_fib.bin''"
+      },
+      "adb_shell_exit": 0,
+      "actual": {
+        "exit": 0,
+        "timed_out": false,
+        "stdout_bytes": 7,
+        "stdout_hex": "3833323034300a",
+        "stdout_b64": "ODMyMDQwCg==",
+        "stderr_bytes": 0,
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "expected": {
+        "exit": 0,
+        "stdout_hex": "3833323034300a",
+        "stdout_b64": "ODMyMDQwCg==",
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "pass": true,
+      "finished_utc": "2026-12-27T11:15:40Z",
+      "duration_s": 0.468
+    },
+    {
+      "name": "closures_mt_file",
+      "bin": "lua",
+      "argv": [
+        "/data/local/tmp/chimera-lua/r1/closures_mt.lua"
+      ],
+      "env": {},
+      "cwd": null,
+      "timeout": null,
+      "stdin_bytes": 0,
+      "stdin_sha256": null,
+      "files": [
+        {
+          "host": "evidence/v2/lua/corpus/closures_mt.lua",
+          "dest": "closures_mt.lua",
+          "sha256": "fafdf0f7c2f1992444f0ed505d5a2ce2bd136ce2974f0b2d914d01609916d9f4"
+        }
+      ],
+      "mismatches": [],
+      "started_utc": "2026-12-27T11:15:40Z",
+      "device_command": "cd '/data/local/tmp/chimera-lua/r1' && cat /dev/null | './lua' '/data/local/tmp/chimera-lua/r1/closures_mt.lua' >'/data/local/tmp/chimera-lua/r1/stdout.closures_mt_file.bin' 2>'/data/local/tmp/chimera-lua/r1/stderr.closures_mt_file.bin'; echo __CHIMERA_EXIT__=$?",
+      "stream_retrieval": {
+        "stdout": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stdout.closures_mt_file.bin''",
+        "stderr": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stderr.closures_mt_file.bin''"
+      },
+      "adb_shell_exit": 0,
+      "actual": {
+        "exit": 0,
+        "timed_out": false,
+        "stdout_bytes": 6,
+        "stdout_hex": "33370932300a",
+        "stdout_b64": "MzcJMjAK",
+        "stderr_bytes": 0,
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "expected": {
+        "exit": 0,
+        "stdout_hex": "33370932300a",
+        "stdout_b64": "MzcJMjAK",
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "pass": true,
+      "finished_utc": "2026-12-27T11:15:41Z",
+      "duration_s": 0.834
+    },
+    {
+      "name": "table_sort_file",
+      "bin": "lua",
+      "argv": [
+        "/data/local/tmp/chimera-lua/r1/hello_sort.lua"
+      ],
+      "env": {},
+      "cwd": null,
+      "timeout": null,
+      "stdin_bytes": 0,
+      "stdin_sha256": null,
+      "files": [
+        {
+          "host": "evidence/v2/lua/corpus/hello_sort.lua",
+          "dest": "hello_sort.lua",
+          "sha256": "8cc77039463b4847ec30d43b0404583ab6428d66cd6ad63a30cda9f57840d179"
+        }
+      ],
+      "mismatches": [],
+      "started_utc": "2026-12-27T11:15:41Z",
+      "device_command": "cd '/data/local/tmp/chimera-lua/r1' && cat /dev/null | './lua' '/data/local/tmp/chimera-lua/r1/hello_sort.lua' >'/data/local/tmp/chimera-lua/r1/stdout.table_sort_file.bin' 2>'/data/local/tmp/chimera-lua/r1/stderr.table_sort_file.bin'; echo __CHIMERA_EXIT__=$?",
+      "stream_retrieval": {
+        "stdout": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stdout.table_sort_file.bin''",
+        "stderr": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stderr.table_sort_file.bin''"
+      },
+      "adb_shell_exit": 0,
+      "actual": {
+        "exit": 0,
+        "timed_out": false,
+        "stdout_bytes": 16,
+        "stdout_hex": "312c312c322c332c342c352c362c390a",
+        "stdout_b64": "MSwxLDIsMyw0LDUsNiw5Cg==",
+        "stderr_bytes": 0,
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "expected": {
+        "exit": 0,
+        "stdout_hex": "312c312c322c332c342c352c362c390a",
+        "stdout_b64": "MSwxLDIsMyw0LDUsNiw5Cg==",
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "pass": true,
+      "finished_utc": "2026-12-27T11:15:42Z",
+      "duration_s": 0.864
+    },
+    {
+      "name": "coroutines_pcall_file",
+      "bin": "lua",
+      "argv": [
+        "/data/local/tmp/chimera-lua/r1/coroutines_pcall.lua"
+      ],
+      "env": {},
+      "cwd": null,
+      "timeout": null,
+      "stdin_bytes": 0,
+      "stdin_sha256": null,
+      "files": [
+        {
+          "host": "evidence/v2/lua/corpus/coroutines_pcall.lua",
+          "dest": "coroutines_pcall.lua",
+          "sha256": "23d6cdcf6f1f92a556a3a92a214a22d67780b0942c144c0acaa73f44cbc5874b"
+        }
+      ],
+      "mismatches": [],
+      "started_utc": "2026-12-27T11:15:42Z",
+      "device_command": "cd '/data/local/tmp/chimera-lua/r1' && cat /dev/null | './lua' '/data/local/tmp/chimera-lua/r1/coroutines_pcall.lua' >'/data/local/tmp/chimera-lua/r1/stdout.coroutines_pcall_file.bin' 2>'/data/local/tmp/chimera-lua/r1/stderr.coroutines_pcall_file.bin'; echo __CHIMERA_EXIT__=$?",
+      "stream_retrieval": {
+        "stdout": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stdout.coroutines_pcall_file.bin''",
+        "stderr": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stderr.coroutines_pcall_file.bin''"
+      },
+      "adb_shell_exit": 0,
+      "actual": {
+        "exit": 0,
+        "timed_out": false,
+        "stdout_bytes": 86,
+        "stdout_hex": "312c342c392c31362c32350966616c7365094341554748543a2f646174612f6c6f63616c2f746d702f6368696d6572612d6c75612f72312f636f726f7574696e65735f7063616c6c2e6c75613a31303a20626f6f6d0a",
+        "stdout_b64": "MSw0LDksMTYsMjUJZmFsc2UJQ0FVR0hUOi9kYXRhL2xvY2FsL3RtcC9jaGltZXJhLWx1YS9yMS9jb3JvdXRpbmVzX3BjYWxsLmx1YToxMDogYm9vbQo=",
+        "stderr_bytes": 0,
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "expected": {
+        "exit": 0,
+        "stdout_hex": "312c342c392c31362c32350966616c7365094341554748543a2f646174612f6c6f63616c2f746d702f6368696d6572612d6c75612f72312f636f726f7574696e65735f7063616c6c2e6c75613a31303a20626f6f6d0a",
+        "stdout_b64": "MSw0LDksMTYsMjUJZmFsc2UJQ0FVR0hUOi9kYXRhL2xvY2FsL3RtcC9jaGltZXJhLWx1YS9yMS9jb3JvdXRpbmVzX3BjYWxsLmx1YToxMDogYm9vbQo=",
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "pass": true,
+      "finished_utc": "2026-12-27T11:15:43Z",
+      "duration_s": 0.822
+    },
+    {
+      "name": "strings_pat",
+      "bin": "lua",
+      "argv": [
+        "-e",
+        "local s='Lua 5.4.7 rocks'; print(s:upper(), s:match('(%d+%.%d+%.%d+)'), s:gsub('rocks','runs'))"
+      ],
+      "env": {},
+      "cwd": null,
+      "timeout": null,
+      "stdin_bytes": 0,
+      "stdin_sha256": null,
+      "files": [],
+      "mismatches": [],
+      "started_utc": "2026-12-27T11:15:43Z",
+      "device_command": "cd '/data/local/tmp/chimera-lua/r1' && cat /dev/null | './lua' '-e' 'local s='\\''Lua 5.4.7 rocks'\\''; print(s:upper(), s:match('\\''(%d+%.%d+%.%d+)'\\''), s:gsub('\\''rocks'\\'','\\''runs'\\''))' >'/data/local/tmp/chimera-lua/r1/stdout.strings_pat.bin' 2>'/data/local/tmp/chimera-lua/r1/stderr.strings_pat.bin'; echo __CHIMERA_EXIT__=$?",
+      "stream_retrieval": {
+        "stdout": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stdout.strings_pat.bin''",
+        "stderr": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stderr.strings_pat.bin''"
+      },
+      "adb_shell_exit": 0,
+      "actual": {
+        "exit": 0,
+        "timed_out": false,
+        "stdout_bytes": 39,
+        "stdout_hex": "4c554120352e342e3720524f434b5309352e342e37094c756120352e342e372072756e7309310a",
+        "stdout_b64": "TFVBIDUuNC43IFJPQ0tTCTUuNC43CUx1YSA1LjQuNyBydW5zCTEK",
+        "stderr_bytes": 0,
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "expected": {
+        "exit": 0,
+        "stdout_hex": "4c554120352e342e3720524f434b5309352e342e37094c756120352e342e372072756e7309310a",
+        "stdout_b64": "TFVBIDUuNC43IFJPQ0tTCTUuNC43CUx1YSA1LjQuNyBydW5zCTEK",
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "pass": true,
+      "finished_utc": "2026-12-27T11:15:43Z",
+      "duration_s": 0.438
+    },
+    {
+      "name": "fp_sqrt_floor",
+      "bin": "lua",
+      "argv": [
+        "-e",
+        "local x=math.sqrt(2); print(math.floor(x*1000000), math.ceil(x*1000000), x*x>1, x<2)"
+      ],
+      "env": {},
+      "cwd": null,
+      "timeout": null,
+      "stdin_bytes": 0,
+      "stdin_sha256": null,
+      "files": [],
+      "mismatches": [],
+      "started_utc": "2026-12-27T11:15:43Z",
+      "device_command": "cd '/data/local/tmp/chimera-lua/r1' && cat /dev/null | './lua' '-e' 'local x=math.sqrt(2); print(math.floor(x*1000000), math.ceil(x*1000000), x*x>1, x<2)' >'/data/local/tmp/chimera-lua/r1/stdout.fp_sqrt_floor.bin' 2>'/data/local/tmp/chimera-lua/r1/stderr.fp_sqrt_floor.bin'; echo __CHIMERA_EXIT__=$?",
+      "stream_retrieval": {
+        "stdout": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stdout.fp_sqrt_floor.bin''",
+        "stderr": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stderr.fp_sqrt_floor.bin''"
+      },
+      "adb_shell_exit": 0,
+      "actual": {
+        "exit": 0,
+        "timed_out": false,
+        "stdout_bytes": 26,
+        "stdout_hex": "313431343231330931343134323134097472756509747275650a",
+        "stdout_b64": "MTQxNDIxMwkxNDE0MjE0CXRydWUJdHJ1ZQo=",
+        "stderr_bytes": 0,
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "expected": {
+        "exit": 0,
+        "stdout_hex": "313431343231330931343134323134097472756509747275650a",
+        "stdout_b64": "MTQxNDIxMwkxNDE0MjE0CXRydWUJdHJ1ZQo=",
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "pass": true,
+      "finished_utc": "2026-12-27T11:15:44Z",
+      "duration_s": 0.459
+    },
+    {
+      "name": "gc_stress",
+      "bin": "lua",
+      "argv": [
+        "-e",
+        "local t={}; for i=1,500 do t[i]={i, string.rep('x', 32)} end; collectgarbage('collect'); print(#t, t[500][1])"
+      ],
+      "env": {},
+      "cwd": null,
+      "timeout": null,
+      "stdin_bytes": 0,
+      "stdin_sha256": null,
+      "files": [],
+      "mismatches": [],
+      "started_utc": "2026-12-27T11:15:44Z",
+      "device_command": "cd '/data/local/tmp/chimera-lua/r1' && cat /dev/null | './lua' '-e' 'local t={}; for i=1,500 do t[i]={i, string.rep('\\''x'\\'', 32)} end; collectgarbage('\\''collect'\\''); print(#t, t[500][1])' >'/data/local/tmp/chimera-lua/r1/stdout.gc_stress.bin' 2>'/data/local/tmp/chimera-lua/r1/stderr.gc_stress.bin'; echo __CHIMERA_EXIT__=$?",
+      "stream_retrieval": {
+        "stdout": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stdout.gc_stress.bin''",
+        "stderr": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stderr.gc_stress.bin''"
+      },
+      "adb_shell_exit": 0,
+      "actual": {
+        "exit": 0,
+        "timed_out": false,
+        "stdout_bytes": 8,
+        "stdout_hex": "353030093530300a",
+        "stdout_b64": "NTAwCTUwMAo=",
+        "stderr_bytes": 0,
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "expected": {
+        "exit": 0,
+        "stdout_hex": "353030093530300a",
+        "stdout_b64": "NTAwCTUwMAo=",
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "pass": true,
+      "finished_utc": "2026-12-27T11:15:44Z",
+      "duration_s": 0.51
+    },
+    {
+      "name": "stdin_script",
+      "bin": "lua",
+      "argv": [
+        "-"
+      ],
+      "env": {},
+      "cwd": null,
+      "timeout": null,
+      "stdin_bytes": 67,
+      "stdin_sha256": "28fe502d2791fe5aa8e8b8a40ef73a94142b64fd4b35d651f24a8b5fa1a40fd5",
+      "files": [],
+      "mismatches": [],
+      "started_utc": "2026-12-27T11:15:44Z",
+      "device_command": "cd '/data/local/tmp/chimera-lua/r1' && cat '/data/local/tmp/chimera-lua/r1/stdin.stdin_script.bin' | './lua' '-' >'/data/local/tmp/chimera-lua/r1/stdout.stdin_script.bin' 2>'/data/local/tmp/chimera-lua/r1/stderr.stdin_script.bin'; echo __CHIMERA_EXIT__=$?",
+      "stream_retrieval": {
+        "stdout": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stdout.stdin_script.bin''",
+        "stderr": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stderr.stdin_script.bin''"
+      },
+      "adb_shell_exit": 0,
+      "actual": {
+        "exit": 0,
+        "timed_out": false,
+        "stdout_bytes": 16,
+        "stdout_hex": "737464696e5f73756d3d34323932350a",
+        "stdout_b64": "c3RkaW5fc3VtPTQyOTI1Cg==",
+        "stderr_bytes": 0,
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "expected": {
+        "exit": 0,
+        "stdout_hex": "737464696e5f73756d3d34323932350a",
+        "stdout_b64": "c3RkaW5fc3VtPTQyOTI1Cg==",
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "pass": true,
+      "finished_utc": "2026-12-27T11:15:45Z",
+      "duration_s": 0.857
+    },
+    {
+      "name": "unseen_quicksort",
+      "bin": "lua",
+      "argv": [
+        "-e",
+        "local function qs(a,lo,hi) if lo<hi then local p=a[hi]; local i=lo; for j=lo,hi-1 do if a[j]<=p then a[i],a[j]=a[j],a[i]; i=i+1 end end; a[i],a[hi]=a[hi],a[i]; qs(a,lo,i-1); qs(a,i+1,hi) end end; local a={9,3,7,1,8,2,6,4,5}; qs(a,1,#a); print(table.concat(a,'-'))"
+      ],
+      "env": {},
+      "cwd": null,
+      "timeout": null,
+      "stdin_bytes": 0,
+      "stdin_sha256": null,
+      "files": [],
+      "mismatches": [],
+      "started_utc": "2026-12-27T11:15:45Z",
+      "device_command": "cd '/data/local/tmp/chimera-lua/r1' && cat /dev/null | './lua' '-e' 'local function qs(a,lo,hi) if lo<hi then local p=a[hi]; local i=lo; for j=lo,hi-1 do if a[j]<=p then a[i],a[j]=a[j],a[i]; i=i+1 end end; a[i],a[hi]=a[hi],a[i]; qs(a,lo,i-1); qs(a,i+1,hi) end end; local a={9,3,7,1,8,2,6,4,5}; qs(a,1,#a); print(table.concat(a,'\\''-'\\''))' >'/data/local/tmp/chimera-lua/r1/stdout.unseen_quicksort.bin' 2>'/data/local/tmp/chimera-lua/r1/stderr.unseen_quicksort.bin'; echo __CHIMERA_EXIT__=$?",
+      "stream_retrieval": {
+        "stdout": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stdout.unseen_quicksort.bin''",
+        "stderr": "adb exec-out 'cat '/data/local/tmp/chimera-lua/r1/stderr.unseen_quicksort.bin''"
+      },
+      "adb_shell_exit": 0,
+      "actual": {
+        "exit": 0,
+        "timed_out": false,
+        "stdout_bytes": 18,
+        "stdout_hex": "312d322d332d342d352d362d372d382d390a",
+        "stdout_b64": "MS0yLTMtNC01LTYtNy04LTkK",
+        "stderr_bytes": 0,
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "expected": {
+        "exit": 0,
+        "stdout_hex": "312d322d332d342d352d362d372d382d390a",
+        "stdout_b64": "MS0yLTMtNC01LTYtNy04LTkK",
+        "stderr_hex": "",
+        "stderr_b64": ""
+      },
+      "pass": true,
+      "finished_utc": "2026-12-27T11:15:45Z",
+      "duration_s": 0.488
+    }
+  ],
+  "notes": null
+}

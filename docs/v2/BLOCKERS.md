@@ -53,5 +53,5 @@ Ordered by impact on real executable admission. Each entry: status, evidence, ne
 ## Lua 5.4.7 (`v2.1`–`v2.2`) Open Boundaries
 - **x87 `fld`/`fild`/`fstp` in musl `strtod`/`printf`:** Floating-point literals (`2.5`) and `%f` formatting trap fail-closed with exit `124` until `Effect::F80` native lowering is implemented in `chimera-codegen`.
 - **Remaining SSE2 packed-double ops (`unpckhpd`, `shufpd`, `cvttpd2dq`):** Hit in musl `libm` (`math.sin`); trap fail-closed with exit `124`.
-- **`closures_mt.lua` file-load fault (`125`):** Passes identically via `-e`, faults via file load; investigate uninitialized shadow-tag boundary in musl `stdio` `readv` buffer.
+- **`closures_mt.lua` file-load fault (`125`) — RESOLVED:** Caused by byte-level `.stack_defined` trapping inside `map_read` on C struct padding holes (`luaX_next` `movups` copying `Token { int token; /*4B pad*/ SemInfo; }`). Real `process_entry` programs now model OS zero-filled stack while synthetic IR tests keep strict `.stack_defined` validation.
 - **Windows PE32+ `lua-x86.exe`:** 108/108 `KERNEL32.dll` + `msvcrt.dll` imports resolve in `chimera-abi/src/thunk.rs`, but `v2/lifter` PE admission currently rejects MinGW's `.tls` data directory (`unsupported tls data directory is present`) and `--allow-unsupported-traps` is not yet enabled for PE inputs.

@@ -159,6 +159,11 @@ pub fn load_binary(bytes: &[u8]) -> Result<LoadedImage, LoadError> {
             for (idx, imp) in pe.imports.iter().enumerate() {
                 let iat_va = image_base.saturating_add(imp.rva as u64);
                 let stub_va = WIN32_STUB_BASE + (idx as u64) * WIN32_STUB_STRIDE;
+                if stub_va >= chimera_abi::WIN32_DYNAMIC_STUB_BASE {
+                    return Err(LoadError::Unsupported(
+                        "Win32 IAT stub range exhausted".into(),
+                    ));
+                }
                 let tier = registry
                     .resolve(imp.dll, imp.name.as_ref())
                     .ok()

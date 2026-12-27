@@ -1,6 +1,7 @@
 //! Dynamic PE DLL module registry and export resolver (`LoadLibraryA`, `GetProcAddress`, `FreeLibrary`).
 
 use chimera_abi::thunk::ThunkRegistry;
+use chimera_abi::{WIN32_DYNAMIC_STUB_BASE, WIN32_DYNAMIC_STUB_END};
 use std::collections::BTreeMap;
 use thiserror::Error;
 
@@ -16,6 +17,8 @@ pub enum DllError {
     InvalidHandle(u64),
     #[error("symbol {symbol} not exported by {dll}")]
     SymbolNotFound { dll: String, symbol: String },
+    #[error("Win32 dynamic stub range exhausted")]
+    StubRangeExhausted,
 }
 
 struct LoadedModule {
@@ -45,7 +48,7 @@ impl DllLoader {
         Self {
             thunks: ThunkRegistry::with_defaults(),
             next_handle: 0x0000_7FF0_0000_0000,
-            next_stub_va: 0x7100_0000,
+            next_stub_va: WIN32_DYNAMIC_STUB_BASE,
             by_name: BTreeMap::new(),
             modules: BTreeMap::new(),
         }
@@ -140,6 +143,9 @@ impl DllLoader {
             return Ok(va);
         }
         if m.builtin && self.thunks.resolve(&m.name_lower, symbol).is_ok() {
+            if self.next_stub_va >= WIN32_DYNAMIC_STUB_END {
+                return Err(DllError::StubRangeExhausted);
+            }
             let va = self.next_stub_va;
             self.next_stub_va += 0x10;
             m.exports.insert(symbol.to_string(), va);
@@ -170,5 +176,21 @@ impl DllLoader {
             self.by_name.remove(&name);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_stub_range_exhaustion_fails_closed() {
+        let mut loader = DllLoader::new();
+        let handle = loader.load_library("kernel32").unwrap();
+        loader.next_stub_va = WIN32_DYNAMIC_STUB_END;
+        assert!(matches!(
+            loader.get_proc_address(handle, "ExitProcess"),
+            Err(DllError::StubRangeExhausted)
+        ));
     }
 }

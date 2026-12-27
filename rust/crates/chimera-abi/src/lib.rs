@@ -23,3 +23,8 @@ pub use win32_meta::{
 pub use win_env::{
     LinuxTlsBlock, RegValue, VirtualDrive, VirtualRegistry, WinEnvError, WindowsTebPeb,
 };
+
+/// Start of the reserved Win64 dynamic GetProcAddress stub range.
+pub const WIN32_DYNAMIC_STUB_BASE: u64 = 0x7008_0000;
+/// Exclusive end of the reserved Win64 dynamic GetProcAddress stub range.
+pub const WIN32_DYNAMIC_STUB_END: u64 = 0x7010_0000;

@@ -7,7 +7,8 @@ This contract coordinates parallel work across Linux dynamic linking, Windows PE
 | Range | Purpose | Calling Convention |
 |---|---|---|
 | `0x0400_0000`–`0x0FFF_FFFF` | Relocated guest-to-guest shared libraries (`.so` / `.dll` lifted by Canopus to native ARM64) | Guest native (`SysV` or `Win64`) |
-| `0x7000_0000`–`0x700F_FFFF` | Win32 / UCRT / MSVCRT / DXGI / D3D11 / XAudio2 IAT stubs (stride `0x10`) | `Win64` (`rcx, rdx, r8, r9`, `xmm0..xmm3`, 32B shadow space) |
+| `0x7000_0000`–`0x7007_FFFF` | Win32 / UCRT / MSVCRT / DXGI / D3D11 / XAudio2 IAT stubs (stride `0x10`) | `Win64` (`rcx, rdx, r8, r9`, `xmm0..xmm3`, 32B shadow space) |
+| `0x7008_0000`–`0x700F_FFFF` | Reserved Win32 dynamic DLL symbol stubs (stride `0x10`) | `Win64` | 
 | `0x7100_0000`–`0x710F_FFFF` | Linux dynamic ELF PLT/GOT native bridge stubs (`libc`, `libm`, `pthread`, `SDL2`, `vulkan`; stride `0x10`) | `SysV AMD64` (`rdi, rsi, rdx, rcx, r8, r9`, `xmm0..xmm7`) |
 | `0x7FFF_FF00` | Sentinel return PC for re-entrant host-to-guest callbacks (`chimera_guest_call`) | Runtime trap return |
 

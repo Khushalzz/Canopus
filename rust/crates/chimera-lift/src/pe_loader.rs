@@ -25,7 +25,7 @@ pub const GUEST_DLL_END: u64 = 0x1000_0000;
 /// Alignment stride between relocated guest DLLs (1 MiB).
 pub const GUEST_DLL_STRIDE: u64 = 0x0010_0000;
 /// Exclusive end of the synthetic Win32 stub range.
-pub const WIN32_STUB_END: u64 = 0x7010_0000;
+pub const WIN32_STUB_END: u64 = chimera_abi::WIN32_DYNAMIC_STUB_BASE;
 
 const MAX_ZERO_PAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TLS_CALLBACKS: usize = 256;

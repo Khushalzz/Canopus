@@ -20,7 +20,7 @@ Branch: `develop/v2.5-integration` (base `main` @ `7e8ceeb`; `main` untouched). 
 2. **Win32 `chimera-cli` wiring:** Route `MZ` inputs through `pe_loader::load_pe32_plus_from_path`, link `runtime/win32/chimera_win32_rt.c` + `-lm`, run `win_fnv1a.exe` / `win_crc32_rle.exe` / `win_combo_test.exe` (+ `win_helper_dll.dll`) vs Windows host oracle; add remaining UCRT handlers (`__stdio_common_vfprintf`, `__intrinsic_setjmp`/`longjmp`, `fseek`/`ftell`, `_lock_file`/`_unlock_file`) for full `lua-x86.exe`.
 3. **Android audio proof:** `star` itself imports zero audio symbols; translate a small x86-64 SDL2 audio binary (`SDL_OpenAudioDevice`/`SDL_QueueAudio`/callback) through Canopus and verify audible playback on `ZD2224M2ZX`.
 4. **Full regression before merging to `main`:** Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --locked`, and `pytest -q` (and `v2/lifter` suite). Keep `main` frozen until green.
-5. **Minor pre-existing note:** `rust/crates/chimera-rt/src/dll.rs` uses `next_stub_va: 0x7100_0000`, which overlaps the Linux stub range in `V25-SHARED-ABI.md` (`0x7000_0000` is Win32).
+5. **Address-space correction:** Win32 dynamic DLL symbol stubs now reserve `0x7008_0000`–`0x700F_FFFF`, leaving IAT and Linux PLT stub ranges disjoint. This does not imply full dynamic DLL execution support.
 
 ## Quick Environment Setup (WSL Ubuntu)
 

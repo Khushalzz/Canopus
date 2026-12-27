@@ -13,11 +13,13 @@
 #![forbid(unsafe_code)]
 
 pub mod abi;
+pub mod f80;
 pub mod interp;
 pub mod ir;
 pub mod state;
 
 pub use abi::CallingConvention;
+pub use f80::{F80Cmp, F80};
 pub use interp::{evaluate, EvalOptions, EvalResult};
 pub use ir::{Atom, Block, ConstValue, Effect, Key, Program, RegDecl, Segment, Stack, Terminator, Ty, VRegDecl, Value};
 pub use state::{ArchState, Fault, Flag, Flags, GuestMemory, MemoryPerms, RegSlot, WritePolicy};

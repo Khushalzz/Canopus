@@ -68,19 +68,37 @@ impl Reg64 {
 /// Memory addressing mode for x86-64 ModRM operands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemAddr {
-    BaseDisp { base: Reg64, disp: i64 },
+    BaseDisp {
+        base: Reg64,
+        disp: i64,
+    },
+    SibDisp {
+        base: Option<Reg64>,
+        index: Option<(Reg64, u8)>,
+        disp: i64,
+    },
     RipRel(i64),
 }
 
 /// Conditional jump predicates (x86-64 cc nibble).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cond {
-    E,
-    Ne,
+    O,
+    No,
     B,
     Ae,
+    E,
+    Ne,
+    Be,
+    A,
+    S,
+    Ns,
+    P,
+    Np,
     L,
     Ge,
+    Le,
+    G,
 }
 
 /// Decoded x86-64 operation.
@@ -161,6 +179,59 @@ pub enum Op {
         op: &'static str,
         st_index: u8,
     },
+    MovsdRegReg {
+        dst: u8,
+        src: u8,
+    },
+    MovsdRegMem {
+        dst: u8,
+        mem: MemAddr,
+    },
+    MovsdMemReg {
+        mem: MemAddr,
+        src: u8,
+    },
+    F64BinRegReg {
+        fop: &'static str,
+        dst: u8,
+        src: u8,
+    },
+    SqrtsdRegReg {
+        dst: u8,
+        src: u8,
+    },
+    UcomisdRegReg {
+        lhs: u8,
+        rhs: u8,
+    },
+    Cvtsi2sdRegReg {
+        dst: u8,
+        src: Reg64,
+        width: u8,
+    },
+    Cvttsd2siRegReg {
+        dst: Reg64,
+        src: u8,
+        width: u8,
+    },
+    XorpdRegReg {
+        dst: u8,
+        src: u8,
+    },
+    MovapdRegReg {
+        dst: u8,
+        src: u8,
+    },
+    MovqXmmReg {
+        dst: u8,
+        src: Reg64,
+        width: u8,
+    },
+    MovqRegXmm {
+        dst: Reg64,
+        src: u8,
+        width: u8,
+    },
     Unknown(Vec<u8>),
 }
 
@@ -184,18 +255,34 @@ fn read_u64(bytes: &[u8], off: usize) -> Option<u64> {
 
 fn cond_from_cc(cc: u8) -> Option<Cond> {
     match cc & 0x0F {
+        0x0 => Some(Cond::O),
+        0x1 => Some(Cond::No),
         0x2 => Some(Cond::B),
         0x3 => Some(Cond::Ae),
         0x4 => Some(Cond::E),
         0x5 => Some(Cond::Ne),
+        0x6 => Some(Cond::Be),
+        0x7 => Some(Cond::A),
+        0x8 => Some(Cond::S),
+        0x9 => Some(Cond::Ns),
+        0xA => Some(Cond::P),
+        0xB => Some(Cond::Np),
         0xC => Some(Cond::L),
         0xD => Some(Cond::Ge),
+        0xE => Some(Cond::Le),
+        0xF => Some(Cond::G),
         _ => None,
     }
 }
 
 /// Decode a ModRM memory operand (mod != 0b11), advancing `pos`.
-fn decode_mem_modrm(bytes: &[u8], pos: &mut usize, modrm: u8, rex_b: u8) -> Option<MemAddr> {
+fn decode_mem_modrm_sib(
+    bytes: &[u8],
+    pos: &mut usize,
+    modrm: u8,
+    rex_x: u8,
+    rex_b: u8,
+) -> Option<MemAddr> {
     let md = modrm >> 6;
     let rm_low = modrm & 7;
     if md == 0 && rm_low == 5 {
@@ -203,19 +290,47 @@ fn decode_mem_modrm(bytes: &[u8], pos: &mut usize, modrm: u8, rex_b: u8) -> Opti
         *pos += 4;
         return Some(MemAddr::RipRel(disp));
     }
-    let base = if rm_low == 4 {
-        // SIB byte: support simple [rsp + disp] (index == 4, scale == 0)
+    if rm_low == 4 {
         let sib = *bytes.get(*pos)?;
         *pos += 1;
-        let sib_base = (sib & 7) | (rex_b << 3);
-        let sib_index = (sib >> 3) & 7;
-        if sib_index != 4 {
-            return None;
+        let scale = 1u8 << (sib >> 6);
+        let index_code = ((sib >> 3) & 7) | (rex_x << 3);
+        let base_low = sib & 7;
+        let index = if index_code == 4 {
+            None
+        } else {
+            Some((Reg64::from_code(index_code), scale))
+        };
+        let (base, disp) = if md == 0 && base_low == 5 {
+            let d = read_i32(bytes, *pos)? as i64;
+            *pos += 4;
+            (None, d)
+        } else {
+            let base_reg = Reg64::from_code(base_low | (rex_b << 3));
+            let d = match md {
+                0 => 0,
+                1 => {
+                    let v = *bytes.get(*pos)? as i8 as i64;
+                    *pos += 1;
+                    v
+                }
+                2 => {
+                    let v = read_i32(bytes, *pos)? as i64;
+                    *pos += 4;
+                    v
+                }
+                _ => return None,
+            };
+            (Some(base_reg), d)
+        };
+        if index.is_none() {
+            if let Some(b) = base {
+                return Some(MemAddr::BaseDisp { base: b, disp });
+            }
         }
-        Reg64::from_code(sib_base)
-    } else {
-        Reg64::from_code(rm_low | (rex_b << 3))
-    };
+        return Some(MemAddr::SibDisp { base, index, disp });
+    }
+    let base = Reg64::from_code(rm_low | (rex_b << 3));
     let disp = match md {
         0 => 0,
         1 => {
@@ -239,6 +354,18 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
         return None;
     }
     let mut pos = 0usize;
+    let mut sse_prefix = 0u8;
+    if matches!(bytes[pos], 0xF2 | 0x66) {
+        sse_prefix = bytes[pos];
+        pos += 1;
+        if pos >= bytes.len() {
+            return Some(DecodedInsn {
+                pc,
+                len: 1,
+                op: Op::Unknown(bytes[..1].to_vec()),
+            });
+        }
+    }
     let mut rex = 0u8;
     if (bytes[pos] & 0xF0) == 0x40 {
         rex = bytes[pos];
@@ -253,10 +380,173 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
     }
     let rex_w = (rex & 0x08) != 0;
     let rex_r = ((rex & 0x04) != 0) as u8;
+    let rex_x = ((rex & 0x02) != 0) as u8;
     let rex_b = ((rex & 0x01) != 0) as u8;
     let width = if rex_w { 64 } else { 32 };
     let b0 = bytes[pos];
     pos += 1;
+
+    if sse_prefix != 0 {
+        if b0 == 0x0F && pos < bytes.len() {
+            let b1 = bytes[pos];
+            pos += 1;
+            if let Some(&modrm) = bytes.get(pos) {
+                pos += 1;
+                let md = modrm >> 6;
+                let reg_code = ((modrm >> 3) & 7) | (rex_r << 3);
+                let rm_code = (modrm & 7) | (rex_b << 3);
+                if sse_prefix == 0xF2 {
+                    match b1 {
+                        0x10 => {
+                            if md == 3 {
+                                return Some(DecodedInsn {
+                                    pc,
+                                    len: pos,
+                                    op: Op::MovsdRegReg {
+                                        dst: reg_code,
+                                        src: rm_code,
+                                    },
+                                });
+                            }
+                            if let Some(mem) =
+                                decode_mem_modrm_sib(bytes, &mut pos, modrm, rex_x, rex_b)
+                            {
+                                return Some(DecodedInsn {
+                                    pc,
+                                    len: pos,
+                                    op: Op::MovsdRegMem { dst: reg_code, mem },
+                                });
+                            }
+                        }
+                        0x11 if md != 3 => {
+                            if let Some(mem) =
+                                decode_mem_modrm_sib(bytes, &mut pos, modrm, rex_x, rex_b)
+                            {
+                                return Some(DecodedInsn {
+                                    pc,
+                                    len: pos,
+                                    op: Op::MovsdMemReg { mem, src: reg_code },
+                                });
+                            }
+                        }
+                        0x58 | 0x5C | 0x59 | 0x5E | 0x5D | 0x5F if md == 3 => {
+                            let fop = match b1 {
+                                0x58 => "add",
+                                0x5C => "sub",
+                                0x59 => "mul",
+                                0x5E => "div",
+                                0x5D => "min",
+                                _ => "max",
+                            };
+                            return Some(DecodedInsn {
+                                pc,
+                                len: pos,
+                                op: Op::F64BinRegReg {
+                                    fop,
+                                    dst: reg_code,
+                                    src: rm_code,
+                                },
+                            });
+                        }
+                        0x51 if md == 3 => {
+                            return Some(DecodedInsn {
+                                pc,
+                                len: pos,
+                                op: Op::SqrtsdRegReg {
+                                    dst: reg_code,
+                                    src: rm_code,
+                                },
+                            });
+                        }
+                        0x2A if md == 3 => {
+                            return Some(DecodedInsn {
+                                pc,
+                                len: pos,
+                                op: Op::Cvtsi2sdRegReg {
+                                    dst: reg_code,
+                                    src: Reg64::from_code(rm_code),
+                                    width,
+                                },
+                            });
+                        }
+                        0x2C if md == 3 => {
+                            return Some(DecodedInsn {
+                                pc,
+                                len: pos,
+                                op: Op::Cvttsd2siRegReg {
+                                    dst: Reg64::from_code(reg_code),
+                                    src: rm_code,
+                                    width,
+                                },
+                            });
+                        }
+                        _ => {}
+                    }
+                } else if sse_prefix == 0x66 {
+                    match b1 {
+                        0x2E | 0x2F if md == 3 => {
+                            return Some(DecodedInsn {
+                                pc,
+                                len: pos,
+                                op: Op::UcomisdRegReg {
+                                    lhs: reg_code,
+                                    rhs: rm_code,
+                                },
+                            });
+                        }
+                        0x57 if md == 3 => {
+                            return Some(DecodedInsn {
+                                pc,
+                                len: pos,
+                                op: Op::XorpdRegReg {
+                                    dst: reg_code,
+                                    src: rm_code,
+                                },
+                            });
+                        }
+                        0x28 if md == 3 => {
+                            return Some(DecodedInsn {
+                                pc,
+                                len: pos,
+                                op: Op::MovapdRegReg {
+                                    dst: reg_code,
+                                    src: rm_code,
+                                },
+                            });
+                        }
+                        0x6E if md == 3 => {
+                            return Some(DecodedInsn {
+                                pc,
+                                len: pos,
+                                op: Op::MovqXmmReg {
+                                    dst: reg_code,
+                                    src: Reg64::from_code(rm_code),
+                                    width,
+                                },
+                            });
+                        }
+                        0x7E if md == 3 => {
+                            return Some(DecodedInsn {
+                                pc,
+                                len: pos,
+                                op: Op::MovqRegXmm {
+                                    dst: Reg64::from_code(rm_code),
+                                    src: reg_code,
+                                    width,
+                                },
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        return Some(DecodedInsn {
+            pc,
+            len: 1,
+            op: Op::Unknown(bytes[..1].to_vec()),
+        });
+    }
 
     match b0 {
         0x90 => Some(DecodedInsn {
@@ -400,7 +690,7 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
                     len: pos,
                     op: Op::MovRegReg { dst, src, width },
                 })
-            } else if let Some(mem) = decode_mem_modrm(bytes, &mut pos, modrm, rex_b) {
+            } else if let Some(mem) = decode_mem_modrm_sib(bytes, &mut pos, modrm, rex_x, rex_b) {
                 Some(DecodedInsn {
                     pc,
                     len: pos,
@@ -426,7 +716,7 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
                     len: pos,
                     op: Op::MovRegReg { dst, src, width },
                 })
-            } else if let Some(mem) = decode_mem_modrm(bytes, &mut pos, modrm, rex_b) {
+            } else if let Some(mem) = decode_mem_modrm_sib(bytes, &mut pos, modrm, rex_x, rex_b) {
                 Some(DecodedInsn {
                     pc,
                     len: pos,
@@ -446,7 +736,7 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
             pos += 1;
             let dst = Reg64::from_code(((modrm >> 3) & 7) | (rex_r << 3));
             if (modrm >> 6) != 0b11 {
-                if let Some(mem) = decode_mem_modrm(bytes, &mut pos, modrm, rex_b) {
+                if let Some(mem) = decode_mem_modrm_sib(bytes, &mut pos, modrm, rex_x, rex_b) {
                     return Some(DecodedInsn {
                         pc,
                         len: pos,

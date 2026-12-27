@@ -16,3 +16,4 @@ thiserror.workspace = true
 
 [dev-dependencies]
 chimera-codegen = { path = "../chimera-codegen" }
+chimera-opt = { path = "../chimera-opt" }

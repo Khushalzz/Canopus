@@ -128,3 +128,100 @@ fn lifts_memory_lea_shifts_and_win64_iat_exit() {
     let outcome = evaluate(&lifted.program, &EvalOptions::default()).expect("eval");
     assert_eq!(outcome.status, 47);
 }
+
+#[test]
+fn lifts_scalar_sse2_f64_pipeline_end_to_end() {
+    // mov eax, 6; cvtsi2sd xmm0, rax; mov ecx, 7; cvtsi2sd xmm1, rcx;
+    // mulsd xmm0, xmm1; cvttsd2si rax, xmm0; mov rdi, rax; syscall (exit 42)
+    let code: Vec<u8> = vec![
+        0xB8, 6, 0, 0, 0, // mov eax, 6
+        0xF2, 0x48, 0x0F, 0x2A, 0xC0, // cvtsi2sd xmm0, rax
+        0xB9, 7, 0, 0, 0, // mov ecx, 7
+        0xF2, 0x48, 0x0F, 0x2A, 0xC9, // cvtsi2sd xmm1, rcx
+        0xF2, 0x0F, 0x59, 0xC1, // mulsd xmm0, xmm1
+        0xF2, 0x48, 0x0F, 0x2C, 0xC0, // cvttsd2si rax, xmm0
+        0x48, 0x89, 0xC7, // mov rdi, rax
+        0x0F, 0x05, // syscall
+    ];
+    let img = LoadedImage {
+        format: BinaryFormat::Elf64X86_64,
+        entry_pc: 0x401000,
+        image_base: 0x400000,
+        segments: vec![chimera_ir::Segment {
+            vaddr: 0x401000,
+            memsz: code.len() as u64,
+            data: code,
+            flags: 5,
+        }],
+        imports: vec![],
+        stub_map: Default::default(),
+    };
+    let lifted = lift_image(&img, &LiftConfig::default()).expect("lift f64");
+    let (opt, _stats) = chimera_opt::optimize_program(&lifted.program);
+    let res = evaluate(&opt, &EvalOptions::default()).expect("eval f64");
+    assert_eq!(res.status, 42);
+    let asm = emit_aarch64(&opt, false).expect("emit arm64 f64");
+    assert!(asm.contains("fmul d0, d0, d1"));
+    assert!(asm.contains("fcvtzs x0, d0"));
+}
+
+#[test]
+fn lifts_dynamic_calls_and_resolves_lua_pe_imports_when_present() {
+    // call +2; mov rdi, rax; syscall; mov eax, 99; ret
+    let code: Vec<u8> = vec![
+        0xE8, 0x05, 0x00, 0x00, 0x00, // call +5 -> 0x40100a
+        0x48, 0x89, 0xC7, // mov rdi, rax
+        0x0F, 0x05, // syscall
+        0xB8, 99, 0, 0, 0,    // mov eax, 99
+        0xC3, // ret
+    ];
+    let img = LoadedImage {
+        format: BinaryFormat::Elf64X86_64,
+        entry_pc: 0x401000,
+        image_base: 0x400000,
+        segments: vec![chimera_ir::Segment {
+            vaddr: 0x401000,
+            memsz: code.len() as u64,
+            data: code,
+            flags: 5,
+        }],
+        imports: vec![],
+        stub_map: Default::default(),
+    };
+    let cfg = LiftConfig {
+        dynamic_calls: true,
+        ..LiftConfig::default()
+    };
+    let lifted = lift_image(&img, &cfg).expect("lift dynamic calls");
+    assert!(lifted
+        .program
+        .blocks
+        .iter()
+        .any(|b| matches!(b.terminator, chimera_ir::Terminator::DynamicCall { .. })));
+    assert!(lifted
+        .program
+        .blocks
+        .iter()
+        .any(|b| matches!(b.terminator, chimera_ir::Terminator::DynamicRet { .. })));
+    let asm = emit_aarch64(&lifted.program, false).expect("emit dynamic arm64");
+    assert!(asm.contains(".shadow_entries: .zero 16384"));
+
+    // Verify real Lua 5.4.7 PE32+ binary imports resolve 100% in ThunkRegistry when present.
+    let lua_pe =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../build/lua/lua-x86.exe");
+    if lua_pe.exists() {
+        let bytes = std::fs::read(&lua_pe).expect("read lua-x86.exe");
+        let loaded = load_binary(&bytes).expect("load lua-x86.exe");
+        assert!(!loaded.imports.is_empty());
+        let unresolved: Vec<_> = loaded
+            .imports
+            .iter()
+            .filter(|i| i.tier.is_none())
+            .map(|i| format!("{}!{}", i.dll, i.symbol))
+            .collect();
+        assert!(
+            unresolved.is_empty(),
+            "unresolved Lua PE imports: {unresolved:?}"
+        );
+    }
+}

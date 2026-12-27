@@ -99,6 +99,7 @@ dependencies = [
  "chimera-abi",
  "chimera-codegen",
  "chimera-ir",
+ "chimera-opt",
  "goblin",
  "thiserror",
 ]

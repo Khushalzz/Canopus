@@ -1,0 +1,13 @@
+[package]
+name = "chimera-rt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure-Rust Win32 runtime layer (16KB-safe virtual heap, sandboxed C: filesystem, DLL loader, threads/TSO/SEH)"
+
+[dependencies]
+chimera-abi = { path = "../chimera-abi" }
+thiserror.workspace = true

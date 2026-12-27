@@ -420,6 +420,41 @@ def main() -> int:
             print(f"=== {name}.spv ===")
             subprocess.run([str(SPIRV_DIS), str(BUILD_DIR / f"{name}.spv")], check=True)
 
+    glslc = SHADER_TOOLS / "glslc"
+    if glslc.exists():
+        ref_vert = BUILD_DIR / "ref.vert"
+        ref_frag = BUILD_DIR / "ref.frag"
+        ref_vert.write_text(
+            "#version 450\n"
+            "layout(location=0) in vec4 in_v0;\n"
+            "layout(location=1) in vec4 in_v1;\n"
+            "layout(location=1) out vec4 out_o1;\n"
+            "layout(std140,set=0,binding=0) uniform CB0 { vec4 data[6]; } cb0;\n"
+            "void main() {\n"
+            "  gl_Position = vec4(dot(in_v0, cb0.data[0]), dot(in_v0, cb0.data[1]),"
+            " dot(in_v0, cb0.data[2]), dot(in_v0, cb0.data[3]));\n"
+            "  out_o1 = clamp(in_v1 * cb0.data[4], 0.0, 1.0);\n"
+            "}\n"
+        )
+        ref_frag.write_text(
+            "#version 450\n"
+            "layout(location=1) in vec4 in_v1;\n"
+            "layout(location=0) out vec4 out_o0;\n"
+            "layout(std140,set=0,binding=0) uniform CB0 { vec4 data[6]; } cb0;\n"
+            "void main() {\n"
+            "  vec4 c = clamp(in_v1 * cb0.data[5].x + cb0.data[5].y, cb0.data[5].z, cb0.data[5].w);\n"
+            "  out_o0 = vec4(c.xyz, 1.0);\n"
+            "}\n"
+        )
+        subprocess.run(
+            [str(glslc), "--target-env=vulkan1.1", "-fshader-stage=vert", str(ref_vert), "-o", str(BUILD_DIR / "ref_vs.spv")],
+            check=True,
+        )
+        subprocess.run(
+            [str(glslc), "--target-env=vulkan1.1", "-fshader-stage=frag", str(ref_frag), "-o", str(BUILD_DIR / "ref_ps.spv")],
+            check=True,
+        )
+
     out_bin = BUILD_DIR / "vk_dxbc_verify-android"
     if not ANDROID_CLANG.exists():
         raise RuntimeError(f"NDK clang missing: {ANDROID_CLANG}")

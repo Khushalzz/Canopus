@@ -251,7 +251,7 @@ int chimera_vk_create_render_target(
     color_att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     color_att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     color_att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    color_att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    color_att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 
     VkAttachmentReference color_ref = {0};
     color_ref.attachment = 0;
@@ -265,9 +265,11 @@ int chimera_vk_create_render_target(
     VkSubpassDependency deps[2] = {0};
     deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
     deps[0].dstSubpass = 0;
-    deps[0].srcStageMask = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    deps[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[0].srcAccessMask = 0;
     deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    deps[0].dstAccessMask =
+        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 
     deps[1].srcSubpass = 0;
     deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
@@ -630,12 +632,19 @@ int chimera_vk_create_pipeline(
     rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     rs.polygonMode = VK_POLYGON_MODE_FILL;
     rs.cullMode = VK_CULL_MODE_NONE;
-    rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     rs.lineWidth = 1.0f;
 
     VkPipelineMultisampleStateCreateInfo ms = {0};
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    VkPipelineDepthStencilStateCreateInfo ds = {0};
+    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    ds.depthTestEnable = VK_FALSE;
+    ds.depthWriteEnable = VK_FALSE;
+    ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+    ds.stencilTestEnable = VK_FALSE;
 
     VkPipelineColorBlendAttachmentState cb_att = {0};
     cb_att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
@@ -647,6 +656,12 @@ int chimera_vk_create_pipeline(
     cb.attachmentCount = 1;
     cb.pAttachments = &cb_att;
 
+    VkDynamicState dyn_states[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dyn = {0};
+    dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dyn.dynamicStateCount = 2;
+    dyn.pDynamicStates = dyn_states;
+
     VkGraphicsPipelineCreateInfo gp_ci = {0};
     gp_ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     gp_ci.stageCount = 2;
@@ -656,7 +671,9 @@ int chimera_vk_create_pipeline(
     gp_ci.pViewportState = &vps;
     gp_ci.pRasterizationState = &rs;
     gp_ci.pMultisampleState = &ms;
+    gp_ci.pDepthStencilState = &ds;
     gp_ci.pColorBlendState = &cb;
+    gp_ci.pDynamicState = &dyn;
     gp_ci.layout = out_pipe->pipeline_layout;
     gp_ci.renderPass = rt->render_pass;
     gp_ci.subpass = 0;
@@ -746,6 +763,10 @@ int chimera_vk_render_indexed(
 
     vkCmdBeginRenderPass(cmd, &rp_bi, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->pipeline);
+    VkViewport dyn_vp = {0.0f, 0.0f, (float)rt->width, (float)rt->height, 0.0f, 1.0f};
+    VkRect2D dyn_sc = {{0, 0}, {rt->width, rt->height}};
+    vkCmdSetViewport(cmd, 0, 1, &dyn_vp);
+    vkCmdSetScissor(cmd, 0, 1, &dyn_sc);
     vkCmdBindDescriptorSets(
         cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe->pipeline_layout, 0, 1, &pipe->desc_set, 0, NULL);
     VkDeviceSize vb_offset = 0;
@@ -753,6 +774,28 @@ int chimera_vk_render_indexed(
     vkCmdBindIndexBuffer(cmd, index_buf->buffer, 0, VK_INDEX_TYPE_UINT16);
     vkCmdDrawIndexed(cmd, index_count, 1, 0, 0, 0);
     vkCmdEndRenderPass(cmd);
+
+    /* Explicit GMEM resolve / layout barrier avoids Adreno fast-clear-only optimization. */
+    VkImageMemoryBarrier imb = {0};
+    imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    imb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    imb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    imb.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    imb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    imb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    imb.image = rt->color_image;
+    imb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    imb.subresourceRange.levelCount = 1;
+    imb.subresourceRange.layerCount = 1;
+    vkCmdPipelineBarrier(
+        cmd,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0,
+        0, NULL,
+        0, NULL,
+        1, &imb);
 
     VkBufferImageCopy region = {0};
     region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;

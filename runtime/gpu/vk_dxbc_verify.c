@@ -107,11 +107,11 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
-    /* Triangle vertices in Vulkan NDC (Y=-1 top, Y=+1 bottom). */
+    /* Triangle vertices in Vulkan NDC (Y=-1 top, Y=+1 bottom, Z=0.5 strictly inside [0,1]). */
     const ChimeraVkVertex verts[3] = {
-        {{-0.6f,  0.6f, 0.0f, 1.0f}, {1.0f, 0.0f, 0.0f, 1.0f}}, /* bottom-left red */
-        {{ 0.6f,  0.6f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f}}, /* bottom-right green */
-        {{ 0.0f, -0.6f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f, 1.0f}}, /* top blue */
+        {{-0.6f,  0.6f, 0.5f, 1.0f}, {1.0f, 0.0f, 0.0f, 1.0f}}, /* bottom-left red */
+        {{ 0.6f,  0.6f, 0.5f, 1.0f}, {0.0f, 1.0f, 0.0f, 1.0f}}, /* bottom-right green */
+        {{ 0.0f, -0.6f, 0.5f, 1.0f}, {0.0f, 0.0f, 1.0f, 1.0f}}, /* top blue */
     };
     const uint16_t indices[3] = {0, 1, 2};
     const ChimeraVkUniforms uniforms = {

@@ -64,6 +64,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "chimera-gpu"
+version = "1.7.0"
+dependencies = [
+ "chimera-abi",
+ "chimera-shader",
+ "thiserror",
+]
+
+[[package]]
 name = "chimera-ir"
 version = "1.7.0"
 dependencies = [
@@ -84,6 +93,14 @@ dependencies = [
 
 [[package]]
 name = "chimera-rt"
+version = "1.7.0"
+dependencies = [
+ "chimera-abi",
+ "thiserror",
+]
+
+[[package]]
+name = "chimera-shader"
 version = "1.7.0"
 dependencies = [
  "chimera-abi",

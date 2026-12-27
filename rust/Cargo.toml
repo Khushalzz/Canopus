@@ -9,6 +9,8 @@ members = [
     "crates/chimera-lift",
     "crates/chimera-rt",
     "crates/chimera-android",
+    "crates/chimera-shader",
+    "crates/chimera-gpu",
     "crates/chimera-bindings",
 ]
 

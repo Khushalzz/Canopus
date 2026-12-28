@@ -27,6 +27,7 @@ class InspectTests(unittest.TestCase):
                     self.assertEqual(result.returncode,0 if expected else 1)
                     report=json.loads(result.stdout); self.assertEqual(report['admitted'],expected)
                     self.assertTrue(report['segments']); self.assertTrue(report['reason'])
+                    if name == 'unsupported': self.assertIn('rdmsr',report['reason'])
                     self.assertEqual(report['targets'],['x86_64','aarch64','riscv64'] if expected else [])
 
 if __name__=='__main__': unittest.main()

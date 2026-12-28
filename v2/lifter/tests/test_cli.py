@@ -46,7 +46,7 @@ class TestCLI(unittest.TestCase):
     def test_aarch64(self): self.check_target('aarch64')
     def test_riscv64(self): self.check_target('riscv64')
     def test_unsupported_no_artifact(self):
-        src=self.build('unsupported'); dst=self.work/'unsupported-out'; p=self.compile(src,dst,'x86_64'); self.assertNotEqual(p.returncode,0); self.assertFalse(dst.exists())
+        src=self.build('unsupported'); dst=self.work/'unsupported-out'; p=self.compile(src,dst,'x86_64'); self.assertNotEqual(p.returncode,0); self.assertIn(b'rdmsr',p.stderr); self.assertFalse(dst.exists())
     def test_input_not_overwritten(self):
         src=self.build('exit42'); before=src.read_bytes(); p=self.compile(src,src,'x86_64'); self.assertNotEqual(p.returncode,0); self.assertEqual(src.read_bytes(),before)
     def test_memory_permission_trap(self):

@@ -7,7 +7,7 @@
 - Add dynamic ELF dependency/relocation support, native Linux libc/SDL bridge, Android lifecycle and packaging support, and shared ABI dispatch metadata.
 - Expand PE32+ loader and native Win32 runtime groundwork. Windows end-to-end application execution remains experimental and CLI integration is pending.
 - Validate selected DXBC SM5 shaders as SPIR-V and execute a translated pixel shader on physical Adreno 619 Vulkan hardware with bit-exact readback; translated vertex shader rendering remains unresolved.
-- Audio bridge is implemented but physical audio remains unverified. The game APK and screenshots are not release assets.
+- Audio bridge is implemented but physical audio remains unverified. The game APK and screenshots are not standalone release attachments.
 - Preserve prior sbase tr and Lua device evidence, including explicit unsupported-path limits.
 - Release publication is gated on final integrated regression. See [release notes](docs/releases/v2.5.0.md) and [recovery](docs/v2/V25-RECOVERY.md).
 

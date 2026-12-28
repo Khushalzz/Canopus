@@ -58,7 +58,7 @@ class Analysis(unittest.TestCase):
             lift('e8fbffffff')
 
     def test_traps_are_opt_in_and_terminal(self):
-        with self.assertRaisesRegex(Unsupported,'instruction unsupported'):
+        with self.assertRaisesRegex(Unsupported, r'0x1000 fldz\s*:\s*x87 opt-in disabled'):
             lift('d9ee')  # fldz
         p = lift('d9ee', allow_unsupported_traps=True)
         self.assertEqual(len(p.blocks), 1)

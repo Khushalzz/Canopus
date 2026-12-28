@@ -4,7 +4,9 @@
 
 # Canopus
 
-**Next-generation cross-architecture compiler and runtime**
+**One program, any platform.**
+
+Next-generation cross-architecture compiler and runtime
 
 Recompile existing binaries for hardware they were never built for.
 
@@ -23,7 +25,7 @@ Recompile existing binaries for hardware they were never built for.
 
 ## Beyond Architecture
 
-Canopus (formerly Chimera) is an experimental binary recompilation platform. It lifts existing machine code into a typed intermediate representation, optimizes that representation, and emits native code for another instruction set. Its first major target is **x86-64 Linux applications → ARM64 Linux and Android**, with Windows PE and graphics compatibility under active development.
+Canopus (formerly Chimera) is an experimental binary recompilation platform named after the ancient Decree of Canopus and visually inspired by the star Canopus. It lifts existing machine code into a typed intermediate representation, optimizes that representation, and emits native code for another instruction set. Its first major target is **x86-64 Linux applications → ARM64 Linux and Android**, with Windows PE and graphics compatibility under active development.
 
 **No application source code is required for the demonstrated binary translation path. No external CPU emulator, guest interpreter or runtime JIT is needed to execute the admitted AOT output.** Native compatibility libraries are used where supported.
 
@@ -98,7 +100,7 @@ The GPU shader verification path is separate from the demonstrated SDL game. The
 | DXBC SM5 pixel shader | Translated pixel shader + reference vertex shader executes on Vulkan 1.1.128 with bit-exact readback against the reference. Both translated shaders together still fail rendering. | [GPU receipt](evidence/v2/gpu-vulkan/adreno619-receipt.json) |
 | Windows runtime | PE32+ loader, relocations, imports, TLS metadata, Win32 bridge; reported 114/114 Lua PE imports resolved. Full Windows Lua execution not established. | [Recovery notes](docs/v2/V25-RECOVERY.md) · [Verification harness](tools/v2/verify_win32_pe_v22.py) |
 
-Device: Moto g51 5G, Android 12, ARM64, Adreno 619. The graphical application remained active for 25+ seconds with no recorded runtime faults and responded to input. It does not exercise audio. Game assets, APK and screenshots are not included as release downloads or showcased here.
+Device: Moto g51 5G, Android 12, ARM64, Adreno 619. The graphical application remained active for 25+ seconds with no recorded runtime faults and responded to input. It does not exercise audio. The game APK, assets and screenshots are not separately packaged or showcased here; screenshots remain in repository evidence.
 
 Historical CLI application tests used the Python reference frontend and native Rust codegen. The v2.5 graphical test used the pure-Rust frontend. See [Cranelift handover](docs/v2/CRANELIFT_HANDOVER.md) for the backend migration. Tests under QEMU are independent host observations, never evidence of physical Android execution by themselves.
 

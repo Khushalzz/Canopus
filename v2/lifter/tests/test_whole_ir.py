@@ -79,7 +79,7 @@ class Fixtures(unittest.TestCase):
                 self.assertIsNone(r.fault);self.assertEqual((r.status,r.stdout),expected)
                 self.assertEqual((r.status,r.stdout,r.stderr),(native.returncode,native.stdout,native.stderr))
     def test_static_rejections(self):
-        for name,reason in [('unsupported','unsupported'),('recursive','static call depth'),('entry_ret','approved continuation'),('undefined_test','undefined guest register')]:
+        for name,reason in [('unsupported',r'rdmsr.*unmappable_pcode:CALLOTHER'),('recursive','static call depth'),('entry_ret','approved continuation'),('undefined_test','undefined guest register')]:
             with self.subTest(name=name),self.assertRaisesRegex(Unsupported,reason):lift_x86_image(load_elf(self.build(name)))
     def test_runtime_rejections(self):
         for name,reason in [('memory_ro','guest memory fault'),('stack_uninitialized','undefined synthetic stack read'),('stack_underflow','synthetic stack bounds fault'),('return_mismatch','return continuation mismatch')]:

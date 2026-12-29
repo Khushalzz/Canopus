@@ -275,10 +275,11 @@ pub fn discover_cfg_seeds(
         }
     }
 
-    // Read-only aligned 64-bit code pointers
+    // Read-only & initialized writable data aligned 64-bit code pointers
+    // (captures .init_array, .fini_array, musl FILE vtables, and C function tables in stripped ELFs)
     let mut ro_count = 0usize;
     'ro: for seg in &image.segments {
-        if (seg.flags & 1) != 0 || (seg.flags & 2) != 0 || (seg.flags & 4) == 0 {
+        if (seg.flags & 1) != 0 || (seg.flags & 4) == 0 {
             continue;
         }
         let (chunks, _) = seg.data.as_chunks::<8>();
@@ -299,6 +300,37 @@ pub fn discover_cfg_seeds(
     report.pic_jump_tables_found = tables_found;
     for t in pic_targets {
         record(SeedSource::PicJumpTable, t);
+    }
+
+    // Stripped x86-64 ELF recovery: scan executable segments for RIP-relative
+    // `lea r64, [rip + disp32]` (48/4c 8d modrm disp32, (modrm & 0xc7) == 0x05)
+    // pointing into executable code (captures musl `__libc_start_main_stage2`,
+    // function pointers, and vtable/callback registrations without `.symtab`).
+    if image.format == crate::loader::BinaryFormat::Elf64X86_64 {
+        let mut lea_count = 0usize;
+        'lea: for seg in &image.segments {
+            if (seg.flags & 1) == 0 || seg.data.len() < 7 {
+                continue;
+            }
+            let data = &seg.data;
+            for i in 0..=data.len() - 7 {
+                let b0 = data[i];
+                if (b0 == 0x48 || b0 == 0x4c) && data[i + 1] == 0x8d && (data[i + 2] & 0xc7) == 0x05
+                {
+                    let disp =
+                        i32::from_le_bytes([data[i + 3], data[i + 4], data[i + 5], data[i + 6]]);
+                    let next_pc = seg.vaddr.wrapping_add((i + 7) as u64);
+                    let target = next_pc.wrapping_add(disp as i64 as u64);
+                    if image.is_executable(target) {
+                        record(SeedSource::RodataPointer, target);
+                        lea_count += 1;
+                        if lea_count >= max_rodata_targets {
+                            break 'lea;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     report.seeds = all_seeds.into_iter().collect();

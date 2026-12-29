@@ -2727,6 +2727,232 @@ pub fn try_lower_iced(
                 return IcedLowerOutcome::Continue { next_pc };
             }
         }
+        Mnemonic::Movhps | Mnemonic::Movhpd | Mnemonic::Movlps | Mnemonic::Movlpd
+            if insn.op_count() == 2 =>
+        {
+            let is_high = matches!(mnem, Mnemonic::Movhps | Mnemonic::Movhpd);
+            match (insn.op_kind(0), insn.op_kind(1)) {
+                (OpKind::Register, OpKind::Memory) => {
+                    if let (Some(dst_v), Some(addr)) =
+                        (ctx.read_vec_op(&insn, 0, 128), ctx.emit_mem_addr(&insn))
+                    {
+                        let loaded = ctx.vfresh();
+                        ctx.effects.push(Effect::VLoadQ { out: loaded, addr });
+                        let out = ctx.vfresh();
+                        if is_high {
+                            // Keep low 64 bits of dst_v, place loaded low 64 bits in high 64 bits
+                            ctx.effects.push(Effect::VShuffle {
+                                out,
+                                lhs: dst_v,
+                                rhs: loaded,
+                                kind: "punpcklqdq".into(),
+                                imm8: 0,
+                                width: 128,
+                            });
+                        } else {
+                            // Place loaded low 64 bits in low 64 bits, keep high 64 bits of dst_v
+                            let hi_v = ctx.vfresh();
+                            ctx.effects.push(Effect::VShuffle {
+                                out: hi_v,
+                                lhs: dst_v,
+                                rhs: dst_v,
+                                kind: "punpckhqdq".into(),
+                                imm8: 0,
+                                width: 128,
+                            });
+                            ctx.effects.push(Effect::VShuffle {
+                                out,
+                                lhs: loaded,
+                                rhs: hi_v,
+                                kind: "punpcklqdq".into(),
+                                imm8: 0,
+                                width: 128,
+                            });
+                        }
+                        if ctx.write_vec_op(&insn, 0, out, 128, false).is_some() {
+                            return IcedLowerOutcome::Continue { next_pc };
+                        }
+                    }
+                }
+                (OpKind::Memory, OpKind::Register) => {
+                    if let (Some(addr), Some(src_v)) =
+                        (ctx.emit_mem_addr(&insn), ctx.read_vec_op(&insn, 1, 128))
+                    {
+                        let store_v = if is_high {
+                            let hi_v = ctx.vfresh();
+                            ctx.effects.push(Effect::VShuffle {
+                                out: hi_v,
+                                lhs: src_v,
+                                rhs: src_v,
+                                kind: "punpckhqdq".into(),
+                                imm8: 0,
+                                width: 128,
+                            });
+                            hi_v
+                        } else {
+                            src_v
+                        };
+                        ctx.effects.push(Effect::VStoreQ { addr, src: store_v });
+                        return IcedLowerOutcome::Continue { next_pc };
+                    }
+                }
+                _ => {}
+            }
+        }
+        Mnemonic::Cmpsd | Mnemonic::Cmpss
+            if insn.op_count() == 3
+                && insn.op_kind(0) == OpKind::Register
+                && insn.op_kind(2) == OpKind::Immediate8 =>
+        {
+            let is_f64 = mnem == Mnemonic::Cmpsd;
+            let pred = insn.immediate8() & 7;
+            let lhs = ctx.read_vec_op(&insn, 0, 128);
+            let rhs = match insn.op_kind(1) {
+                OpKind::Register => ctx.read_vec_op(&insn, 1, 128),
+                OpKind::Memory => ctx.emit_mem_addr(&insn).map(|addr| {
+                    let tmp = ctx.vfresh();
+                    ctx.effects.push(if is_f64 {
+                        Effect::VLoadQ { out: tmp, addr }
+                    } else {
+                        Effect::VLoadD { out: tmp, addr }
+                    });
+                    tmp
+                }),
+                _ => None,
+            };
+            if let (Some(lv), Some(rv)) = (lhs, rhs) {
+                let zf = ctx.fresh(Ty::Bool);
+                let pf = ctx.fresh(Ty::Bool);
+                let cf = ctx.fresh(Ty::Bool);
+                ctx.effects.push(if is_f64 {
+                    Effect::VF64Cmp {
+                        zf,
+                        pf,
+                        cf,
+                        lhs: lv,
+                        rhs: rv,
+                    }
+                } else {
+                    Effect::VF32Cmp {
+                        zf,
+                        pf,
+                        cf,
+                        lhs: lv,
+                        rhs: rv,
+                    }
+                });
+                let zfa = LowerCtx::atom(zf);
+                let pfa = LowerCtx::atom(pf);
+                let cfa = LowerCtx::atom(cf);
+                let bnot = |ctx: &mut LowerCtx<'_>, src: Atom| -> Atom {
+                    let out = ctx.fresh(Ty::Bool);
+                    ctx.effects.push(Effect::BoolNot { out, src });
+                    LowerCtx::atom(out)
+                };
+                let band = |ctx: &mut LowerCtx<'_>, a: Atom, b: Atom| -> Atom {
+                    let out = ctx.fresh(Ty::Bool);
+                    ctx.effects.push(Effect::Select {
+                        out,
+                        cond: a,
+                        yes: b,
+                        no: Atom::bool(false),
+                    });
+                    LowerCtx::atom(out)
+                };
+                let bor = |ctx: &mut LowerCtx<'_>, a: Atom, b: Atom| -> Atom {
+                    let out = ctx.fresh(Ty::Bool);
+                    ctx.effects.push(Effect::Select {
+                        out,
+                        cond: a,
+                        yes: Atom::bool(true),
+                        no: b,
+                    });
+                    LowerCtx::atom(out)
+                };
+                let not_pf = bnot(ctx, pfa);
+                let cond = match pred {
+                    0 => band(ctx, zfa, not_pf), // EQ
+                    1 => band(ctx, cfa, not_pf), // LT
+                    2 => {
+                        let le = bor(ctx, cfa, zfa);
+                        band(ctx, le, not_pf) // LE
+                    }
+                    3 => pfa, // UNORD
+                    4 => {
+                        let nz = bnot(ctx, zfa);
+                        bor(ctx, nz, pfa) // NEQ
+                    }
+                    5 => {
+                        let nc = bnot(ctx, cfa);
+                        bor(ctx, nc, pfa) // NLT
+                    }
+                    6 => {
+                        let nc = bnot(ctx, cfa);
+                        let nz = bnot(ctx, zfa);
+                        let gt = band(ctx, nc, nz);
+                        bor(ctx, gt, pfa) // NLE
+                    }
+                    _ => not_pf, // ORD
+                };
+                let w32 = ctx.fresh(Ty::Bits(32));
+                ctx.effects.push(Effect::Select {
+                    out: w32,
+                    cond,
+                    yes: Atom::int(0xffff_ffff, 32),
+                    no: Atom::int(0, 32),
+                });
+                let vword = ctx.vfresh();
+                ctx.effects.push(Effect::VMovD {
+                    out: vword,
+                    src: LowerCtx::atom(w32),
+                });
+                let (low_mask_v, keep_bytes): (VValue, [u8; 16]) = if is_f64 {
+                    let v64 = ctx.vfresh();
+                    ctx.effects.push(Effect::VShuffle {
+                        out: v64,
+                        lhs: vword,
+                        rhs: vword,
+                        kind: "punpckldq".into(),
+                        imm8: 0,
+                        width: 128,
+                    });
+                    (
+                        v64,
+                        [
+                            0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                        ],
+                    )
+                } else {
+                    (
+                        vword,
+                        [
+                            0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                            0xff, 0xff,
+                        ],
+                    )
+                };
+                let keep_v = ctx.vfresh();
+                ctx.effects.push(Effect::VConst {
+                    out: keep_v,
+                    data: keep_bytes.to_vec(),
+                });
+                let hi_part = ctx.vfresh();
+                ctx.effects.push(Effect::VAnd {
+                    out: hi_part,
+                    lhs: lv,
+                    rhs: keep_v,
+                });
+                let out = ctx.vfresh();
+                ctx.effects.push(Effect::VOr {
+                    out,
+                    lhs: hi_part,
+                    rhs: low_mask_v,
+                });
+                if ctx.write_vec_op(&insn, 0, out, 128, false).is_some() {
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
+        }
         Mnemonic::Cvtsi2ss | Mnemonic::Cvtsi2sd if insn.op_count() == 2 => {
             let is_f64 = mnem == Mnemonic::Cvtsi2sd;
             if let Some(sw) = LowerCtx::scalar_op_width(&insn, 1) {

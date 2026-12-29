@@ -1598,7 +1598,12 @@ static long double x87_load_int(ChimeraVm *vm, uint64_t addr, uint32_t sz, uint6
 }
 
 static void x87_store_int(ChimeraVm *vm, uint64_t addr, uint32_t sz, long double v, int trunc_mode, uint64_t pc) {
-    long double r = trunc_mode ? truncl(v) : rintl(v);
+    uint16_t rc = (g_x87.fcw >> 10) & 3U;
+    long double r;
+    if (trunc_mode || rc == 3U) r = truncl(v);
+    else if (rc == 1U) r = floorl(v);
+    else if (rc == 2U) r = ceill(v);
+    else r = rintl(v);
     int64_t iv = (int64_t)r;
     if (sz == 2) chimera_rt_store(vm, addr, 2, (uint64_t)(uint16_t)(int16_t)iv, pc);
     else if (sz == 4) chimera_rt_store(vm, addr, 4, (uint64_t)(uint32_t)(int32_t)iv, pc);

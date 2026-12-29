@@ -118,6 +118,7 @@ fn run() -> Result<(), String> {
             let cfg = CraneliftConfig {
                 android,
                 opt_level: if enable_opt { "speed" } else { "none" },
+                ..Default::default()
             };
             let artifact = compile_aarch64_object(&p, &cfg)?;
             if emit_obj_only {

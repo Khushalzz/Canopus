@@ -9,6 +9,7 @@ use crate::cranelift_rt::{
     emit_runtime_c, flag_index, MAX_REGS, MAX_VREGS, VM_FLAGS_OFF, VM_FS_BASE_OFF, VM_GS_BASE_OFF,
     VM_MXCSR_OFF, VM_REGS_OFF, VM_VREGS_OFF,
 };
+use crate::region::partition_program;
 use chimera_ir::{Atom, ConstValue, Effect, Key, Program, Terminator, Ty};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
@@ -19,7 +20,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -32,6 +33,9 @@ pub struct CraneliftConfig {
     pub android: bool,
     /// Cranelift optimization level (`"none"`, `"speed"`, `"speed_and_size"`).
     pub opt_level: &'static str,
+    /// Maximum Chimera IR blocks per compiled Cranelift region function.
+    /// Default: `256` (scalable Tarjan-SCC modular AOT). Set `0` for legacy single-function mode.
+    pub region_budget: usize,
 }
 
 impl Default for CraneliftConfig {
@@ -39,6 +43,7 @@ impl Default for CraneliftConfig {
         Self {
             android: false,
             opt_level: "speed",
+            region_budget: 256,
         }
     }
 }
@@ -54,6 +59,10 @@ pub struct CraneliftArtifact {
     pub target_triple: String,
     /// Number of lowered Chimera IR basic blocks.
     pub block_count: usize,
+    /// Number of independently compiled Cranelift region functions.
+    pub region_count: usize,
+    /// Deterministic FNV-1a content hashes for each compiled region.
+    pub region_hashes: Vec<u64>,
 }
 
 struct RtFuncs {
@@ -319,15 +328,10 @@ pub fn compile_aarch64_object(
 
     let rt = declare_rt_funcs(&mut module)?;
 
-    // Define `chimera_guest_enter(vm: *mut ChimeraVm, start_pc: u64) -> i64`.
-    let mut main_sig = module.make_signature();
-    main_sig.params.push(AbiParam::new(types::I64));
-    main_sig.params.push(AbiParam::new(types::I64));
-    main_sig.returns.push(AbiParam::new(types::I64));
-    let main_id = module
-        .declare_function("chimera_guest_enter", Linkage::Export, &main_sig)
-        .map_err(|e| format!("declare chimera_guest_enter: {e}"))?;
-    let rax_idx = reg_map.get("rax").copied().unwrap_or(0);
+    let all_known_keys: HashSet<Key> = program.blocks.iter().map(|b| b.key.clone()).collect();
+    let plan = partition_program(program, cfg.region_budget);
+    let region_hashes: Vec<u64> = plan.regions.iter().map(|r| r.content_hash).collect();
+    let region_count = plan.regions.len().max(1);
 
     // Collect trap diagnostic strings as rodata symbols.
     let mut trap_msgs: Vec<(String, cranelift_module::DataId)> = Vec::new();
@@ -348,1647 +352,421 @@ pub fn compile_aarch64_object(
             Ok(did)
         };
 
+    // Define `chimera_guest_enter(vm: *mut ChimeraVm, start_pc: u64) -> i64`.
+    let mut main_sig = module.make_signature();
+    main_sig.params.push(AbiParam::new(types::I64));
+    main_sig.params.push(AbiParam::new(types::I64));
+    main_sig.returns.push(AbiParam::new(types::I64));
+    let main_id = module
+        .declare_function("chimera_guest_enter", Linkage::Export, &main_sig)
+        .map_err(|e| format!("declare chimera_guest_enter: {e}"))?;
+    let rax_idx = reg_map.get("rax").copied().unwrap_or(0);
+
     let mut ctx = module.make_context();
-    ctx.func.signature = main_sig;
     let mut fb_ctx = FunctionBuilderContext::new();
 
-    // Map each IR block key to a Cranelift block.
-    let mut block_map: BTreeMap<Key, ClBlock> = BTreeMap::new();
-    let mut pc_dispatch_list: Vec<(u64, ClBlock)> = Vec::new();
-    {
-        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
-        let entry_cl = b.create_block();
-        b.append_block_params_for_function_params(entry_cl);
+    if plan.regions.len() <= 1 {
+        // Single-region fast path (monolithic function).
+        ctx.func.signature = main_sig;
+        let mut block_map: BTreeMap<Key, ClBlock> = BTreeMap::new();
+        let mut pc_dispatch_list: Vec<(u64, ClBlock)> = Vec::new();
+        {
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+            let entry_cl = b.create_block();
+            b.append_block_params_for_function_params(entry_cl);
 
-        for ir_blk in &program.blocks {
-            let clb = b.create_block();
-            if block_map.insert(ir_blk.key.clone(), clb).is_some() {
-                return Err(format!("duplicate IR block key {:?}", ir_blk.key));
+            for ir_blk in &program.blocks {
+                let clb = b.create_block();
+                if block_map.insert(ir_blk.key.clone(), clb).is_some() {
+                    return Err(format!("duplicate IR block key {:?}", ir_blk.key));
+                }
+                if ir_blk.key.context.is_empty() {
+                    pc_dispatch_list.push((ir_blk.key.pc, clb));
+                }
             }
-            if ir_blk.key.context.is_empty() {
-                pc_dispatch_list.push((ir_blk.key.pc, clb));
+            pc_dispatch_list.sort_by_key(|(pc, _)| *pc);
+            pc_dispatch_list.dedup_by_key(|(pc, _)| *pc);
+            let target_entry = *block_map
+                .get(&program.entry)
+                .ok_or_else(|| "missing IR entry block".to_string())?;
+
+            let rt_refs = import_rt_refs(&mut module, &rt, b.func);
+            let scratch_slot =
+                b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 32, 4));
+            let shared_dispatch_blk = b.create_block();
+            b.append_block_param(shared_dispatch_blk, types::I64);
+            b.append_block_param(shared_dispatch_blk, types::I64);
+
+            b.switch_to_block(entry_cl);
+            let vm_ptr = b.block_params(entry_cl)[0];
+            let start_pc = b.block_params(entry_cl)[1];
+            let is_entry = b
+                .ins()
+                .icmp_imm(IntCC::Equal, start_pc, program.entry.pc as i64);
+            let entry_other_blk = b.create_block();
+            b.ins()
+                .brif(is_entry, target_entry, &[], entry_other_blk, &[]);
+            b.switch_to_block(entry_other_blk);
+            b.ins().jump(
+                shared_dispatch_blk,
+                &[BlockArg::Value(start_pc), BlockArg::Value(start_pc)],
+            );
+
+            let block_refs: Vec<&chimera_ir::Block> = program.blocks.iter().collect();
+            lower_blocks_into_func(
+                &mut b,
+                &mut module,
+                &mut alloc_msg,
+                &block_refs,
+                &block_map,
+                &all_known_keys,
+                &reg_map,
+                vm_ptr,
+                scratch_slot,
+                &rt_refs,
+                LoweringMode::Monolithic {
+                    shared_dispatch_blk,
+                },
+            )?;
+
+            // Populate shared dispatch block: callback sentinel -> Win32/Linux stub bridge -> O(log N) PC bsearch.
+            b.switch_to_block(shared_dispatch_blk);
+            let disp_target = b.block_params(shared_dispatch_blk)[0];
+            let disp_fault_pc = b.block_params(shared_dispatch_blk)[1];
+            let is_cb_ret = b.ins().icmp_imm(IntCC::Equal, disp_target, 0x7FFF_FF00i64);
+            let cb_ret_blk = b.create_block();
+            let after_cb_blk = b.create_block();
+            b.ins().brif(is_cb_ret, cb_ret_blk, &[], after_cb_blk, &[]);
+            b.switch_to_block(cb_ret_blk);
+            let rax_off = VM_REGS_OFF + (rax_idx as i32) * 16;
+            let ret_val = b
+                .ins()
+                .load(types::I64, MemFlags::trusted(), vm_ptr, rax_off);
+            b.ins().return_(&[ret_val]);
+
+            b.switch_to_block(after_cb_blk);
+            let ge_w = b.ins().icmp_imm(
+                IntCC::UnsignedGreaterThanOrEqual,
+                disp_target,
+                0x7000_0000i64,
+            );
+            let lt_w = b
+                .ins()
+                .icmp_imm(IntCC::UnsignedLessThan, disp_target, 0x7010_0000i64);
+            let in_win_stub = b.ins().band(ge_w, lt_w);
+            let ge_l = b.ins().icmp_imm(
+                IntCC::UnsignedGreaterThanOrEqual,
+                disp_target,
+                0x7100_0000i64,
+            );
+            let lt_l = b
+                .ins()
+                .icmp_imm(IntCC::UnsignedLessThan, disp_target, 0x7110_0000i64);
+            let in_lin_stub = b.ins().band(ge_l, lt_l);
+            let is_stub = b.ins().bor(in_win_stub, in_lin_stub);
+            let stub_blk = b.create_block();
+            let bsearch_blk = b.create_block();
+            b.ins().brif(is_stub, stub_blk, &[], bsearch_blk, &[]);
+
+            b.switch_to_block(stub_blk);
+            let sc = b
+                .ins()
+                .call(rt_refs.dispatch_stub, &[vm_ptr, disp_target, disp_fault_pc]);
+            let next_pc = b.inst_results(sc)[0];
+            b.ins().jump(
+                shared_dispatch_blk,
+                &[BlockArg::Value(next_pc), BlockArg::Value(disp_fault_pc)],
+            );
+
+            b.switch_to_block(bsearch_blk);
+            emit_pc_bsearch(
+                &mut b,
+                disp_target,
+                &pc_dispatch_list,
+                disp_fault_pc,
+                rt_refs.fault,
+                None,
+            );
+
+            b.seal_all_blocks();
+            b.finalize();
+        }
+        module
+            .define_function(main_id, &mut ctx)
+            .map_err(|e| format!("Cranelift define_function failed: {e}"))?;
+        module.clear_context(&mut ctx);
+    } else {
+        // Multi-region scalable AOT path: compile each Tarjan-SCC region into an independent
+        // native AArch64 function, emit a flat sorted `.data.rel.ro` PC->Region table, and
+        // emit an O(1)-size `chimera_guest_enter` trampoline with O(log N) binary search.
+        let mut region_sig = module.make_signature();
+        region_sig.params.push(AbiParam::new(types::I64)); // vm_ptr
+        region_sig.params.push(AbiParam::new(types::I64)); // entry_pc
+        region_sig.params.push(AbiParam::new(types::I64)); // out_next_pc_ptr
+        region_sig.returns.push(AbiParam::new(types::I64)); // 0=continue, 1=exit, 2=fault
+
+        let mut region_func_ids: Vec<FuncId> = Vec::with_capacity(plan.regions.len());
+        let mut pc_to_region_fn: Vec<(u64, FuncId)> = Vec::with_capacity(program.blocks.len());
+
+        for region in &plan.regions {
+            let sym = format!("chimera_region_{}", region.id);
+            let fid = module
+                .declare_function(&sym, Linkage::Local, &region_sig)
+                .map_err(|e| format!("declare {sym}: {e}"))?;
+            region_func_ids.push(fid);
+            for &pc in &region.entry_pcs {
+                pc_to_region_fn.push((pc, fid));
             }
         }
-        pc_dispatch_list.sort_by_key(|(pc, _)| *pc);
-        pc_dispatch_list.dedup_by_key(|(pc, _)| *pc);
-        let target_entry = *block_map
-            .get(&program.entry)
-            .ok_or_else(|| "missing IR entry block".to_string())?;
+        pc_to_region_fn.sort_by_key(|(pc, _)| *pc);
+        pc_to_region_fn.dedup_by_key(|(pc, _)| *pc);
 
-        // Import runtime function refs into this Cranelift function.
-        let fn_fault = module.declare_func_in_func(rt.fault, b.func);
-        let fn_load = module.declare_func_in_func(rt.load, b.func);
-        let fn_store = module.declare_func_in_func(rt.store, b.func);
-        let fn_vload = module.declare_func_in_func(rt.vload, b.func);
-        let fn_vstore = module.declare_func_in_func(rt.vstore, b.func);
-        let fn_push64 = module.declare_func_in_func(rt.push64, b.func);
-        let fn_pop64 = module.declare_func_in_func(rt.pop64, b.func);
-        let fn_shadow_push = module.declare_func_in_func(rt.shadow_push, b.func);
-        let fn_shadow_pop = module.declare_func_in_func(rt.shadow_pop, b.func);
-        let fn_div = module.declare_func_in_func(rt.div, b.func);
-        let fn_pdep_pext = module.declare_func_in_func(rt.pdep_pext, b.func);
-        let fn_cpuid = module.declare_func_in_func(rt.cpuid, b.func);
-        let fn_xgetbv = module.declare_func_in_func(rt.xgetbv, b.func);
-        let fn_atomic_rmw = module.declare_func_in_func(rt.atomic_rmw, b.func);
-        let fn_cmpxchg = module.declare_func_in_func(rt.cmpxchg, b.func);
-        let fn_cmpxchg128 = module.declare_func_in_func(rt.cmpxchg128, b.func);
-        let fn_vint_bin = module.declare_func_in_func(rt.vint_bin, b.func);
-        let fn_vint_shift = module.declare_func_in_func(rt.vint_shift, b.func);
-        let fn_vfp_bin = module.declare_func_in_func(rt.vfp_bin, b.func);
-        let fn_vfma = module.declare_func_in_func(rt.vfma, b.func);
-        let fn_vshuffle = module.declare_func_in_func(rt.vshuffle, b.func);
-        let fn_vf64_cmp = module.declare_func_in_func(rt.vf64_cmp, b.func);
-        let fn_vf32_cmp = module.declare_func_in_func(rt.vf32_cmp, b.func);
-        let fn_vlegacy = module.declare_func_in_func(rt.vlegacy, b.func);
-        let fn_vscalar = module.declare_func_in_func(rt.vscalar, b.func);
-        let fn_syscall = module.declare_func_in_func(rt.syscall, b.func);
-        let fn_dispatch_stub = module.declare_func_in_func(rt.dispatch_stub, b.func);
+        // Compile each region independently and immediately clear Cranelift context.
+        for (region, &fid) in plan.regions.iter().zip(region_func_ids.iter()) {
+            ctx.func.signature = region_sig.clone();
+            let mut local_block_map: BTreeMap<Key, ClBlock> = BTreeMap::new();
+            let mut local_pc_list: Vec<(u64, ClBlock)> = Vec::new();
+            {
+                let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+                let entry_cl = b.create_block();
+                b.append_block_params_for_function_params(entry_cl);
 
-        // Shared scratch stack slot (32 bytes, 16-byte aligned) for small out-params (cpuid/cmpxchg/etc.).
-        let scratch_slot =
-            b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 32, 4));
-
-        // Shared O(log N) binary-search PC dispatch block used by DynamicRet / IndirectCall / IndirectJump / entry.
-        let shared_dispatch_blk = b.create_block();
-        b.append_block_param(shared_dispatch_blk, types::I64);
-        b.append_block_param(shared_dispatch_blk, types::I64);
-
-        // Entry block jumps to target_entry when start_pc == program.entry.pc, else shared_dispatch_blk.
-        b.switch_to_block(entry_cl);
-        let vm_ptr = b.block_params(entry_cl)[0];
-        let start_pc = b.block_params(entry_cl)[1];
-        let is_entry = b
-            .ins()
-            .icmp_imm(IntCC::Equal, start_pc, program.entry.pc as i64);
-        let entry_other_blk = b.create_block();
-        b.ins()
-            .brif(is_entry, target_entry, &[], entry_other_blk, &[]);
-        b.switch_to_block(entry_other_blk);
-        b.ins().jump(
-            shared_dispatch_blk,
-            &[BlockArg::Value(start_pc), BlockArg::Value(start_pc)],
-        );
-
-        // Emit fault helper closure.
-        let emit_fault = |b: &mut FunctionBuilder<'_>, code: i64, pc: u64| {
-            let c_val = b.ins().iconst(types::I64, code);
-            let p_val = b.ins().iconst(types::I64, pc as i64);
-            let null = b.ins().iconst(types::I64, 0);
-            b.ins().call(fn_fault, &[c_val, p_val, null]);
-        };
-
-        // Lower each Chimera IR block.
-        for ir_blk in &program.blocks {
-            let clb = block_map[&ir_blk.key];
-            b.switch_to_block(clb);
-            let pc = ir_blk.key.pc;
-            let mut temps: HashMap<u16, ClValue> = HashMap::new();
-            let mut vtemps: HashMap<u16, StackSlot> = HashMap::new();
-
-            let resolve_atom = |b: &mut FunctionBuilder<'_>,
-                                temps: &HashMap<u16, ClValue>,
-                                a: &Atom|
-             -> Result<ClValue, String> {
-                match a {
-                    Atom::Const {
-                        value: ConstValue::Int(n),
-                        ty,
-                    } => {
-                        let w = ty_width(*ty)?;
-                        Ok(b.ins().iconst(types::I64, (*n & width_mask(w)) as i64))
+                let mut region_blocks: Vec<&chimera_ir::Block> =
+                    Vec::with_capacity(region.block_indices.len());
+                for &idx in &region.block_indices {
+                    let ir_blk = &program.blocks[idx];
+                    let clb = b.create_block();
+                    if local_block_map.insert(ir_blk.key.clone(), clb).is_some() {
+                        return Err(format!("duplicate IR block key {:?}", ir_blk.key));
                     }
-                    Atom::Const {
-                        value: ConstValue::Bool(v),
-                        ..
-                    } => Ok(b.ins().iconst(types::I64, i64::from(*v))),
-                    Atom::Value { id, .. } => temps
-                        .get(id)
-                        .copied()
-                        .ok_or_else(|| format!("undefined SSA value {id} in block 0x{pc:x}")),
+                    if ir_blk.key.context.is_empty() {
+                        local_pc_list.push((ir_blk.key.pc, clb));
+                    }
+                    region_blocks.push(ir_blk);
                 }
-            };
+                local_pc_list.sort_by_key(|(pc, _)| *pc);
+                local_pc_list.dedup_by_key(|(pc, _)| *pc);
 
-            let alloc_vslot = |b: &mut FunctionBuilder<'_>,
-                               vtemps: &mut HashMap<u16, StackSlot>,
-                               vid: u16|
-             -> StackSlot {
-                let slot = b.create_sized_stack_slot(StackSlotData::new(
+                let rt_refs = import_rt_refs(&mut module, &rt, b.func);
+                let scratch_slot = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     32,
                     4,
                 ));
-                vtemps.insert(vid, slot);
-                slot
-            };
 
-            let get_vslot_addr = |b: &mut FunctionBuilder<'_>,
-                                  vtemps: &HashMap<u16, StackSlot>,
-                                  vid: u16|
-             -> Result<ClValue, String> {
-                let slot = *vtemps
-                    .get(&vid)
-                    .ok_or_else(|| format!("undefined vector SSA value {vid}"))?;
-                Ok(b.ins().stack_addr(types::I64, slot, 0))
-            };
+                b.switch_to_block(entry_cl);
+                let vm_ptr = b.block_params(entry_cl)[0];
+                let entry_pc = b.block_params(entry_cl)[1];
+                let out_next_pc_ptr = b.block_params(entry_cl)[2];
 
-            let copy32 = |b: &mut FunctionBuilder<'_>, dst_ptr: ClValue, src_ptr: ClValue| {
-                for off in [0i32, 8, 16, 24] {
-                    let v = b.ins().load(types::I64, MemFlags::trusted(), src_ptr, off);
-                    b.ins().store(MemFlags::trusted(), v, dst_ptr, off);
-                }
-            };
+                emit_pc_bsearch(
+                    &mut b,
+                    entry_pc,
+                    &local_pc_list,
+                    entry_pc,
+                    rt_refs.fault,
+                    Some(out_next_pc_ptr),
+                );
 
-            for eff in &ir_blk.effects {
-                match eff {
-                    Effect::ReadReg { out, reg, lsb } => {
-                        let idx = *reg_map
-                            .get(reg)
-                            .ok_or_else(|| format!("undeclared register {reg}"))?;
-                        let w = ty_width(out.ty)?;
-                        let off = VM_REGS_OFF + (idx as i32) * 16;
-                        let raw = b.ins().load(types::I64, MemFlags::trusted(), vm_ptr, off);
-                        let shifted = if *lsb > 0 {
-                            b.ins().ushr_imm(raw, i64::from(*lsb))
-                        } else {
-                            raw
-                        };
-                        let masked = if w < 64 {
-                            b.ins().band_imm(shifted, width_mask(w) as i64)
-                        } else {
-                            shifted
-                        };
-                        temps.insert(out.id, masked);
-                    }
-                    Effect::WriteReg {
-                        reg,
-                        src,
-                        policy,
-                        lsb,
-                    } => {
-                        let idx = *reg_map
-                            .get(reg)
-                            .ok_or_else(|| format!("undeclared register {reg}"))?;
-                        let w = ty_width(src.ty())?;
-                        let val = resolve_atom(&mut b, &temps, src)?;
-                        let off = VM_REGS_OFF + (idx as i32) * 16;
-                        let m = width_mask(w);
-                        let masked = if w < 64 {
-                            b.ins().band_imm(val, m as i64)
-                        } else {
-                            val
-                        };
-                        match policy.as_str() {
-                            "replace" | "zero_extend" => {
-                                b.ins().store(MemFlags::trusted(), masked, vm_ptr, off);
-                                let all1 = b.ins().iconst(types::I64, -1i64);
-                                b.ins().store(MemFlags::trusted(), all1, vm_ptr, off + 8);
-                            }
-                            "merge" => {
-                                let old =
-                                    b.ins().load(types::I64, MemFlags::trusted(), vm_ptr, off);
-                                let field_mask = m << *lsb;
-                                let cleared = b.ins().band_imm(old, (!field_mask) as i64);
-                                let ins_v = if *lsb > 0 {
-                                    b.ins().ishl_imm(masked, i64::from(*lsb))
-                                } else {
-                                    masked
-                                };
-                                let merged = b.ins().bor(cleared, ins_v);
-                                b.ins().store(MemFlags::trusted(), merged, vm_ptr, off);
-                                let old_def =
-                                    b.ins()
-                                        .load(types::I64, MemFlags::trusted(), vm_ptr, off + 8);
-                                let new_def = b.ins().bor_imm(old_def, field_mask as i64);
-                                b.ins().store(MemFlags::trusted(), new_def, vm_ptr, off + 8);
-                            }
-                            _ => return Err(format!("unsupported write_reg policy {policy}")),
-                        }
-                    }
-                    Effect::ReadFlag { out, name } => {
-                        let fi = flag_index(name).ok_or_else(|| format!("unknown flag {name}"))?;
-                        let off = VM_FLAGS_OFF + (fi as i32) * 2;
-                        let v8 = b.ins().load(types::I8, MemFlags::trusted(), vm_ptr, off);
-                        let v64 = b.ins().uextend(types::I64, v8);
-                        temps.insert(out.id, v64);
-                    }
-                    Effect::WriteFlag { name, src } => {
-                        let fi = flag_index(name).ok_or_else(|| format!("unknown flag {name}"))?;
-                        let off = VM_FLAGS_OFF + (fi as i32) * 2;
-                        match src {
-                            None => {
-                                let z = b.ins().iconst(types::I8, 0);
-                                b.ins().store(MemFlags::trusted(), z, vm_ptr, off + 1);
-                            }
-                            Some(a) => {
-                                let v = resolve_atom(&mut b, &temps, a)?;
-                                let v8 = b.ins().ireduce(types::I8, v);
-                                let one = b.ins().iconst(types::I8, 1);
-                                b.ins().store(MemFlags::trusted(), v8, vm_ptr, off);
-                                b.ins().store(MemFlags::trusted(), one, vm_ptr, off + 1);
-                            }
-                        }
-                    }
-                    Effect::WriteFlagSelect {
-                        name,
-                        cond,
-                        yes,
-                        no,
-                    } => {
-                        let fi = flag_index(name).ok_or_else(|| format!("unknown flag {name}"))?;
-                        let off = VM_FLAGS_OFF + (fi as i32) * 2;
-                        let c = resolve_atom(&mut b, &temps, cond)?;
-                        let cz = b.ins().icmp_imm(IntCC::NotEqual, c, 0);
-                        let (yv, yd) = match yes {
-                            Some(a) => (
-                                resolve_atom(&mut b, &temps, a)?,
-                                b.ins().iconst(types::I64, 1),
-                            ),
-                            None => (b.ins().iconst(types::I64, 0), b.ins().iconst(types::I64, 0)),
-                        };
-                        let (nv, nd) = match no {
-                            Some(a) => (
-                                resolve_atom(&mut b, &temps, a)?,
-                                b.ins().iconst(types::I64, 1),
-                            ),
-                            None => (b.ins().iconst(types::I64, 0), b.ins().iconst(types::I64, 0)),
-                        };
-                        let sv = b.ins().select(cz, yv, nv);
-                        let sd = b.ins().select(cz, yd, nd);
-                        let sv8 = b.ins().ireduce(types::I8, sv);
-                        let sd8 = b.ins().ireduce(types::I8, sd);
-                        b.ins().store(MemFlags::trusted(), sv8, vm_ptr, off);
-                        b.ins().store(MemFlags::trusted(), sd8, vm_ptr, off + 1);
-                    }
-                    Effect::Alu {
-                        out,
-                        alu,
-                        lhs,
-                        rhs,
-                        flags,
-                    } => {
-                        let w = ty_width(out.ty)?;
-                        let m = width_mask(w);
-                        let l = resolve_atom(&mut b, &temps, lhs)?;
-                        let r = resolve_atom(&mut b, &temps, rhs)?;
-                        let l = if w < 64 {
-                            b.ins().band_imm(l, m as i64)
-                        } else {
-                            l
-                        };
-                        let r = if w < 64 {
-                            b.ins().band_imm(r, m as i64)
-                        } else {
-                            r
-                        };
-                        let raw = match alu.as_str() {
-                            "add" => b.ins().iadd(l, r),
-                            "sub" => b.ins().isub(l, r),
-                            "and" => b.ins().band(l, r),
-                            "or" => b.ins().bor(l, r),
-                            "xor" => b.ins().bxor(l, r),
-                            "mul" => b.ins().imul(l, r),
-                            "shl" => {
-                                let sh = b.ins().band_imm(r, i64::from(w - 1));
-                                b.ins().ishl(l, sh)
-                            }
-                            "lshr" => {
-                                let sh = b.ins().band_imm(r, i64::from(w - 1));
-                                b.ins().ushr(l, sh)
-                            }
-                            "ashr" => {
-                                let sh = b.ins().band_imm(r, i64::from(w - 1));
-                                if w == 32 {
-                                    let l32 = b.ins().ireduce(types::I32, l);
-                                    let sh32 = b.ins().ireduce(types::I32, sh);
-                                    let s32 = b.ins().sshr(l32, sh32);
-                                    b.ins().uextend(types::I64, s32)
-                                } else {
-                                    b.ins().sshr(l, sh)
-                                }
-                            }
-                            _ => return Err(format!("unsupported ALU op {alu}")),
-                        };
-                        let res = if w < 64 {
-                            b.ins().band_imm(raw, m as i64)
-                        } else {
-                            raw
-                        };
-                        temps.insert(out.id, res);
-                        for (fname, fv) in flags {
-                            let fval = emit_alu_flag(&mut b, alu, fname, w, l, r, res)?;
-                            temps.insert(fv.id, fval);
-                        }
-                    }
-                    Effect::AluCarry {
-                        out,
-                        alu,
-                        lhs,
-                        rhs,
-                        carry_in,
-                        flags,
-                    } => {
-                        let w = ty_width(out.ty)?;
-                        let m = width_mask(w);
-                        let l = resolve_atom(&mut b, &temps, lhs)?;
-                        let r = resolve_atom(&mut b, &temps, rhs)?;
-                        let cin = resolve_atom(&mut b, &temps, carry_in)?;
-                        let cin = b.ins().band_imm(cin, 1);
-                        let l = if w < 64 {
-                            b.ins().band_imm(l, m as i64)
-                        } else {
-                            l
-                        };
-                        let r = if w < 64 {
-                            b.ins().band_imm(r, m as i64)
-                        } else {
-                            r
-                        };
-                        let (res, carry_bool) = if alu == "adc" {
-                            let t1 = b.ins().iadd(l, r);
-                            let t2 = b.ins().iadd(t1, cin);
-                            let res = if w < 64 {
-                                b.ins().band_imm(t2, m as i64)
-                            } else {
-                                t2
-                            };
-                            let c = if w < 64 {
-                                let sh = b.ins().ushr_imm(t2, i64::from(w));
-                                b.ins().icmp_imm(IntCC::NotEqual, sh, 0)
-                            } else {
-                                let c1 = b.ins().icmp(IntCC::UnsignedLessThan, t1, l);
-                                let c2 = b.ins().icmp(IntCC::UnsignedLessThan, t2, t1);
-                                b.ins().bor(c1, c2)
-                            };
-                            (res, c)
-                        } else {
-                            let t1 = b.ins().isub(l, r);
-                            let t2 = b.ins().isub(t1, cin);
-                            let res = if w < 64 {
-                                b.ins().band_imm(t2, m as i64)
-                            } else {
-                                t2
-                            };
-                            let b1 = b.ins().icmp(IntCC::UnsignedLessThan, l, r);
-                            let b2 = b.ins().icmp(IntCC::UnsignedLessThan, t1, cin);
-                            (res, b.ins().bor(b1, b2))
-                        };
-                        temps.insert(out.id, res);
-                        for (fname, fv) in flags {
-                            let fval = if matches!(fname.as_str(), "carry" | "borrow") {
-                                b.ins().uextend(types::I64, carry_bool)
-                            } else {
-                                let base_op = if alu == "adc" { "add" } else { "sub" };
-                                emit_alu_flag(&mut b, base_op, fname, w, l, r, res)?
-                            };
-                            temps.insert(fv.id, fval);
-                        }
-                    }
-                    Effect::MulHigh {
-                        out,
-                        lhs,
-                        rhs,
-                        signed,
-                    } => {
-                        let w = ty_width(out.ty)?;
-                        let l = resolve_atom(&mut b, &temps, lhs)?;
-                        let r = resolve_atom(&mut b, &temps, rhs)?;
-                        let hi = if w == 64 {
-                            if *signed {
-                                b.ins().smulhi(l, r)
-                            } else {
-                                b.ins().umulhi(l, r)
-                            }
-                        } else {
-                            let (le, re) = if *signed {
-                                let l32 = b.ins().ireduce(types::I32, l);
-                                let r32 = b.ins().ireduce(types::I32, r);
-                                (
-                                    b.ins().sextend(types::I64, l32),
-                                    b.ins().sextend(types::I64, r32),
-                                )
-                            } else {
-                                (
-                                    b.ins().band_imm(l, 0xffff_ffff),
-                                    b.ins().band_imm(r, 0xffff_ffff),
-                                )
-                            };
-                            let prod = b.ins().imul(le, re);
-                            let sh = b.ins().ushr_imm(prod, 32);
-                            b.ins().band_imm(sh, 0xffff_ffff)
-                        };
-                        temps.insert(out.id, hi);
-                    }
-                    Effect::Div {
-                        out,
-                        lhs,
-                        high,
-                        rhs,
-                        signed,
-                        remainder,
-                    } => {
-                        let w = ty_width(out.ty)?;
-                        let l = resolve_atom(&mut b, &temps, lhs)?;
-                        let h = resolve_atom(&mut b, &temps, high)?;
-                        let r = resolve_atom(&mut b, &temps, rhs)?;
-                        let wv = b.ins().iconst(types::I64, i64::from(w));
-                        let sv = b.ins().iconst(types::I64, i64::from(*signed));
-                        let rv = b.ins().iconst(types::I64, i64::from(*remainder));
-                        let pcv = b.ins().iconst(types::I64, pc as i64);
-                        let call = b.ins().call(fn_div, &[l, h, r, wv, sv, rv, pcv]);
-                        let res = b.inst_results(call)[0];
-                        let masked = if w < 64 {
-                            b.ins().band_imm(res, width_mask(w) as i64)
-                        } else {
-                            res
-                        };
-                        temps.insert(out.id, masked);
-                    }
-                    Effect::BitOp { out, bit_op, src } => {
-                        let w = ty_width(out.ty)?;
-                        let v = resolve_atom(&mut b, &temps, src)?;
-                        let v = if w < 64 {
-                            b.ins().band_imm(v, width_mask(w) as i64)
-                        } else {
-                            v
-                        };
-                        let res = match bit_op.as_str() {
-                            "popcnt" => b.ins().popcnt(v),
-                            "ctz" => {
-                                if w == 64 {
-                                    b.ins().ctz(v)
-                                } else {
-                                    let bit = b.ins().iconst(types::I64, 1i64 << w);
-                                    let ored = b.ins().bor(v, bit);
-                                    b.ins().ctz(ored)
-                                }
-                            }
-                            "clz" => {
-                                if w == 64 {
-                                    b.ins().clz(v)
-                                } else {
-                                    let c64 = b.ins().clz(v);
-                                    let adj = b.ins().iconst(types::I64, i64::from(64 - w));
-                                    b.ins().isub(c64, adj)
-                                }
-                            }
-                            "bswap" => match w {
-                                16 => {
-                                    let v16 = b.ins().ireduce(types::I16, v);
-                                    let sw = b.ins().bswap(v16);
-                                    b.ins().uextend(types::I64, sw)
-                                }
-                                32 => {
-                                    let v32 = b.ins().ireduce(types::I32, v);
-                                    let sw = b.ins().bswap(v32);
-                                    b.ins().uextend(types::I64, sw)
-                                }
-                                _ => b.ins().bswap(v),
-                            },
-                            _ => return Err(format!("unsupported bit_op {bit_op}")),
-                        };
-                        temps.insert(out.id, res);
-                    }
-                    Effect::BitDeposit {
-                        out,
-                        dep_op,
-                        src,
-                        mask: m_atom,
-                    } => {
-                        let w = ty_width(out.ty)?;
-                        let sv = resolve_atom(&mut b, &temps, src)?;
-                        let mv = resolve_atom(&mut b, &temps, m_atom)?;
-                        let is_pext = b.ins().iconst(types::I64, i64::from(dep_op == "pext"));
-                        let call = b.ins().call(fn_pdep_pext, &[sv, mv, is_pext]);
-                        let res = b.inst_results(call)[0];
-                        let masked = if w < 64 {
-                            b.ins().band_imm(res, width_mask(w) as i64)
-                        } else {
-                            res
-                        };
-                        temps.insert(out.id, masked);
-                    }
-                    Effect::Cast { out, src, kind } => {
-                        let sw = ty_width(src.ty())?;
-                        let dw = ty_width(out.ty)?;
-                        let v = resolve_atom(&mut b, &temps, src)?;
-                        let res = match kind.as_str() {
-                            "trunc" | "zext" => {
-                                if dw < 64 {
-                                    b.ins().band_imm(v, width_mask(dw) as i64)
-                                } else {
-                                    b.ins().band_imm(v, width_mask(sw) as i64)
-                                }
-                            }
-                            "sext" => {
-                                let sh = i64::from(64 - sw);
-                                let l = b.ins().ishl_imm(v, sh);
-                                let s = b.ins().sshr_imm(l, sh);
-                                if dw < 64 {
-                                    b.ins().band_imm(s, width_mask(dw) as i64)
-                                } else {
-                                    s
-                                }
-                            }
-                            _ => return Err(format!("unsupported cast kind {kind}")),
-                        };
-                        temps.insert(out.id, res);
-                    }
-                    Effect::BoolNot { out, src } => {
-                        let v = resolve_atom(&mut b, &temps, src)?;
-                        let res = b.ins().bxor_imm(v, 1);
-                        let res = b.ins().band_imm(res, 1);
-                        temps.insert(out.id, res);
-                    }
-                    Effect::Select { out, cond, yes, no } => {
-                        let c = resolve_atom(&mut b, &temps, cond)?;
-                        let y = resolve_atom(&mut b, &temps, yes)?;
-                        let n = resolve_atom(&mut b, &temps, no)?;
-                        let cz = b.ins().icmp_imm(IntCC::NotEqual, c, 0);
-                        let res = b.ins().select(cz, y, n);
-                        temps.insert(out.id, res);
-                    }
-                    Effect::Load { out, addr } => {
-                        let w = ty_width(out.ty)?;
-                        let a = resolve_atom(&mut b, &temps, addr)?;
-                        let sz = b.ins().iconst(types::I64, i64::from(w / 8));
-                        let pcv = b.ins().iconst(types::I64, pc as i64);
-                        let call = b.ins().call(fn_load, &[vm_ptr, a, sz, pcv]);
-                        temps.insert(out.id, b.inst_results(call)[0]);
-                    }
-                    Effect::Store { addr, src } => {
-                        let w = ty_width(src.ty())?;
-                        let a = resolve_atom(&mut b, &temps, addr)?;
-                        let v = resolve_atom(&mut b, &temps, src)?;
-                        let sz = b.ins().iconst(types::I64, i64::from(w / 8));
-                        let pcv = b.ins().iconst(types::I64, pc as i64);
-                        b.ins().call(fn_store, &[vm_ptr, a, sz, v, pcv]);
-                    }
-                    Effect::FsLoad { out, disp } | Effect::GsLoad { out, disp } => {
-                        let base_off = if matches!(eff, Effect::FsLoad { .. }) {
-                            VM_FS_BASE_OFF
-                        } else {
-                            VM_GS_BASE_OFF
-                        };
-                        let w = ty_width(out.ty)?;
-                        let base = b
-                            .ins()
-                            .load(types::I64, MemFlags::trusted(), vm_ptr, base_off);
-                        let a = b.ins().iadd_imm(base, *disp);
-                        let sz = b.ins().iconst(types::I64, i64::from(w / 8));
-                        let pcv = b.ins().iconst(types::I64, pc as i64);
-                        let call = b.ins().call(fn_load, &[vm_ptr, a, sz, pcv]);
-                        temps.insert(out.id, b.inst_results(call)[0]);
-                    }
-                    Effect::FsStore { disp, src } | Effect::GsStore { disp, src } => {
-                        let base_off = if matches!(eff, Effect::FsStore { .. }) {
-                            VM_FS_BASE_OFF
-                        } else {
-                            VM_GS_BASE_OFF
-                        };
-                        let w = ty_width(src.ty())?;
-                        let base = b
-                            .ins()
-                            .load(types::I64, MemFlags::trusted(), vm_ptr, base_off);
-                        let a = b.ins().iadd_imm(base, *disp);
-                        let v = resolve_atom(&mut b, &temps, src)?;
-                        let sz = b.ins().iconst(types::I64, i64::from(w / 8));
-                        let pcv = b.ins().iconst(types::I64, pc as i64);
-                        b.ins().call(fn_store, &[vm_ptr, a, sz, v, pcv]);
-                    }
-                    Effect::Push64 { stack_reg, src } => {
-                        let idx = *reg_map
-                            .get(stack_reg)
-                            .ok_or_else(|| format!("undeclared stack reg {stack_reg}"))?;
-                        let v = resolve_atom(&mut b, &temps, src)?;
-                        let ridx = b.ins().iconst(types::I64, idx as i64);
-                        let pcv = b.ins().iconst(types::I64, pc as i64);
-                        b.ins().call(fn_push64, &[vm_ptr, ridx, v, pcv]);
-                    }
-                    Effect::Pop64 { out, stack_reg } => {
-                        let idx = *reg_map
-                            .get(stack_reg)
-                            .ok_or_else(|| format!("undeclared stack reg {stack_reg}"))?;
-                        let ridx = b.ins().iconst(types::I64, idx as i64);
-                        let pcv = b.ins().iconst(types::I64, pc as i64);
-                        let call = b.ins().call(fn_pop64, &[vm_ptr, ridx, pcv]);
-                        temps.insert(out.id, b.inst_results(call)[0]);
-                    }
-                    Effect::CheckTarget { src, expected } => {
-                        let v = resolve_atom(&mut b, &temps, src)?;
-                        let ok = b.ins().icmp_imm(IntCC::Equal, v, *expected as i64);
-                        let ok_blk = b.create_block();
-                        let bad_blk = b.create_block();
-                        b.ins().brif(ok, ok_blk, &[], bad_blk, &[]);
-                        b.switch_to_block(bad_blk);
-                        emit_fault(&mut b, 125, pc);
-                        let c125 = b.ins().iconst(types::I64, 125);
-                        b.ins().return_(&[c125]);
-                        b.switch_to_block(ok_blk);
-                    }
-                    Effect::Fence { .. } => {
-                        b.ins().fence();
-                    }
-                    Effect::AtomicRmw {
-                        out,
-                        rmw_op,
-                        addr,
-                        src,
-                    } => {
-                        let w = ty_width(out.ty)?;
-                        let op_id = match rmw_op.as_str() {
-                            "xchg" => 0,
-                            "add" => 1,
-                            "sub" => 2,
-                            "and" => 3,
-                            "or" => 4,
-                            "xor" => 5,
-                            _ => return Err(format!("unsupported atomic_rmw {rmw_op}")),
-                        };
-                        let a = resolve_atom(&mut b, &temps, addr)?;
-                        let sv = resolve_atom(&mut b, &temps, src)?;
-                        let sz = b.ins().iconst(types::I64, i64::from(w / 8));
-                        let oid = b.ins().iconst(types::I64, op_id);
-                        let pcv = b.ins().iconst(types::I64, pc as i64);
-                        let call = b.ins().call(fn_atomic_rmw, &[vm_ptr, a, sv, sz, oid, pcv]);
-                        temps.insert(out.id, b.inst_results(call)[0]);
-                    }
-                    Effect::CmpXchg {
-                        out,
-                        exchanged,
-                        addr,
-                        expected,
-                        desired,
-                    } => {
-                        let w = ty_width(out.ty)?;
-                        let a = resolve_atom(&mut b, &temps, addr)?;
-                        let exp = resolve_atom(&mut b, &temps, expected)?;
-                        let des = resolve_atom(&mut b, &temps, desired)?;
-                        let sz = b.ins().iconst(types::I64, i64::from(w / 8));
-                        let pcv = b.ins().iconst(types::I64, pc as i64);
-                        let sptr = b.ins().stack_addr(types::I64, scratch_slot, 0);
-                        let call = b
-                            .ins()
-                            .call(fn_cmpxchg, &[vm_ptr, a, exp, des, sz, pcv, sptr]);
-                        temps.insert(out.id, b.inst_results(call)[0]);
-                        let exch = b.ins().load(types::I64, MemFlags::trusted(), sptr, 0);
-                        temps.insert(exchanged.id, exch);
-                    }
-                    Effect::CmpXchg128 {
-                        out_lo,
-                        out_hi,
-                        exchanged,
-                        addr,
-                        exp_lo,
-                        exp_hi,
-                        des_lo,
-                        des_hi,
-                    } => {
-                        let a = resolve_atom(&mut b, &temps, addr)?;
-                        let el = resolve_atom(&mut b, &temps, exp_lo)?;
-                        let eh = resolve_atom(&mut b, &temps, exp_hi)?;
-                        let dl = resolve_atom(&mut b, &temps, des_lo)?;
-                        let dh = resolve_atom(&mut b, &temps, des_hi)?;
-                        let pcv = b.ins().iconst(types::I64, pc as i64);
-                        let sptr = b.ins().stack_addr(types::I64, scratch_slot, 0);
-                        b.ins()
-                            .call(fn_cmpxchg128, &[vm_ptr, a, el, eh, dl, dh, pcv, sptr]);
-                        let ol = b.ins().load(types::I64, MemFlags::trusted(), sptr, 0);
-                        let oh = b.ins().load(types::I64, MemFlags::trusted(), sptr, 8);
-                        let ex = b.ins().load(types::I64, MemFlags::trusted(), sptr, 16);
-                        temps.insert(out_lo.id, ol);
-                        temps.insert(out_hi.id, oh);
-                        temps.insert(exchanged.id, ex);
-                    }
-                    Effect::Cpuid {
-                        eax_out,
-                        ebx_out,
-                        ecx_out,
-                        edx_out,
-                        leaf,
-                        subleaf,
-                    } => {
-                        let lv = resolve_atom(&mut b, &temps, leaf)?;
-                        let sv = resolve_atom(&mut b, &temps, subleaf)?;
-                        let l32 = b.ins().ireduce(types::I32, lv);
-                        let s32 = b.ins().ireduce(types::I32, sv);
-                        let sptr = b.ins().stack_addr(types::I64, scratch_slot, 0);
-                        b.ins().call(fn_cpuid, &[l32, s32, sptr]);
-                        for (i, dst) in [eax_out, ebx_out, ecx_out, edx_out].iter().enumerate() {
-                            let v32 =
-                                b.ins()
-                                    .load(types::I32, MemFlags::trusted(), sptr, (i as i32) * 4);
-                            let v64 = b.ins().uextend(types::I64, v32);
-                            temps.insert(dst.id, v64);
-                        }
-                    }
-                    Effect::Xgetbv {
-                        eax_out,
-                        edx_out,
-                        xcr,
-                    } => {
-                        let xv = resolve_atom(&mut b, &temps, xcr)?;
-                        let x32 = b.ins().ireduce(types::I32, xv);
-                        let sptr = b.ins().stack_addr(types::I64, scratch_slot, 0);
-                        let pcv = b.ins().iconst(types::I64, pc as i64);
-                        b.ins().call(fn_xgetbv, &[x32, sptr, pcv]);
-                        let a32 = b.ins().load(types::I32, MemFlags::trusted(), sptr, 0);
-                        let d32 = b.ins().load(types::I32, MemFlags::trusted(), sptr, 4);
-                        temps.insert(eax_out.id, b.ins().uextend(types::I64, a32));
-                        temps.insert(edx_out.id, b.ins().uextend(types::I64, d32));
-                    }
-                    Effect::ReadMxcsr { out } => {
-                        let m32 =
-                            b.ins()
-                                .load(types::I32, MemFlags::trusted(), vm_ptr, VM_MXCSR_OFF);
-                        temps.insert(out.id, b.ins().uextend(types::I64, m32));
-                    }
-                    Effect::WriteMxcsr { src } => {
-                        let v = resolve_atom(&mut b, &temps, src)?;
-                        let v32 = b.ins().ireduce(types::I32, v);
-                        b.ins()
-                            .store(MemFlags::trusted(), v32, vm_ptr, VM_MXCSR_OFF);
-                    }
-                    // --- Vector effects (128-bit & 256-bit YMM/XMM) ---
-                    Effect::VReadReg { out, reg } => {
-                        let vidx = vreg_index(reg)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dst = b.ins().stack_addr(types::I64, slot, 0);
-                        let src = b
-                            .ins()
-                            .iadd_imm(vm_ptr, i64::from(VM_VREGS_OFF + (vidx as i32) * 32));
-                        copy32(&mut b, dst, src);
-                    }
-                    Effect::VWriteReg { reg, src } => {
-                        let vidx = vreg_index(reg)?;
-                        let is_ymm = reg.starts_with("ymm");
-                        let dst = b
-                            .ins()
-                            .iadd_imm(vm_ptr, i64::from(VM_VREGS_OFF + (vidx as i32) * 32));
-                        if let Some(sv) = src {
-                            let sptr = get_vslot_addr(&mut b, &vtemps, sv.id)?;
-                            let lo0 = b.ins().load(types::I64, MemFlags::trusted(), sptr, 0);
-                            let lo1 = b.ins().load(types::I64, MemFlags::trusted(), sptr, 8);
-                            b.ins().store(MemFlags::trusted(), lo0, dst, 0);
-                            b.ins().store(MemFlags::trusted(), lo1, dst, 8);
-                            if is_ymm {
-                                let hi0 = b.ins().load(types::I64, MemFlags::trusted(), sptr, 16);
-                                let hi1 = b.ins().load(types::I64, MemFlags::trusted(), sptr, 24);
-                                b.ins().store(MemFlags::trusted(), hi0, dst, 16);
-                                b.ins().store(MemFlags::trusted(), hi1, dst, 24);
-                            }
-                        }
-                    }
-                    Effect::VZeroUpper => {
-                        let z = b.ins().iconst(types::I64, 0);
-                        for vidx in 0..16i32 {
-                            let off = VM_VREGS_OFF + vidx * 32;
-                            b.ins().store(MemFlags::trusted(), z, vm_ptr, off + 16);
-                            b.ins().store(MemFlags::trusted(), z, vm_ptr, off + 24);
-                        }
-                    }
-                    Effect::VZeroHigh { out, src } => {
-                        let sptr = get_vslot_addr(&mut b, &vtemps, src.id)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dst = b.ins().stack_addr(types::I64, slot, 0);
-                        let lo0 = b.ins().load(types::I64, MemFlags::trusted(), sptr, 0);
-                        let lo1 = b.ins().load(types::I64, MemFlags::trusted(), sptr, 8);
-                        let z = b.ins().iconst(types::I64, 0);
-                        b.ins().store(MemFlags::trusted(), lo0, dst, 0);
-                        b.ins().store(MemFlags::trusted(), lo1, dst, 8);
-                        b.ins().store(MemFlags::trusted(), z, dst, 16);
-                        b.ins().store(MemFlags::trusted(), z, dst, 24);
-                    }
-                    Effect::VConst { out, data } => {
-                        if data.len() != 16 {
-                            return Err("v_const requires 16 bytes".into());
-                        }
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dst = b.ins().stack_addr(types::I64, slot, 0);
-                        let lo = u64::from_le_bytes(data[0..8].try_into().unwrap());
-                        let hi = u64::from_le_bytes(data[8..16].try_into().unwrap());
-                        let v0 = b.ins().iconst(types::I64, lo as i64);
-                        let v1 = b.ins().iconst(types::I64, hi as i64);
-                        let z = b.ins().iconst(types::I64, 0);
-                        b.ins().store(MemFlags::trusted(), v0, dst, 0);
-                        b.ins().store(MemFlags::trusted(), v1, dst, 8);
-                        b.ins().store(MemFlags::trusted(), z, dst, 16);
-                        b.ins().store(MemFlags::trusted(), z, dst, 24);
-                    }
-                    Effect::VMovD { out, src } => {
-                        let v = resolve_atom(&mut b, &temps, src)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dst = b.ins().stack_addr(types::I64, slot, 0);
-                        let z = b.ins().iconst(types::I64, 0);
-                        b.ins().store(MemFlags::trusted(), v, dst, 0);
-                        b.ins().store(MemFlags::trusted(), z, dst, 8);
-                        b.ins().store(MemFlags::trusted(), z, dst, 16);
-                        b.ins().store(MemFlags::trusted(), z, dst, 24);
-                    }
-                    Effect::VExtractD { out, src } => {
-                        let sptr = get_vslot_addr(&mut b, &vtemps, src.id)?;
-                        let w = ty_width(out.ty)?;
-                        let raw = b.ins().load(types::I64, MemFlags::trusted(), sptr, 0);
-                        let v = if w < 64 {
-                            b.ins().band_imm(raw, width_mask(w) as i64)
-                        } else {
-                            raw
-                        };
-                        temps.insert(out.id, v);
-                    }
-                    Effect::VLoad {
-                        out,
-                        addr,
-                        alignment,
-                    } => {
-                        let a = resolve_atom(&mut b, &temps, addr)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dst = b.ins().stack_addr(types::I64, slot, 0);
-                        let sz = b.ins().iconst(types::I64, 16);
-                        let al = b.ins().iconst(types::I64, i64::from(*alignment));
-                        let pcv = b.ins().iconst(types::I64, pc as i64);
-                        b.ins().call(fn_vload, &[vm_ptr, a, dst, sz, al, pcv]);
-                    }
-                    Effect::VLoad256 {
-                        out,
-                        addr,
-                        alignment,
-                    } => {
-                        let a = resolve_atom(&mut b, &temps, addr)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dst = b.ins().stack_addr(types::I64, slot, 0);
-                        let sz = b.ins().iconst(types::I64, 32);
-                        let al = b.ins().iconst(types::I64, i64::from(*alignment));
-                        let pcv = b.ins().iconst(types::I64, pc as i64);
-                        b.ins().call(fn_vload, &[vm_ptr, a, dst, sz, al, pcv]);
-                    }
-                    Effect::VLoadD { out, addr } | Effect::VLoadQ { out, addr } => {
-                        let n = if matches!(eff, Effect::VLoadD { .. }) {
-                            4
-                        } else {
-                            8
-                        };
-                        let a = resolve_atom(&mut b, &temps, addr)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dst = b.ins().stack_addr(types::I64, slot, 0);
-                        let sz = b.ins().iconst(types::I64, n);
-                        let al = b.ins().iconst(types::I64, 1);
-                        let pcv = b.ins().iconst(types::I64, pc as i64);
-                        b.ins().call(fn_vload, &[vm_ptr, a, dst, sz, al, pcv]);
-                    }
-                    Effect::VStore {
-                        addr,
-                        src,
-                        alignment,
-                    } => {
-                        let a = resolve_atom(&mut b, &temps, addr)?;
-                        let sptr = get_vslot_addr(&mut b, &vtemps, src.id)?;
-                        let sz = b.ins().iconst(types::I64, 16);
-                        let al = b.ins().iconst(types::I64, i64::from(*alignment));
-                        let pcv = b.ins().iconst(types::I64, pc as i64);
-                        b.ins().call(fn_vstore, &[vm_ptr, a, sptr, sz, al, pcv]);
-                    }
-                    Effect::VStore256 {
-                        addr,
-                        src,
-                        alignment,
-                    } => {
-                        let a = resolve_atom(&mut b, &temps, addr)?;
-                        let sptr = get_vslot_addr(&mut b, &vtemps, src.id)?;
-                        let sz = b.ins().iconst(types::I64, 32);
-                        let al = b.ins().iconst(types::I64, i64::from(*alignment));
-                        let pcv = b.ins().iconst(types::I64, pc as i64);
-                        b.ins().call(fn_vstore, &[vm_ptr, a, sptr, sz, al, pcv]);
-                    }
-                    Effect::VStoreD { addr, src } | Effect::VStoreQ { addr, src } => {
-                        let n = if matches!(eff, Effect::VStoreD { .. }) {
-                            4
-                        } else {
-                            8
-                        };
-                        let a = resolve_atom(&mut b, &temps, addr)?;
-                        let sptr = get_vslot_addr(&mut b, &vtemps, src.id)?;
-                        let sz = b.ins().iconst(types::I64, n);
-                        let al = b.ins().iconst(types::I64, 1);
-                        let pcv = b.ins().iconst(types::I64, pc as i64);
-                        b.ins().call(fn_vstore, &[vm_ptr, a, sptr, sz, al, pcv]);
-                    }
-                    Effect::VIntBin {
-                        out,
-                        iop,
-                        elem_bits,
-                        width,
-                        lhs,
-                        rhs,
-                    } => {
-                        let lp = get_vslot_addr(&mut b, &vtemps, lhs.id)?;
-                        let rp = get_vslot_addr(&mut b, &vtemps, rhs.id)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dp = b.ins().stack_addr(types::I64, slot, 0);
-                        let op_c = b.ins().iconst(types::I32, i64::from(iop_code(iop)?));
-                        let eb_c = b.ins().iconst(types::I32, i64::from(*elem_bits));
-                        let w_c = b.ins().iconst(types::I32, i64::from(*width));
-                        b.ins().call(fn_vint_bin, &[dp, lp, rp, op_c, eb_c, w_c]);
-                    }
-                    Effect::VXor { out, lhs, rhs }
-                    | Effect::VAnd { out, lhs, rhs }
-                    | Effect::VOr { out, lhs, rhs }
-                    | Effect::VPandN { out, lhs, rhs }
-                    | Effect::VPaddD { out, lhs, rhs }
-                    | Effect::VPcmpeqB { out, lhs, rhs } => {
-                        let (iop, eb) = match eff {
-                            Effect::VXor { .. } => ("xor", 64),
-                            Effect::VAnd { .. } => ("and", 64),
-                            Effect::VOr { .. } => ("or", 64),
-                            Effect::VPandN { .. } => ("andn", 64),
-                            Effect::VPaddD { .. } => ("add", 32),
-                            _ => ("cmpeq", 8),
-                        };
-                        let lp = get_vslot_addr(&mut b, &vtemps, lhs.id)?;
-                        let rp = get_vslot_addr(&mut b, &vtemps, rhs.id)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dp = b.ins().stack_addr(types::I64, slot, 0);
-                        let op_c = b.ins().iconst(types::I32, i64::from(iop_code(iop)?));
-                        let eb_c = b.ins().iconst(types::I32, eb);
-                        let w_c = b.ins().iconst(types::I32, 128);
-                        b.ins().call(fn_vint_bin, &[dp, lp, rp, op_c, eb_c, w_c]);
-                    }
-                    Effect::VIntShift {
-                        out,
-                        sop,
-                        elem_bits,
-                        width,
-                        src,
-                        count,
-                    } => {
-                        let sp = get_vslot_addr(&mut b, &vtemps, src.id)?;
-                        let cnt = resolve_atom(&mut b, &temps, count)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dp = b.ins().stack_addr(types::I64, slot, 0);
-                        let sc = match sop.as_str() {
-                            "shl" => 0,
-                            "lshr" => 1,
-                            "ashr" => 2,
-                            _ => return Err(format!("unsupported v_int_shift {sop}")),
-                        };
-                        let sc_v = b.ins().iconst(types::I32, sc);
-                        let eb_c = b.ins().iconst(types::I32, i64::from(*elem_bits));
-                        let w_c = b.ins().iconst(types::I32, i64::from(*width));
-                        b.ins().call(fn_vint_shift, &[dp, sp, cnt, sc_v, eb_c, w_c]);
-                    }
-                    Effect::VFpBin {
-                        out,
-                        fop,
-                        elem_bits,
-                        width,
-                        lhs,
-                        rhs,
-                    } => {
-                        let lp = get_vslot_addr(&mut b, &vtemps, lhs.id)?;
-                        let rp = get_vslot_addr(&mut b, &vtemps, rhs.id)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dp = b.ins().stack_addr(types::I64, slot, 0);
-                        let fc = b.ins().iconst(types::I32, i64::from(fop_code(fop)?));
-                        let eb_c = b.ins().iconst(types::I32, i64::from(*elem_bits));
-                        let w_c = b.ins().iconst(types::I32, i64::from(*width));
-                        b.ins().call(fn_vfp_bin, &[dp, lp, rp, fc, eb_c, w_c]);
-                    }
-                    Effect::VF64Bin { out, fop, lhs, rhs } => {
-                        let lp = get_vslot_addr(&mut b, &vtemps, lhs.id)?;
-                        let rp = get_vslot_addr(&mut b, &vtemps, rhs.id)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dp = b.ins().stack_addr(types::I64, slot, 0);
-                        let fc = b.ins().iconst(types::I32, i64::from(fop_code(fop)?));
-                        let eb_c = b.ins().iconst(types::I32, 64);
-                        let w_c = b.ins().iconst(types::I32, 64);
-                        b.ins().call(fn_vfp_bin, &[dp, lp, rp, fc, eb_c, w_c]);
-                    }
-                    Effect::VF32Bin { out, fop, lhs, rhs } => {
-                        let lp = get_vslot_addr(&mut b, &vtemps, lhs.id)?;
-                        let rp = get_vslot_addr(&mut b, &vtemps, rhs.id)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dp = b.ins().stack_addr(types::I64, slot, 0);
-                        let fc = b.ins().iconst(types::I32, i64::from(fop_code(fop)?));
-                        let eb_c = b.ins().iconst(types::I32, 32);
-                        let w_c = b.ins().iconst(types::I32, 32);
-                        b.ins().call(fn_vfp_bin, &[dp, lp, rp, fc, eb_c, w_c]);
-                    }
-                    Effect::VAddPD { out, lhs, rhs }
-                    | Effect::VMulPD { out, lhs, rhs }
-                    | Effect::VSubPD { out, lhs, rhs } => {
-                        let fop = match eff {
-                            Effect::VAddPD { .. } => "add",
-                            Effect::VMulPD { .. } => "mul",
-                            _ => "sub",
-                        };
-                        let lp = get_vslot_addr(&mut b, &vtemps, lhs.id)?;
-                        let rp = get_vslot_addr(&mut b, &vtemps, rhs.id)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dp = b.ins().stack_addr(types::I64, slot, 0);
-                        let fc = b.ins().iconst(types::I32, i64::from(fop_code(fop)?));
-                        let eb_c = b.ins().iconst(types::I32, 64);
-                        let w_c = b.ins().iconst(types::I32, 128);
-                        b.ins().call(fn_vfp_bin, &[dp, lp, rp, fc, eb_c, w_c]);
-                    }
-                    Effect::VFma {
-                        out,
-                        fma_op,
-                        elem_bits,
-                        width,
-                        a,
-                        b: vb,
-                        c: vc,
-                    } => {
-                        let ap = get_vslot_addr(&mut b, &vtemps, a.id)?;
-                        let bp = get_vslot_addr(&mut b, &vtemps, vb.id)?;
-                        let cp = get_vslot_addr(&mut b, &vtemps, vc.id)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dp = b.ins().stack_addr(types::I64, slot, 0);
-                        let fc = match fma_op.as_str() {
-                            "fmadd" => 0,
-                            "fmsub" => 1,
-                            "fnmadd" => 2,
-                            "fnmsub" => 3,
-                            _ => return Err(format!("unsupported v_fma {fma_op}")),
-                        };
-                        let fc_v = b.ins().iconst(types::I32, fc);
-                        let eb_c = b.ins().iconst(types::I32, i64::from(*elem_bits));
-                        let w_c = b.ins().iconst(types::I32, i64::from(*width));
-                        b.ins().call(fn_vfma, &[dp, ap, bp, cp, fc_v, eb_c, w_c]);
-                    }
-                    Effect::VShuffle {
-                        out,
-                        kind,
-                        width,
-                        lhs,
-                        rhs,
-                        imm8,
-                    } => {
-                        let lp = get_vslot_addr(&mut b, &vtemps, lhs.id)?;
-                        let rp = get_vslot_addr(&mut b, &vtemps, rhs.id)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dp = b.ins().stack_addr(types::I64, slot, 0);
-                        let kc = match kind.as_str() {
-                            "pshufd" => 0,
-                            "pshufb" => 1,
-                            "broadcast_32" => 2,
-                            "broadcast_64" => 3,
-                            "perm2i128" => 4,
-                            _ => return Err(format!("unsupported v_shuffle {kind}")),
-                        };
-                        let k_v = b.ins().iconst(types::I32, kc);
-                        let w_c = b.ins().iconst(types::I32, i64::from(*width));
-                        let im_c = b.ins().iconst(types::I32, i64::from(*imm8));
-                        b.ins().call(fn_vshuffle, &[dp, lp, rp, k_v, w_c, im_c]);
-                    }
-                    Effect::VF64Cmp {
-                        zf,
-                        pf,
-                        cf,
-                        lhs,
-                        rhs,
-                    }
-                    | Effect::VF32Cmp {
-                        zf,
-                        pf,
-                        cf,
-                        lhs,
-                        rhs,
-                    } => {
-                        let lp = get_vslot_addr(&mut b, &vtemps, lhs.id)?;
-                        let rp = get_vslot_addr(&mut b, &vtemps, rhs.id)?;
-                        let fref = if matches!(eff, Effect::VF64Cmp { .. }) {
-                            fn_vf64_cmp
-                        } else {
-                            fn_vf32_cmp
-                        };
-                        let call = b.ins().call(fref, &[lp, rp]);
-                        let bits = b.inst_results(call)[0];
-                        let zf_v = b.ins().band_imm(bits, 1);
-                        let pf_s = b.ins().ushr_imm(bits, 1);
-                        let pf_v = b.ins().band_imm(pf_s, 1);
-                        let cf_s = b.ins().ushr_imm(bits, 2);
-                        let cf_v = b.ins().band_imm(cf_s, 1);
-                        temps.insert(zf.id, zf_v);
-                        temps.insert(pf.id, pf_v);
-                        temps.insert(cf.id, cf_v);
-                    }
-                    Effect::VMovSD { out, dst, src } => {
-                        let dp_in = get_vslot_addr(&mut b, &vtemps, dst.id)?;
-                        let sp_in = get_vslot_addr(&mut b, &vtemps, src.id)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dp = b.ins().stack_addr(types::I64, slot, 0);
-                        copy32(&mut b, dp, dp_in);
-                        let lo = b.ins().load(types::I64, MemFlags::trusted(), sp_in, 0);
-                        b.ins().store(MemFlags::trusted(), lo, dp, 0);
-                    }
-                    Effect::VMovSS { out, dst, src } => {
-                        let dp_in = get_vslot_addr(&mut b, &vtemps, dst.id)?;
-                        let sp_in = get_vslot_addr(&mut b, &vtemps, src.id)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dp = b.ins().stack_addr(types::I64, slot, 0);
-                        copy32(&mut b, dp, dp_in);
-                        let lo = b.ins().load(types::I32, MemFlags::trusted(), sp_in, 0);
-                        b.ins().store(MemFlags::trusted(), lo, dp, 0);
-                    }
-                    Effect::VF64FromInt { out, dst, src } => {
-                        let dp_in = get_vslot_addr(&mut b, &vtemps, dst.id)?;
-                        let sv = resolve_atom(&mut b, &temps, src)?;
-                        let sw = ty_width(src.ty())?;
-                        let fval = if sw == 32 {
-                            let s32 = b.ins().ireduce(types::I32, sv);
-                            b.ins().fcvt_from_sint(types::F64, s32)
-                        } else {
-                            b.ins().fcvt_from_sint(types::F64, sv)
-                        };
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dp = b.ins().stack_addr(types::I64, slot, 0);
-                        copy32(&mut b, dp, dp_in);
-                        b.ins().store(MemFlags::trusted(), fval, dp, 0);
-                    }
-                    Effect::VF64ToInt { out, src, .. } => {
-                        let sp_in = get_vslot_addr(&mut b, &vtemps, src.id)?;
-                        let fv = b.ins().load(types::F64, MemFlags::trusted(), sp_in, 0);
-                        let dw = ty_width(out.ty)?;
-                        let iv = if dw == 32 {
-                            let i32v = b.ins().fcvt_to_sint_sat(types::I32, fv);
-                            b.ins().uextend(types::I64, i32v)
-                        } else {
-                            b.ins().fcvt_to_sint_sat(types::I64, fv)
-                        };
-                        temps.insert(out.id, iv);
-                    }
-                    Effect::VUnpackLo8 { out, lhs, rhs }
-                    | Effect::VUnpackLo16 { out, lhs, rhs }
-                    | Effect::VUnpackLo32 { out, lhs, rhs }
-                    | Effect::VUnpackLo64 { out, lhs, rhs }
-                    | Effect::VPminUB { out, lhs, rhs }
-                    | Effect::VPminSW { out, lhs, rhs }
-                    | Effect::VMulUDQ { out, lhs, rhs }
-                    | Effect::VCmpGt32 { out, lhs, rhs } => {
-                        let kind = match eff {
-                            Effect::VUnpackLo8 { .. } => 0,
-                            Effect::VUnpackLo16 { .. } => 1,
-                            Effect::VUnpackLo32 { .. } => 2,
-                            Effect::VUnpackLo64 { .. } => 3,
-                            Effect::VPminUB { .. } => 4,
-                            Effect::VPminSW { .. } => 5,
-                            Effect::VMulUDQ { .. } => 8,
-                            _ => 9,
-                        };
-                        let lp = get_vslot_addr(&mut b, &vtemps, lhs.id)?;
-                        let rp = get_vslot_addr(&mut b, &vtemps, rhs.id)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dp = b.ins().stack_addr(types::I64, slot, 0);
-                        let kc = b.ins().iconst(types::I32, kind);
-                        let ic = b.ins().iconst(types::I32, 0);
-                        b.ins().call(fn_vlegacy, &[dp, lp, rp, kc, ic]);
-                    }
-                    Effect::VShuffleLo16 { out, src, imm8 }
-                    | Effect::VShuffle32 { out, src, imm8 } => {
-                        let kind = if matches!(eff, Effect::VShuffleLo16 { .. }) {
-                            6
-                        } else {
-                            7
-                        };
-                        let sp = get_vslot_addr(&mut b, &vtemps, src.id)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dp = b.ins().stack_addr(types::I64, slot, 0);
-                        let kc = b.ins().iconst(types::I32, kind);
-                        let ic = b.ins().iconst(types::I32, i64::from(*imm8));
-                        b.ins().call(fn_vlegacy, &[dp, sp, sp, kc, ic]);
-                    }
-                    Effect::VPsllDImm { out, src, imm8 }
-                    | Effect::VPsraDImm { out, src, imm8 }
-                    | Effect::VPsrlDImm { out, src, imm8 } => {
-                        let sc = match eff {
-                            Effect::VPsllDImm { .. } => 0,
-                            Effect::VPsrlDImm { .. } => 1,
-                            _ => 2,
-                        };
-                        let sp = get_vslot_addr(&mut b, &vtemps, src.id)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dp = b.ins().stack_addr(types::I64, slot, 0);
-                        let cnt = b.ins().iconst(types::I64, i64::from(*imm8));
-                        let sc_v = b.ins().iconst(types::I32, sc);
-                        let eb_c = b.ins().iconst(types::I32, 32);
-                        let w_c = b.ins().iconst(types::I32, 128);
-                        b.ins().call(fn_vint_shift, &[dp, sp, cnt, sc_v, eb_c, w_c]);
-                    }
-                    Effect::VF64CmpMask {
-                        out,
-                        dst,
-                        src,
-                        imm8,
-                    } => {
-                        let ap = get_vslot_addr(&mut b, &vtemps, dst.id)?;
-                        let bp = get_vslot_addr(&mut b, &vtemps, src.id)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dp = b.ins().stack_addr(types::I64, slot, 0);
-                        let kc = b.ins().iconst(types::I32, 10);
-                        let ic = b.ins().iconst(types::I32, i64::from(*imm8));
-                        b.ins().call(fn_vlegacy, &[dp, ap, bp, kc, ic]);
-                    }
-                    Effect::VF64Sqrt { out, dst, src }
-                    | Effect::VF32Sqrt { out, dst, src }
-                    | Effect::VF64ToF32 { out, dst, src }
-                    | Effect::VF32ToF64 { out, dst, src } => {
-                        let kind = match eff {
-                            Effect::VF64Sqrt { .. } => 11,
-                            Effect::VF32Sqrt { .. } => 12,
-                            Effect::VF64ToF32 { .. } => 13,
-                            _ => 14,
-                        };
-                        let ap = get_vslot_addr(&mut b, &vtemps, dst.id)?;
-                        let bp = get_vslot_addr(&mut b, &vtemps, src.id)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dp = b.ins().stack_addr(types::I64, slot, 0);
-                        let kc = b.ins().iconst(types::I32, kind);
-                        let ic = b.ins().iconst(types::I32, 0);
-                        b.ins().call(fn_vlegacy, &[dp, ap, bp, kc, ic]);
-                    }
-                    Effect::VF64Round {
-                        out,
-                        dst,
-                        src,
-                        mode,
-                    } => {
-                        let ap = get_vslot_addr(&mut b, &vtemps, dst.id)?;
-                        let bp = get_vslot_addr(&mut b, &vtemps, src.id)?;
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dp = b.ins().stack_addr(types::I64, slot, 0);
-                        let kc = b.ins().iconst(types::I32, 15);
-                        let ic = b.ins().iconst(types::I32, i64::from(*mode));
-                        b.ins().call(fn_vlegacy, &[dp, ap, bp, kc, ic]);
-                    }
-                    Effect::VF32FromInt { out, dst, src } => {
-                        let ap = get_vslot_addr(&mut b, &vtemps, dst.id)?;
-                        let sv = resolve_atom(&mut b, &temps, src)?;
-                        let sw = ty_width(src.ty())?;
-                        let sval = if sw == 32 {
-                            let s32 = b.ins().ireduce(types::I32, sv);
-                            b.ins().sextend(types::I64, s32)
-                        } else {
-                            sv
-                        };
-                        let f32v = b.ins().fcvt_from_sint(types::F32, sval);
-                        let slot = alloc_vslot(&mut b, &mut vtemps, out.id);
-                        let dp = b.ins().stack_addr(types::I64, slot, 0);
-                        copy32(&mut b, dp, ap);
-                        b.ins().store(MemFlags::trusted(), f32v, dp, 0);
-                    }
-                    Effect::VPextrW { out, src, imm8 } => {
-                        let sp = get_vslot_addr(&mut b, &vtemps, src.id)?;
-                        let kc = b.ins().iconst(types::I32, 0);
-                        let ic = b.ins().iconst(types::I32, i64::from(*imm8));
-                        let call = b.ins().call(fn_vscalar, &[sp, kc, ic]);
-                        temps.insert(out.id, b.inst_results(call)[0]);
-                    }
-                    Effect::VPmovmskb { out, src } => {
-                        let sp = get_vslot_addr(&mut b, &vtemps, src.id)?;
-                        let kc = b.ins().iconst(types::I32, 1);
-                        let ic = b.ins().iconst(types::I32, 0);
-                        let call = b.ins().call(fn_vscalar, &[sp, kc, ic]);
-                        temps.insert(out.id, b.inst_results(call)[0]);
-                    }
-                    Effect::VF32ToInt { out, src, trunc } => {
-                        let sp = get_vslot_addr(&mut b, &vtemps, src.id)?;
-                        let w = ty_width(out.ty)?;
-                        let flags = i64::from(*trunc) | if w == 64 { 2 } else { 0 };
-                        let kc = b.ins().iconst(types::I32, 2);
-                        let ic = b.ins().iconst(types::I32, flags);
-                        let call = b.ins().call(fn_vscalar, &[sp, kc, ic]);
-                        temps.insert(out.id, b.inst_results(call)[0]);
-                    }
-                    other => {
-                        return Err(format!(
-                            "Cranelift backend does not yet lower effect {:?} at pc=0x{pc:x}",
-                            std::mem::discriminant(other)
-                        ));
-                    }
-                }
+                lower_blocks_into_func(
+                    &mut b,
+                    &mut module,
+                    &mut alloc_msg,
+                    &region_blocks,
+                    &local_block_map,
+                    &all_known_keys,
+                    &reg_map,
+                    vm_ptr,
+                    scratch_slot,
+                    &rt_refs,
+                    LoweringMode::Modular { out_next_pc_ptr },
+                )?;
+
+                b.seal_all_blocks();
+                b.finalize();
             }
-
-            // Lower block terminator.
-            match &ir_blk.terminator {
-                Terminator::Goto { target } => {
-                    let dst = *block_map
-                        .get(target)
-                        .ok_or_else(|| format!("missing goto target {target:?}"))?;
-                    b.ins().jump(dst, &[]);
-                }
-                Terminator::Branch { cond, yes, no } => {
-                    let c = resolve_atom(&mut b, &temps, cond)?;
-                    let cz = b.ins().icmp_imm(IntCC::NotEqual, c, 0);
-                    let yb = *block_map
-                        .get(yes)
-                        .ok_or_else(|| format!("missing branch yes {yes:?}"))?;
-                    let nb = *block_map
-                        .get(no)
-                        .ok_or_else(|| format!("missing branch no {no:?}"))?;
-                    b.ins().brif(cz, yb, &[], nb, &[]);
-                }
-                Terminator::Call {
-                    target,
-                    return_pc,
-                    stack_reg,
-                } => {
-                    let idx = *reg_map
-                        .get(stack_reg)
-                        .ok_or_else(|| format!("undeclared stack reg {stack_reg}"))?;
-                    let ridx = b.ins().iconst(types::I64, idx as i64);
-                    let rpc = b.ins().iconst(types::I64, *return_pc as i64);
-                    let pcv = b.ins().iconst(types::I64, pc as i64);
-                    b.ins().call(fn_push64, &[vm_ptr, ridx, rpc, pcv]);
-                    let dst = *block_map
-                        .get(target)
-                        .ok_or_else(|| format!("missing call target {target:?}"))?;
-                    b.ins().jump(dst, &[]);
-                }
-                Terminator::Ret {
-                    target,
-                    expected,
-                    stack_reg,
-                } => {
-                    let idx = *reg_map
-                        .get(stack_reg)
-                        .ok_or_else(|| format!("undeclared stack reg {stack_reg}"))?;
-                    let ridx = b.ins().iconst(types::I64, idx as i64);
-                    let pcv = b.ins().iconst(types::I64, pc as i64);
-                    let call = b.ins().call(fn_pop64, &[vm_ptr, ridx, pcv]);
-                    let popped = b.inst_results(call)[0];
-                    let ok = b.ins().icmp_imm(IntCC::Equal, popped, *expected as i64);
-                    let dst = *block_map
-                        .get(target)
-                        .ok_or_else(|| format!("missing ret target {target:?}"))?;
-                    let bad_blk = b.create_block();
-                    b.ins().brif(ok, dst, &[], bad_blk, &[]);
-                    b.switch_to_block(bad_blk);
-                    emit_fault(&mut b, 125, pc);
-                    let c125 = b.ins().iconst(types::I64, 125);
-                    b.ins().return_(&[c125]);
-                }
-                Terminator::DynamicCall {
-                    target,
-                    continuation,
-                    stack_reg,
-                } => {
-                    let idx = *reg_map
-                        .get(stack_reg)
-                        .ok_or_else(|| format!("undeclared stack reg {stack_reg}"))?;
-                    let ridx = b.ins().iconst(types::I64, idx as i64);
-                    let cpc = b.ins().iconst(types::I64, continuation.pc as i64);
-                    let pcv = b.ins().iconst(types::I64, pc as i64);
-                    b.ins().call(fn_push64, &[vm_ptr, ridx, cpc, pcv]);
-                    let sp_off = VM_REGS_OFF + (idx as i32) * 16;
-                    let cur_sp = b
-                        .ins()
-                        .load(types::I64, MemFlags::trusted(), vm_ptr, sp_off);
-                    b.ins().call(fn_shadow_push, &[vm_ptr, cpc, cur_sp, pcv]);
-                    let dst = *block_map
-                        .get(target)
-                        .ok_or_else(|| format!("missing dynamic call target {target:?}"))?;
-                    b.ins().jump(dst, &[]);
-                }
-                Terminator::DynamicRet { allowed, stack_reg } => {
-                    let idx = *reg_map
-                        .get(stack_reg)
-                        .ok_or_else(|| format!("undeclared stack reg {stack_reg}"))?;
-                    let sp_off = VM_REGS_OFF + (idx as i32) * 16;
-                    let cur_sp = b
-                        .ins()
-                        .load(types::I64, MemFlags::trusted(), vm_ptr, sp_off);
-                    let pcv = b.ins().iconst(types::I64, pc as i64);
-                    let sc = b.ins().call(fn_shadow_pop, &[vm_ptr, cur_sp, pcv]);
-                    let expected_pc = b.inst_results(sc)[0];
-                    let ridx = b.ins().iconst(types::I64, idx as i64);
-                    let popc = b.ins().call(fn_pop64, &[vm_ptr, ridx, pcv]);
-                    let popped_pc = b.inst_results(popc)[0];
-                    let same = b.ins().icmp(IntCC::Equal, expected_pc, popped_pc);
-                    let dispatch_blk = b.create_block();
-                    let bad_blk = b.create_block();
-                    b.ins().brif(same, dispatch_blk, &[], bad_blk, &[]);
-                    b.switch_to_block(bad_blk);
-                    emit_fault(&mut b, 125, pc);
-                    let c125 = b.ins().iconst(types::I64, 125);
-                    b.ins().return_(&[c125]);
-                    b.switch_to_block(dispatch_blk);
-                    let _ = allowed;
-                    b.ins().jump(
-                        shared_dispatch_blk,
-                        &[BlockArg::Value(popped_pc), BlockArg::Value(pcv)],
-                    );
-                }
-                Terminator::IndirectCall {
-                    target,
-                    continuation,
-                    stack_reg,
-                    allowed,
-                } => {
-                    let tpc = resolve_atom(&mut b, &temps, target)?;
-                    let idx = *reg_map
-                        .get(stack_reg)
-                        .ok_or_else(|| format!("undeclared stack reg {stack_reg}"))?;
-                    let ridx = b.ins().iconst(types::I64, idx as i64);
-                    let cpc = b.ins().iconst(types::I64, continuation.pc as i64);
-                    let pcv = b.ins().iconst(types::I64, pc as i64);
-                    b.ins().call(fn_push64, &[vm_ptr, ridx, cpc, pcv]);
-                    let sp_off = VM_REGS_OFF + (idx as i32) * 16;
-                    let cur_sp = b
-                        .ins()
-                        .load(types::I64, MemFlags::trusted(), vm_ptr, sp_off);
-                    b.ins().call(fn_shadow_push, &[vm_ptr, cpc, cur_sp, pcv]);
-                    let pcv_d = b.ins().iconst(types::I64, pc as i64);
-                    if allowed.is_empty() {
-                        b.ins().jump(
-                            shared_dispatch_blk,
-                            &[BlockArg::Value(tpc), BlockArg::Value(pcv_d)],
-                        );
-                    } else {
-                        let mut targets: Vec<(u64, ClBlock)> = allowed
-                            .iter()
-                            .filter_map(|k| block_map.get(k).map(|&cb| (k.pc, cb)))
-                            .collect();
-                        targets.sort_by_key(|(p, _)| *p);
-                        targets.dedup_by_key(|(p, _)| *p);
-                        emit_pc_bsearch(&mut b, tpc, &targets, pcv_d, fn_fault);
-                    }
-                }
-                Terminator::IndirectJump { target, allowed } => {
-                    let tpc = resolve_atom(&mut b, &temps, target)?;
-                    let pcv_d = b.ins().iconst(types::I64, pc as i64);
-                    if allowed.is_empty() {
-                        b.ins().jump(
-                            shared_dispatch_blk,
-                            &[BlockArg::Value(tpc), BlockArg::Value(pcv_d)],
-                        );
-                    } else {
-                        let mut targets: Vec<(u64, ClBlock)> = allowed
-                            .iter()
-                            .filter_map(|k| block_map.get(k).map(|&cb| (k.pc, cb)))
-                            .collect();
-                        targets.sort_by_key(|(p, _)| *p);
-                        targets.dedup_by_key(|(p, _)| *p);
-                        emit_pc_bsearch(&mut b, tpc, &targets, pcv_d, fn_fault);
-                    }
-                }
-                Terminator::Syscall {
-                    service,
-                    args,
-                    result_reg,
-                    next,
-                    set_regs,
-                    undef_regs,
-                    undef_flags,
-                } => {
-                    let sid = syscall_id(service)
-                        .ok_or_else(|| format!("unsupported Cranelift syscall {service}"))?;
-                    let mut call_args = Vec::with_capacity(9);
-                    call_args.push(vm_ptr);
-                    call_args.push(b.ins().iconst(types::I64, sid as i64));
-                    for i in 0..6 {
-                        if let Some(a) = args.get(i) {
-                            call_args.push(resolve_atom(&mut b, &temps, a)?);
-                        } else {
-                            call_args.push(b.ins().iconst(types::I64, 0));
-                        }
-                    }
-                    call_args.push(b.ins().iconst(types::I64, pc as i64));
-                    let call = b.ins().call(fn_syscall, &call_args);
-                    let rv = b.inst_results(call)[0];
-                    let ridx = *reg_map
-                        .get(result_reg)
-                        .ok_or_else(|| format!("undeclared result reg {result_reg}"))?;
-                    let roff = VM_REGS_OFF + (ridx as i32) * 16;
-                    b.ins().store(MemFlags::trusted(), rv, vm_ptr, roff);
-                    let all1 = b.ins().iconst(types::I64, -1i64);
-                    b.ins().store(MemFlags::trusted(), all1, vm_ptr, roff + 8);
-                    for (rname, atom) in set_regs {
-                        let sidx = *reg_map
-                            .get(rname)
-                            .ok_or_else(|| format!("undeclared set_reg {rname}"))?;
-                        let sv = resolve_atom(&mut b, &temps, atom)?;
-                        let soff = VM_REGS_OFF + (sidx as i32) * 16;
-                        b.ins().store(MemFlags::trusted(), sv, vm_ptr, soff);
-                        b.ins().store(MemFlags::trusted(), all1, vm_ptr, soff + 8);
-                    }
-                    let zero = b.ins().iconst(types::I64, 0);
-                    for rname in undef_regs {
-                        if let Some(&uidx) = reg_map.get(rname) {
-                            let uoff = VM_REGS_OFF + (uidx as i32) * 16;
-                            b.ins().store(MemFlags::trusted(), zero, vm_ptr, uoff + 8);
-                        }
-                    }
-                    let z8 = b.ins().iconst(types::I8, 0);
-                    for fname in undef_flags {
-                        if let Some(fi) = flag_index(fname) {
-                            b.ins().store(
-                                MemFlags::trusted(),
-                                z8,
-                                vm_ptr,
-                                VM_FLAGS_OFF + (fi as i32) * 2 + 1,
-                            );
-                        }
-                    }
-                    let dst = *block_map
-                        .get(next)
-                        .ok_or_else(|| format!("missing syscall next {next:?}"))?;
-                    b.ins().jump(dst, &[]);
-                }
-                Terminator::Exit { status } => {
-                    let st = resolve_atom(&mut b, &temps, status)?;
-                    let masked = b.ins().band_imm(st, 0xff);
-                    b.ins().return_(&[masked]);
-                }
-                Terminator::GuestTrap => {
-                    emit_fault(&mut b, 125, pc);
-                    let c125 = b.ins().iconst(types::I64, 125);
-                    b.ins().return_(&[c125]);
-                }
-                Terminator::UnimplementedTrap {
-                    kind,
-                    pc: tpc,
-                    text,
-                } => {
-                    let msg = format!("{kind}: {text}");
-                    let did = alloc_msg(&mut module, &msg)?;
-                    let gv = module.declare_data_in_func(did, b.func);
-                    let mptr = b.ins().global_value(types::I64, gv);
-                    let c124 = b.ins().iconst(types::I64, 124);
-                    let pcv = b.ins().iconst(types::I64, *tpc as i64);
-                    b.ins().call(fn_fault, &[c124, pcv, mptr]);
-                    b.ins().return_(&[c124]);
-                }
-                Terminator::LinkCall { .. } | Terminator::LinkRet { .. } => {
-                    return Err("LinkCall/LinkRet not supported in x86-64 Cranelift backend".into());
-                }
-            }
+            module
+                .define_function(fid, &mut ctx)
+                .map_err(|e| format!("Cranelift define_function region_{}: {e}", region.id))?;
+            module.clear_context(&mut ctx);
         }
-        // Populate shared dispatch block: callback sentinel -> Win32/Linux stub bridge -> O(log N) PC bsearch.
-        b.switch_to_block(shared_dispatch_blk);
-        let disp_target = b.block_params(shared_dispatch_blk)[0];
-        let disp_fault_pc = b.block_params(shared_dispatch_blk)[1];
-        let is_cb_ret = b.ins().icmp_imm(IntCC::Equal, disp_target, 0x7FFF_FF00i64);
-        let cb_ret_blk = b.create_block();
-        let after_cb_blk = b.create_block();
-        b.ins().brif(is_cb_ret, cb_ret_blk, &[], after_cb_blk, &[]);
-        b.switch_to_block(cb_ret_blk);
-        let rax_off = VM_REGS_OFF + (rax_idx as i32) * 16;
-        let ret_val = b
-            .ins()
-            .load(types::I64, MemFlags::trusted(), vm_ptr, rax_off);
-        b.ins().return_(&[ret_val]);
 
-        b.switch_to_block(after_cb_blk);
-        let ge_w = b.ins().icmp_imm(
-            IntCC::UnsignedGreaterThanOrEqual,
-            disp_target,
-            0x7000_0000i64,
-        );
-        let lt_w = b
-            .ins()
-            .icmp_imm(IntCC::UnsignedLessThan, disp_target, 0x7010_0000i64);
-        let in_win_stub = b.ins().band(ge_w, lt_w);
-        let ge_l = b.ins().icmp_imm(
-            IntCC::UnsignedGreaterThanOrEqual,
-            disp_target,
-            0x7100_0000i64,
-        );
-        let lt_l = b
-            .ins()
-            .icmp_imm(IntCC::UnsignedLessThan, disp_target, 0x7110_0000i64);
-        let in_lin_stub = b.ins().band(ge_l, lt_l);
-        let is_stub = b.ins().bor(in_win_stub, in_lin_stub);
-        let stub_blk = b.create_block();
-        let bsearch_blk = b.create_block();
-        b.ins().brif(is_stub, stub_blk, &[], bsearch_blk, &[]);
+        // Emit flat sorted `.data.rel.ro` dispatch table: M entries of (u64 pc, fn_ptr region_fn).
+        let table_len = pc_to_region_fn.len();
+        let table_id = module
+            .declare_data(".Lchimera_pc_table", Linkage::Local, false, false)
+            .map_err(|e| format!("declare .Lchimera_pc_table: {e}"))?;
+        let mut dd = DataDescription::new();
+        dd.set_align(8);
+        let mut table_bytes = vec![0u8; table_len * 16];
+        for (i, &(pc, _)) in pc_to_region_fn.iter().enumerate() {
+            table_bytes[i * 16..i * 16 + 8].copy_from_slice(&pc.to_le_bytes());
+        }
+        dd.define(table_bytes.into_boxed_slice());
+        for (i, &(_, fid)) in pc_to_region_fn.iter().enumerate() {
+            let fref = module.declare_func_in_data(fid, &mut dd);
+            dd.write_function_addr((i * 16 + 8) as u32, fref);
+        }
+        module
+            .define_data(table_id, &dd)
+            .map_err(|e| format!("define .Lchimera_pc_table: {e}"))?;
 
-        b.switch_to_block(stub_blk);
-        let sc = b
-            .ins()
-            .call(fn_dispatch_stub, &[vm_ptr, disp_target, disp_fault_pc]);
-        let next_pc = b.inst_results(sc)[0];
-        b.ins().jump(
-            shared_dispatch_blk,
-            &[BlockArg::Value(next_pc), BlockArg::Value(disp_fault_pc)],
-        );
+        // Emit O(1)-size `chimera_guest_enter` trampoline with O(log M) binary search loop.
+        ctx.func.signature = main_sig;
+        {
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+            let entry_cl = b.create_block();
+            b.append_block_params_for_function_params(entry_cl);
 
-        b.switch_to_block(bsearch_blk);
-        emit_pc_bsearch(
-            &mut b,
-            disp_target,
-            &pc_dispatch_list,
-            disp_fault_pc,
-            fn_fault,
-        );
+            let fn_fault = module.declare_func_in_func(rt.fault, b.func);
+            let fn_dispatch_stub = module.declare_func_in_func(rt.dispatch_stub, b.func);
+            let table_gv = module.declare_data_in_func(table_id, b.func);
+            let region_sig_ref = b.import_signature(region_sig);
+            let next_pc_slot =
+                b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
 
-        b.seal_all_blocks();
-        b.finalize();
+            let loop_blk = b.create_block();
+            b.append_block_param(loop_blk, types::I64); // cur_pc
+            b.append_block_param(loop_blk, types::I64); // last_pc
+
+            b.switch_to_block(entry_cl);
+            let vm_ptr = b.block_params(entry_cl)[0];
+            let start_pc = b.block_params(entry_cl)[1];
+            let next_pc_ptr = b.ins().stack_addr(types::I64, next_pc_slot, 0);
+            let table_base = b.ins().global_value(types::I64, table_gv);
+            b.ins().jump(
+                loop_blk,
+                &[BlockArg::Value(start_pc), BlockArg::Value(start_pc)],
+            );
+
+            // loop_blk: check callback sentinel -> check stub range -> O(log M) binary search
+            b.switch_to_block(loop_blk);
+            let cur_pc = b.block_params(loop_blk)[0];
+            let last_pc = b.block_params(loop_blk)[1];
+
+            let is_cb_ret = b.ins().icmp_imm(IntCC::Equal, cur_pc, 0x7FFF_FF00i64);
+            let cb_ret_blk = b.create_block();
+            let after_cb_blk = b.create_block();
+            b.ins().brif(is_cb_ret, cb_ret_blk, &[], after_cb_blk, &[]);
+
+            b.switch_to_block(cb_ret_blk);
+            let rax_off = VM_REGS_OFF + (rax_idx as i32) * 16;
+            let ret_val = b
+                .ins()
+                .load(types::I64, MemFlags::trusted(), vm_ptr, rax_off);
+            b.ins().return_(&[ret_val]);
+
+            b.switch_to_block(after_cb_blk);
+            let ge_w = b
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, cur_pc, 0x7000_0000i64);
+            let lt_w = b
+                .ins()
+                .icmp_imm(IntCC::UnsignedLessThan, cur_pc, 0x7010_0000i64);
+            let in_win_stub = b.ins().band(ge_w, lt_w);
+            let ge_l = b
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, cur_pc, 0x7100_0000i64);
+            let lt_l = b
+                .ins()
+                .icmp_imm(IntCC::UnsignedLessThan, cur_pc, 0x7110_0000i64);
+            let in_lin_stub = b.ins().band(ge_l, lt_l);
+            let is_stub = b.ins().bor(in_win_stub, in_lin_stub);
+            let stub_blk = b.create_block();
+            let bsearch_init_blk = b.create_block();
+            b.ins().brif(is_stub, stub_blk, &[], bsearch_init_blk, &[]);
+
+            b.switch_to_block(stub_blk);
+            let sc = b.ins().call(fn_dispatch_stub, &[vm_ptr, cur_pc, last_pc]);
+            let stub_next = b.inst_results(sc)[0];
+            b.ins().jump(
+                loop_blk,
+                &[BlockArg::Value(stub_next), BlockArg::Value(last_pc)],
+            );
+
+            // Binary search loop over flat sorted `.Lchimera_pc_table`
+            let bsearch_hdr = b.create_block();
+            b.append_block_param(bsearch_hdr, types::I64); // lo
+            b.append_block_param(bsearch_hdr, types::I64); // hi
+            let bsearch_body = b.create_block();
+            let not_found_blk = b.create_block();
+            let found_blk = b.create_block();
+            let cmp_lt_blk = b.create_block();
+            let go_left_blk = b.create_block();
+            let go_right_blk = b.create_block();
+            let cont_blk = b.create_block();
+            let done_blk = b.create_block();
+
+            b.switch_to_block(bsearch_init_blk);
+            let z0 = b.ins().iconst(types::I64, 0);
+            let n_val = b.ins().iconst(types::I64, table_len as i64);
+            b.ins()
+                .jump(bsearch_hdr, &[BlockArg::Value(z0), BlockArg::Value(n_val)]);
+
+            b.switch_to_block(bsearch_hdr);
+            let lo = b.block_params(bsearch_hdr)[0];
+            let hi = b.block_params(bsearch_hdr)[1];
+            let empty = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, lo, hi);
+            b.ins().brif(empty, not_found_blk, &[], bsearch_body, &[]);
+
+            b.switch_to_block(not_found_blk);
+            let c125 = b.ins().iconst(types::I64, 125);
+            let null = b.ins().iconst(types::I64, 0);
+            b.ins().call(fn_fault, &[c125, last_pc, null]);
+            b.ins().return_(&[c125]);
+
+            b.switch_to_block(bsearch_body);
+            let diff = b.ins().isub(hi, lo);
+            let half = b.ins().ushr_imm(diff, 1);
+            let mid = b.ins().iadd(lo, half);
+            let byte_off = b.ins().ishl_imm(mid, 4);
+            let entry_ptr = b.ins().iadd(table_base, byte_off);
+            let mid_pc = b.ins().load(types::I64, MemFlags::trusted(), entry_ptr, 0);
+            let eq = b.ins().icmp(IntCC::Equal, cur_pc, mid_pc);
+            b.ins().brif(eq, found_blk, &[], cmp_lt_blk, &[]);
+
+            b.switch_to_block(cmp_lt_blk);
+            let lt = b.ins().icmp(IntCC::UnsignedLessThan, cur_pc, mid_pc);
+            b.ins().brif(lt, go_left_blk, &[], go_right_blk, &[]);
+
+            b.switch_to_block(go_left_blk);
+            b.ins()
+                .jump(bsearch_hdr, &[BlockArg::Value(lo), BlockArg::Value(mid)]);
+
+            b.switch_to_block(go_right_blk);
+            let mid_p1 = b.ins().iadd_imm(mid, 1);
+            b.ins()
+                .jump(bsearch_hdr, &[BlockArg::Value(mid_p1), BlockArg::Value(hi)]);
+
+            b.switch_to_block(found_blk);
+            let fn_ptr = b.ins().load(types::I64, MemFlags::trusted(), entry_ptr, 8);
+            let rcall =
+                b.ins()
+                    .call_indirect(region_sig_ref, fn_ptr, &[vm_ptr, cur_pc, next_pc_ptr]);
+            let rc = b.inst_results(rcall)[0];
+            let out_val = b
+                .ins()
+                .load(types::I64, MemFlags::trusted(), next_pc_ptr, 0);
+            let is_cont = b.ins().icmp_imm(IntCC::Equal, rc, 0);
+            b.ins().brif(is_cont, cont_blk, &[], done_blk, &[]);
+
+            b.switch_to_block(cont_blk);
+            b.ins().jump(
+                loop_blk,
+                &[BlockArg::Value(out_val), BlockArg::Value(cur_pc)],
+            );
+
+            b.switch_to_block(done_blk);
+            b.ins().return_(&[out_val]);
+
+            b.seal_all_blocks();
+            b.finalize();
+        }
+        module
+            .define_function(main_id, &mut ctx)
+            .map_err(|e| format!("Cranelift define_function chimera_guest_enter: {e}"))?;
+        module.clear_context(&mut ctx);
     }
-
-    module
-        .define_function(main_id, &mut ctx)
-        .map_err(|e| format!("Cranelift define_function failed: {e}"))?;
-    module.clear_context(&mut ctx);
 
     let product = module.finish();
     let object_bytes = product
@@ -2001,7 +779,1682 @@ pub fn compile_aarch64_object(
         runtime_c,
         target_triple: triple_str.to_string(),
         block_count: program.blocks.len(),
+        region_count,
+        region_hashes,
     })
+}
+
+struct RtFuncRefs {
+    fault: cranelift_codegen::ir::FuncRef,
+    load: cranelift_codegen::ir::FuncRef,
+    store: cranelift_codegen::ir::FuncRef,
+    vload: cranelift_codegen::ir::FuncRef,
+    vstore: cranelift_codegen::ir::FuncRef,
+    push64: cranelift_codegen::ir::FuncRef,
+    pop64: cranelift_codegen::ir::FuncRef,
+    shadow_push: cranelift_codegen::ir::FuncRef,
+    shadow_pop: cranelift_codegen::ir::FuncRef,
+    div: cranelift_codegen::ir::FuncRef,
+    pdep_pext: cranelift_codegen::ir::FuncRef,
+    cpuid: cranelift_codegen::ir::FuncRef,
+    xgetbv: cranelift_codegen::ir::FuncRef,
+    atomic_rmw: cranelift_codegen::ir::FuncRef,
+    cmpxchg: cranelift_codegen::ir::FuncRef,
+    cmpxchg128: cranelift_codegen::ir::FuncRef,
+    vint_bin: cranelift_codegen::ir::FuncRef,
+    vint_shift: cranelift_codegen::ir::FuncRef,
+    vfp_bin: cranelift_codegen::ir::FuncRef,
+    vfma: cranelift_codegen::ir::FuncRef,
+    vshuffle: cranelift_codegen::ir::FuncRef,
+    vf64_cmp: cranelift_codegen::ir::FuncRef,
+    vf32_cmp: cranelift_codegen::ir::FuncRef,
+    vlegacy: cranelift_codegen::ir::FuncRef,
+    vscalar: cranelift_codegen::ir::FuncRef,
+    syscall: cranelift_codegen::ir::FuncRef,
+    dispatch_stub: cranelift_codegen::ir::FuncRef,
+}
+
+fn import_rt_refs(
+    module: &mut ObjectModule,
+    rt: &RtFuncs,
+    func: &mut cranelift_codegen::ir::Function,
+) -> RtFuncRefs {
+    RtFuncRefs {
+        fault: module.declare_func_in_func(rt.fault, func),
+        load: module.declare_func_in_func(rt.load, func),
+        store: module.declare_func_in_func(rt.store, func),
+        vload: module.declare_func_in_func(rt.vload, func),
+        vstore: module.declare_func_in_func(rt.vstore, func),
+        push64: module.declare_func_in_func(rt.push64, func),
+        pop64: module.declare_func_in_func(rt.pop64, func),
+        shadow_push: module.declare_func_in_func(rt.shadow_push, func),
+        shadow_pop: module.declare_func_in_func(rt.shadow_pop, func),
+        div: module.declare_func_in_func(rt.div, func),
+        pdep_pext: module.declare_func_in_func(rt.pdep_pext, func),
+        cpuid: module.declare_func_in_func(rt.cpuid, func),
+        xgetbv: module.declare_func_in_func(rt.xgetbv, func),
+        atomic_rmw: module.declare_func_in_func(rt.atomic_rmw, func),
+        cmpxchg: module.declare_func_in_func(rt.cmpxchg, func),
+        cmpxchg128: module.declare_func_in_func(rt.cmpxchg128, func),
+        vint_bin: module.declare_func_in_func(rt.vint_bin, func),
+        vint_shift: module.declare_func_in_func(rt.vint_shift, func),
+        vfp_bin: module.declare_func_in_func(rt.vfp_bin, func),
+        vfma: module.declare_func_in_func(rt.vfma, func),
+        vshuffle: module.declare_func_in_func(rt.vshuffle, func),
+        vf64_cmp: module.declare_func_in_func(rt.vf64_cmp, func),
+        vf32_cmp: module.declare_func_in_func(rt.vf32_cmp, func),
+        vlegacy: module.declare_func_in_func(rt.vlegacy, func),
+        vscalar: module.declare_func_in_func(rt.vscalar, func),
+        syscall: module.declare_func_in_func(rt.syscall, func),
+        dispatch_stub: module.declare_func_in_func(rt.dispatch_stub, func),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LoweringMode {
+    Monolithic { shared_dispatch_blk: ClBlock },
+    Modular { out_next_pc_ptr: ClValue },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_blocks_into_func<F>(
+    b: &mut FunctionBuilder<'_>,
+    module: &mut ObjectModule,
+    alloc_msg: &mut F,
+    blocks: &[&chimera_ir::Block],
+    block_map: &BTreeMap<Key, ClBlock>,
+    all_known_keys: &HashSet<Key>,
+    reg_map: &HashMap<String, usize>,
+    vm_ptr: ClValue,
+    scratch_slot: StackSlot,
+    rt_refs: &RtFuncRefs,
+    mode: LoweringMode,
+) -> Result<(), String>
+where
+    F: FnMut(&mut ObjectModule, &str) -> Result<cranelift_module::DataId, String>,
+{
+    let fn_fault = rt_refs.fault;
+    let fn_load = rt_refs.load;
+    let fn_store = rt_refs.store;
+    let fn_vload = rt_refs.vload;
+    let fn_vstore = rt_refs.vstore;
+    let fn_push64 = rt_refs.push64;
+    let fn_pop64 = rt_refs.pop64;
+    let fn_shadow_push = rt_refs.shadow_push;
+    let fn_shadow_pop = rt_refs.shadow_pop;
+    let fn_div = rt_refs.div;
+    let fn_pdep_pext = rt_refs.pdep_pext;
+    let fn_cpuid = rt_refs.cpuid;
+    let fn_xgetbv = rt_refs.xgetbv;
+    let fn_atomic_rmw = rt_refs.atomic_rmw;
+    let fn_cmpxchg = rt_refs.cmpxchg;
+    let fn_cmpxchg128 = rt_refs.cmpxchg128;
+    let fn_vint_bin = rt_refs.vint_bin;
+    let fn_vint_shift = rt_refs.vint_shift;
+    let fn_vfp_bin = rt_refs.vfp_bin;
+    let fn_vfma = rt_refs.vfma;
+    let fn_vshuffle = rt_refs.vshuffle;
+    let fn_vf64_cmp = rt_refs.vf64_cmp;
+    let fn_vf32_cmp = rt_refs.vf32_cmp;
+    let fn_vlegacy = rt_refs.vlegacy;
+    let fn_vscalar = rt_refs.vscalar;
+    let fn_syscall = rt_refs.syscall;
+
+    let emit_fault = |b: &mut FunctionBuilder<'_>, code: i64, pc: u64| {
+        let c_val = b.ins().iconst(types::I64, code);
+        let p_val = b.ins().iconst(types::I64, pc as i64);
+        let null = b.ins().iconst(types::I64, 0);
+        b.ins().call(fn_fault, &[c_val, p_val, null]);
+    };
+
+    let emit_ret_continue =
+        |b: &mut FunctionBuilder<'_>, target_pc: ClValue, fault_pc: ClValue| match mode {
+            LoweringMode::Monolithic {
+                shared_dispatch_blk,
+            } => {
+                b.ins().jump(
+                    shared_dispatch_blk,
+                    &[BlockArg::Value(target_pc), BlockArg::Value(fault_pc)],
+                );
+            }
+            LoweringMode::Modular { out_next_pc_ptr } => {
+                b.ins()
+                    .store(MemFlags::trusted(), target_pc, out_next_pc_ptr, 0);
+                let c0 = b.ins().iconst(types::I64, 0);
+                b.ins().return_(&[c0]);
+            }
+        };
+
+    let emit_ret_exit = |b: &mut FunctionBuilder<'_>, status: ClValue| match mode {
+        LoweringMode::Monolithic { .. } => {
+            b.ins().return_(&[status]);
+        }
+        LoweringMode::Modular { out_next_pc_ptr } => {
+            b.ins()
+                .store(MemFlags::trusted(), status, out_next_pc_ptr, 0);
+            let c1 = b.ins().iconst(types::I64, 1);
+            b.ins().return_(&[c1]);
+        }
+    };
+
+    let emit_ret_fault = |b: &mut FunctionBuilder<'_>, code: i64| {
+        let cv = b.ins().iconst(types::I64, code);
+        match mode {
+            LoweringMode::Monolithic { .. } => {
+                b.ins().return_(&[cv]);
+            }
+            LoweringMode::Modular { out_next_pc_ptr } => {
+                b.ins().store(MemFlags::trusted(), cv, out_next_pc_ptr, 0);
+                let c2 = b.ins().iconst(types::I64, 2);
+                b.ins().return_(&[c2]);
+            }
+        }
+    };
+
+    let jump_or_region_exit =
+        |b: &mut FunctionBuilder<'_>, target: &Key, label: &str| -> Result<(), String> {
+            if let Some(&dst) = block_map.get(target) {
+                b.ins().jump(dst, &[]);
+                Ok(())
+            } else if all_known_keys.contains(target) {
+                match mode {
+                    LoweringMode::Monolithic { .. } => Err(format!("missing {label} {target:?}")),
+                    LoweringMode::Modular { out_next_pc_ptr } => {
+                        let nxt = b.ins().iconst(types::I64, target.pc as i64);
+                        b.ins().store(MemFlags::trusted(), nxt, out_next_pc_ptr, 0);
+                        let c0 = b.ins().iconst(types::I64, 0);
+                        b.ins().return_(&[c0]);
+                        Ok(())
+                    }
+                }
+            } else {
+                Err(format!("missing {label} {target:?}"))
+            }
+        };
+
+    let resolve_branch_target = |b: &mut FunctionBuilder<'_>,
+                                 target: &Key,
+                                 label: &str|
+     -> Result<(ClBlock, Option<(ClBlock, u64)>), String> {
+        if let Some(&dst) = block_map.get(target) {
+            Ok((dst, None))
+        } else if all_known_keys.contains(target) {
+            match mode {
+                LoweringMode::Monolithic { .. } => Err(format!("missing {label} {target:?}")),
+                LoweringMode::Modular { .. } => {
+                    let stub = b.create_block();
+                    Ok((stub, Some((stub, target.pc))))
+                }
+            }
+        } else {
+            Err(format!("missing {label} {target:?}"))
+        }
+    };
+    let fill_region_exit_stub = |b: &mut FunctionBuilder<'_>, pending: Option<(ClBlock, u64)>| {
+        if let (Some((stub, target_pc)), LoweringMode::Modular { out_next_pc_ptr }) =
+            (pending, mode)
+        {
+            b.switch_to_block(stub);
+            let nxt = b.ins().iconst(types::I64, target_pc as i64);
+            b.ins().store(MemFlags::trusted(), nxt, out_next_pc_ptr, 0);
+            let c0 = b.ins().iconst(types::I64, 0);
+            b.ins().return_(&[c0]);
+        }
+    };
+
+    let modular_out_ptr = match mode {
+        LoweringMode::Monolithic { .. } => None,
+        LoweringMode::Modular { out_next_pc_ptr } => Some(out_next_pc_ptr),
+    };
+
+    for &ir_blk in blocks {
+        let clb = block_map[&ir_blk.key];
+        b.switch_to_block(clb);
+        let pc = ir_blk.key.pc;
+        let mut temps: HashMap<u16, ClValue> = HashMap::new();
+        let mut vtemps: HashMap<u16, StackSlot> = HashMap::new();
+
+        let resolve_atom = |b: &mut FunctionBuilder<'_>,
+                            temps: &HashMap<u16, ClValue>,
+                            a: &Atom|
+         -> Result<ClValue, String> {
+            match a {
+                Atom::Const {
+                    value: ConstValue::Int(n),
+                    ty,
+                } => {
+                    let w = ty_width(*ty)?;
+                    Ok(b.ins().iconst(types::I64, (*n & width_mask(w)) as i64))
+                }
+                Atom::Const {
+                    value: ConstValue::Bool(v),
+                    ..
+                } => Ok(b.ins().iconst(types::I64, i64::from(*v))),
+                Atom::Value { id, .. } => temps
+                    .get(id)
+                    .copied()
+                    .ok_or_else(|| format!("undefined SSA value {id} in block 0x{pc:x}")),
+            }
+        };
+
+        let alloc_vslot = |b: &mut FunctionBuilder<'_>,
+                           vtemps: &mut HashMap<u16, StackSlot>,
+                           vid: u16|
+         -> StackSlot {
+            let slot =
+                b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 32, 4));
+            vtemps.insert(vid, slot);
+            slot
+        };
+
+        let get_vslot_addr = |b: &mut FunctionBuilder<'_>,
+                              vtemps: &HashMap<u16, StackSlot>,
+                              vid: u16|
+         -> Result<ClValue, String> {
+            let slot = *vtemps
+                .get(&vid)
+                .ok_or_else(|| format!("undefined vector SSA value {vid}"))?;
+            Ok(b.ins().stack_addr(types::I64, slot, 0))
+        };
+
+        let copy32 = |b: &mut FunctionBuilder<'_>, dst_ptr: ClValue, src_ptr: ClValue| {
+            for off in [0i32, 8, 16, 24] {
+                let v = b.ins().load(types::I64, MemFlags::trusted(), src_ptr, off);
+                b.ins().store(MemFlags::trusted(), v, dst_ptr, off);
+            }
+        };
+
+        for eff in &ir_blk.effects {
+            match eff {
+                Effect::ReadReg { out, reg, lsb } => {
+                    let idx = *reg_map
+                        .get(reg)
+                        .ok_or_else(|| format!("undeclared register {reg}"))?;
+                    let w = ty_width(out.ty)?;
+                    let off = VM_REGS_OFF + (idx as i32) * 16;
+                    let raw = b.ins().load(types::I64, MemFlags::trusted(), vm_ptr, off);
+                    let shifted = if *lsb > 0 {
+                        b.ins().ushr_imm(raw, i64::from(*lsb))
+                    } else {
+                        raw
+                    };
+                    let masked = if w < 64 {
+                        b.ins().band_imm(shifted, width_mask(w) as i64)
+                    } else {
+                        shifted
+                    };
+                    temps.insert(out.id, masked);
+                }
+                Effect::WriteReg {
+                    reg,
+                    src,
+                    policy,
+                    lsb,
+                } => {
+                    let idx = *reg_map
+                        .get(reg)
+                        .ok_or_else(|| format!("undeclared register {reg}"))?;
+                    let w = ty_width(src.ty())?;
+                    let val = resolve_atom(b, &temps, src)?;
+                    let off = VM_REGS_OFF + (idx as i32) * 16;
+                    let m = width_mask(w);
+                    let masked = if w < 64 {
+                        b.ins().band_imm(val, m as i64)
+                    } else {
+                        val
+                    };
+                    match policy.as_str() {
+                        "replace" | "zero_extend" => {
+                            b.ins().store(MemFlags::trusted(), masked, vm_ptr, off);
+                            let all1 = b.ins().iconst(types::I64, -1i64);
+                            b.ins().store(MemFlags::trusted(), all1, vm_ptr, off + 8);
+                        }
+                        "merge" => {
+                            let old = b.ins().load(types::I64, MemFlags::trusted(), vm_ptr, off);
+                            let field_mask = m << *lsb;
+                            let cleared = b.ins().band_imm(old, (!field_mask) as i64);
+                            let ins_v = if *lsb > 0 {
+                                b.ins().ishl_imm(masked, i64::from(*lsb))
+                            } else {
+                                masked
+                            };
+                            let merged = b.ins().bor(cleared, ins_v);
+                            b.ins().store(MemFlags::trusted(), merged, vm_ptr, off);
+                            let old_def =
+                                b.ins()
+                                    .load(types::I64, MemFlags::trusted(), vm_ptr, off + 8);
+                            let new_def = b.ins().bor_imm(old_def, field_mask as i64);
+                            b.ins().store(MemFlags::trusted(), new_def, vm_ptr, off + 8);
+                        }
+                        _ => return Err(format!("unsupported write_reg policy {policy}")),
+                    }
+                }
+                Effect::ReadFlag { out, name } => {
+                    let fi = flag_index(name).ok_or_else(|| format!("unknown flag {name}"))?;
+                    let off = VM_FLAGS_OFF + (fi as i32) * 2;
+                    let v8 = b.ins().load(types::I8, MemFlags::trusted(), vm_ptr, off);
+                    let v64 = b.ins().uextend(types::I64, v8);
+                    temps.insert(out.id, v64);
+                }
+                Effect::WriteFlag { name, src } => {
+                    let fi = flag_index(name).ok_or_else(|| format!("unknown flag {name}"))?;
+                    let off = VM_FLAGS_OFF + (fi as i32) * 2;
+                    match src {
+                        None => {
+                            let z = b.ins().iconst(types::I8, 0);
+                            b.ins().store(MemFlags::trusted(), z, vm_ptr, off + 1);
+                        }
+                        Some(a) => {
+                            let v = resolve_atom(b, &temps, a)?;
+                            let v8 = b.ins().ireduce(types::I8, v);
+                            let one = b.ins().iconst(types::I8, 1);
+                            b.ins().store(MemFlags::trusted(), v8, vm_ptr, off);
+                            b.ins().store(MemFlags::trusted(), one, vm_ptr, off + 1);
+                        }
+                    }
+                }
+                Effect::WriteFlagSelect {
+                    name,
+                    cond,
+                    yes,
+                    no,
+                } => {
+                    let fi = flag_index(name).ok_or_else(|| format!("unknown flag {name}"))?;
+                    let off = VM_FLAGS_OFF + (fi as i32) * 2;
+                    let c = resolve_atom(b, &temps, cond)?;
+                    let cz = b.ins().icmp_imm(IntCC::NotEqual, c, 0);
+                    let (yv, yd) = match yes {
+                        Some(a) => (resolve_atom(b, &temps, a)?, b.ins().iconst(types::I64, 1)),
+                        None => (b.ins().iconst(types::I64, 0), b.ins().iconst(types::I64, 0)),
+                    };
+                    let (nv, nd) = match no {
+                        Some(a) => (resolve_atom(b, &temps, a)?, b.ins().iconst(types::I64, 1)),
+                        None => (b.ins().iconst(types::I64, 0), b.ins().iconst(types::I64, 0)),
+                    };
+                    let sv = b.ins().select(cz, yv, nv);
+                    let sd = b.ins().select(cz, yd, nd);
+                    let sv8 = b.ins().ireduce(types::I8, sv);
+                    let sd8 = b.ins().ireduce(types::I8, sd);
+                    b.ins().store(MemFlags::trusted(), sv8, vm_ptr, off);
+                    b.ins().store(MemFlags::trusted(), sd8, vm_ptr, off + 1);
+                }
+                Effect::Alu {
+                    out,
+                    alu,
+                    lhs,
+                    rhs,
+                    flags,
+                } => {
+                    let w = ty_width(out.ty)?;
+                    let m = width_mask(w);
+                    let l = resolve_atom(b, &temps, lhs)?;
+                    let r = resolve_atom(b, &temps, rhs)?;
+                    let l = if w < 64 {
+                        b.ins().band_imm(l, m as i64)
+                    } else {
+                        l
+                    };
+                    let r = if w < 64 {
+                        b.ins().band_imm(r, m as i64)
+                    } else {
+                        r
+                    };
+                    let raw = match alu.as_str() {
+                        "add" => b.ins().iadd(l, r),
+                        "sub" => b.ins().isub(l, r),
+                        "and" => b.ins().band(l, r),
+                        "or" => b.ins().bor(l, r),
+                        "xor" => b.ins().bxor(l, r),
+                        "mul" => b.ins().imul(l, r),
+                        "shl" => {
+                            let sh = b.ins().band_imm(r, i64::from(w - 1));
+                            b.ins().ishl(l, sh)
+                        }
+                        "lshr" => {
+                            let sh = b.ins().band_imm(r, i64::from(w - 1));
+                            b.ins().ushr(l, sh)
+                        }
+                        "ashr" => {
+                            let sh = b.ins().band_imm(r, i64::from(w - 1));
+                            if w == 32 {
+                                let l32 = b.ins().ireduce(types::I32, l);
+                                let sh32 = b.ins().ireduce(types::I32, sh);
+                                let s32 = b.ins().sshr(l32, sh32);
+                                b.ins().uextend(types::I64, s32)
+                            } else {
+                                b.ins().sshr(l, sh)
+                            }
+                        }
+                        _ => return Err(format!("unsupported ALU op {alu}")),
+                    };
+                    let res = if w < 64 {
+                        b.ins().band_imm(raw, m as i64)
+                    } else {
+                        raw
+                    };
+                    temps.insert(out.id, res);
+                    for (fname, fv) in flags {
+                        let fval = emit_alu_flag(b, alu, fname, w, l, r, res)?;
+                        temps.insert(fv.id, fval);
+                    }
+                }
+                Effect::AluCarry {
+                    out,
+                    alu,
+                    lhs,
+                    rhs,
+                    carry_in,
+                    flags,
+                } => {
+                    let w = ty_width(out.ty)?;
+                    let m = width_mask(w);
+                    let l = resolve_atom(b, &temps, lhs)?;
+                    let r = resolve_atom(b, &temps, rhs)?;
+                    let cin = resolve_atom(b, &temps, carry_in)?;
+                    let cin = b.ins().band_imm(cin, 1);
+                    let l = if w < 64 {
+                        b.ins().band_imm(l, m as i64)
+                    } else {
+                        l
+                    };
+                    let r = if w < 64 {
+                        b.ins().band_imm(r, m as i64)
+                    } else {
+                        r
+                    };
+                    let (res, carry_bool) = if alu == "adc" {
+                        let t1 = b.ins().iadd(l, r);
+                        let t2 = b.ins().iadd(t1, cin);
+                        let res = if w < 64 {
+                            b.ins().band_imm(t2, m as i64)
+                        } else {
+                            t2
+                        };
+                        let c = if w < 64 {
+                            let sh = b.ins().ushr_imm(t2, i64::from(w));
+                            b.ins().icmp_imm(IntCC::NotEqual, sh, 0)
+                        } else {
+                            let c1 = b.ins().icmp(IntCC::UnsignedLessThan, t1, l);
+                            let c2 = b.ins().icmp(IntCC::UnsignedLessThan, t2, t1);
+                            b.ins().bor(c1, c2)
+                        };
+                        (res, c)
+                    } else {
+                        let t1 = b.ins().isub(l, r);
+                        let t2 = b.ins().isub(t1, cin);
+                        let res = if w < 64 {
+                            b.ins().band_imm(t2, m as i64)
+                        } else {
+                            t2
+                        };
+                        let b1 = b.ins().icmp(IntCC::UnsignedLessThan, l, r);
+                        let b2 = b.ins().icmp(IntCC::UnsignedLessThan, t1, cin);
+                        (res, b.ins().bor(b1, b2))
+                    };
+                    temps.insert(out.id, res);
+                    for (fname, fv) in flags {
+                        let fval = if matches!(fname.as_str(), "carry" | "borrow") {
+                            b.ins().uextend(types::I64, carry_bool)
+                        } else {
+                            let base_op = if alu == "adc" { "add" } else { "sub" };
+                            emit_alu_flag(b, base_op, fname, w, l, r, res)?
+                        };
+                        temps.insert(fv.id, fval);
+                    }
+                }
+                Effect::MulHigh {
+                    out,
+                    lhs,
+                    rhs,
+                    signed,
+                } => {
+                    let w = ty_width(out.ty)?;
+                    let l = resolve_atom(b, &temps, lhs)?;
+                    let r = resolve_atom(b, &temps, rhs)?;
+                    let hi = if w == 64 {
+                        if *signed {
+                            b.ins().smulhi(l, r)
+                        } else {
+                            b.ins().umulhi(l, r)
+                        }
+                    } else {
+                        let (le, re) = if *signed {
+                            let l32 = b.ins().ireduce(types::I32, l);
+                            let r32 = b.ins().ireduce(types::I32, r);
+                            (
+                                b.ins().sextend(types::I64, l32),
+                                b.ins().sextend(types::I64, r32),
+                            )
+                        } else {
+                            (
+                                b.ins().band_imm(l, 0xffff_ffff),
+                                b.ins().band_imm(r, 0xffff_ffff),
+                            )
+                        };
+                        let prod = b.ins().imul(le, re);
+                        let sh = b.ins().ushr_imm(prod, 32);
+                        b.ins().band_imm(sh, 0xffff_ffff)
+                    };
+                    temps.insert(out.id, hi);
+                }
+                Effect::Div {
+                    out,
+                    lhs,
+                    high,
+                    rhs,
+                    signed,
+                    remainder,
+                } => {
+                    let w = ty_width(out.ty)?;
+                    let l = resolve_atom(b, &temps, lhs)?;
+                    let h = resolve_atom(b, &temps, high)?;
+                    let r = resolve_atom(b, &temps, rhs)?;
+                    let wv = b.ins().iconst(types::I64, i64::from(w));
+                    let sv = b.ins().iconst(types::I64, i64::from(*signed));
+                    let rv = b.ins().iconst(types::I64, i64::from(*remainder));
+                    let pcv = b.ins().iconst(types::I64, pc as i64);
+                    let call = b.ins().call(fn_div, &[l, h, r, wv, sv, rv, pcv]);
+                    let res = b.inst_results(call)[0];
+                    let masked = if w < 64 {
+                        b.ins().band_imm(res, width_mask(w) as i64)
+                    } else {
+                        res
+                    };
+                    temps.insert(out.id, masked);
+                }
+                Effect::BitOp { out, bit_op, src } => {
+                    let w = ty_width(out.ty)?;
+                    let v = resolve_atom(b, &temps, src)?;
+                    let v = if w < 64 {
+                        b.ins().band_imm(v, width_mask(w) as i64)
+                    } else {
+                        v
+                    };
+                    let res = match bit_op.as_str() {
+                        "popcnt" => b.ins().popcnt(v),
+                        "ctz" => {
+                            if w == 64 {
+                                b.ins().ctz(v)
+                            } else {
+                                let bit = b.ins().iconst(types::I64, 1i64 << w);
+                                let ored = b.ins().bor(v, bit);
+                                b.ins().ctz(ored)
+                            }
+                        }
+                        "clz" => {
+                            if w == 64 {
+                                b.ins().clz(v)
+                            } else {
+                                let c64 = b.ins().clz(v);
+                                let adj = b.ins().iconst(types::I64, i64::from(64 - w));
+                                b.ins().isub(c64, adj)
+                            }
+                        }
+                        "bswap" => match w {
+                            16 => {
+                                let v16 = b.ins().ireduce(types::I16, v);
+                                let sw = b.ins().bswap(v16);
+                                b.ins().uextend(types::I64, sw)
+                            }
+                            32 => {
+                                let v32 = b.ins().ireduce(types::I32, v);
+                                let sw = b.ins().bswap(v32);
+                                b.ins().uextend(types::I64, sw)
+                            }
+                            _ => b.ins().bswap(v),
+                        },
+                        _ => return Err(format!("unsupported bit_op {bit_op}")),
+                    };
+                    temps.insert(out.id, res);
+                }
+                Effect::BitDeposit {
+                    out,
+                    dep_op,
+                    src,
+                    mask: m_atom,
+                } => {
+                    let w = ty_width(out.ty)?;
+                    let sv = resolve_atom(b, &temps, src)?;
+                    let mv = resolve_atom(b, &temps, m_atom)?;
+                    let is_pext = b.ins().iconst(types::I64, i64::from(dep_op == "pext"));
+                    let call = b.ins().call(fn_pdep_pext, &[sv, mv, is_pext]);
+                    let res = b.inst_results(call)[0];
+                    let masked = if w < 64 {
+                        b.ins().band_imm(res, width_mask(w) as i64)
+                    } else {
+                        res
+                    };
+                    temps.insert(out.id, masked);
+                }
+                Effect::Cast { out, src, kind } => {
+                    let sw = ty_width(src.ty())?;
+                    let dw = ty_width(out.ty)?;
+                    let v = resolve_atom(b, &temps, src)?;
+                    let res = match kind.as_str() {
+                        "trunc" | "zext" => {
+                            if dw < 64 {
+                                b.ins().band_imm(v, width_mask(dw) as i64)
+                            } else {
+                                b.ins().band_imm(v, width_mask(sw) as i64)
+                            }
+                        }
+                        "sext" => {
+                            let sh = i64::from(64 - sw);
+                            let l = b.ins().ishl_imm(v, sh);
+                            let s = b.ins().sshr_imm(l, sh);
+                            if dw < 64 {
+                                b.ins().band_imm(s, width_mask(dw) as i64)
+                            } else {
+                                s
+                            }
+                        }
+                        _ => return Err(format!("unsupported cast kind {kind}")),
+                    };
+                    temps.insert(out.id, res);
+                }
+                Effect::BoolNot { out, src } => {
+                    let v = resolve_atom(b, &temps, src)?;
+                    let res = b.ins().bxor_imm(v, 1);
+                    let res = b.ins().band_imm(res, 1);
+                    temps.insert(out.id, res);
+                }
+                Effect::Select { out, cond, yes, no } => {
+                    let c = resolve_atom(b, &temps, cond)?;
+                    let y = resolve_atom(b, &temps, yes)?;
+                    let n = resolve_atom(b, &temps, no)?;
+                    let cz = b.ins().icmp_imm(IntCC::NotEqual, c, 0);
+                    let res = b.ins().select(cz, y, n);
+                    temps.insert(out.id, res);
+                }
+                Effect::Load { out, addr } => {
+                    let w = ty_width(out.ty)?;
+                    let a = resolve_atom(b, &temps, addr)?;
+                    let sz = b.ins().iconst(types::I64, i64::from(w / 8));
+                    let pcv = b.ins().iconst(types::I64, pc as i64);
+                    let call = b.ins().call(fn_load, &[vm_ptr, a, sz, pcv]);
+                    temps.insert(out.id, b.inst_results(call)[0]);
+                }
+                Effect::Store { addr, src } => {
+                    let w = ty_width(src.ty())?;
+                    let a = resolve_atom(b, &temps, addr)?;
+                    let v = resolve_atom(b, &temps, src)?;
+                    let sz = b.ins().iconst(types::I64, i64::from(w / 8));
+                    let pcv = b.ins().iconst(types::I64, pc as i64);
+                    b.ins().call(fn_store, &[vm_ptr, a, sz, v, pcv]);
+                }
+                Effect::FsLoad { out, disp } | Effect::GsLoad { out, disp } => {
+                    let base_off = if matches!(eff, Effect::FsLoad { .. }) {
+                        VM_FS_BASE_OFF
+                    } else {
+                        VM_GS_BASE_OFF
+                    };
+                    let w = ty_width(out.ty)?;
+                    let base = b
+                        .ins()
+                        .load(types::I64, MemFlags::trusted(), vm_ptr, base_off);
+                    let a = b.ins().iadd_imm(base, *disp);
+                    let sz = b.ins().iconst(types::I64, i64::from(w / 8));
+                    let pcv = b.ins().iconst(types::I64, pc as i64);
+                    let call = b.ins().call(fn_load, &[vm_ptr, a, sz, pcv]);
+                    temps.insert(out.id, b.inst_results(call)[0]);
+                }
+                Effect::FsStore { disp, src } | Effect::GsStore { disp, src } => {
+                    let base_off = if matches!(eff, Effect::FsStore { .. }) {
+                        VM_FS_BASE_OFF
+                    } else {
+                        VM_GS_BASE_OFF
+                    };
+                    let w = ty_width(src.ty())?;
+                    let base = b
+                        .ins()
+                        .load(types::I64, MemFlags::trusted(), vm_ptr, base_off);
+                    let a = b.ins().iadd_imm(base, *disp);
+                    let v = resolve_atom(b, &temps, src)?;
+                    let sz = b.ins().iconst(types::I64, i64::from(w / 8));
+                    let pcv = b.ins().iconst(types::I64, pc as i64);
+                    b.ins().call(fn_store, &[vm_ptr, a, sz, v, pcv]);
+                }
+                Effect::Push64 { stack_reg, src } => {
+                    let idx = *reg_map
+                        .get(stack_reg)
+                        .ok_or_else(|| format!("undeclared stack reg {stack_reg}"))?;
+                    let v = resolve_atom(b, &temps, src)?;
+                    let ridx = b.ins().iconst(types::I64, idx as i64);
+                    let pcv = b.ins().iconst(types::I64, pc as i64);
+                    b.ins().call(fn_push64, &[vm_ptr, ridx, v, pcv]);
+                }
+                Effect::Pop64 { out, stack_reg } => {
+                    let idx = *reg_map
+                        .get(stack_reg)
+                        .ok_or_else(|| format!("undeclared stack reg {stack_reg}"))?;
+                    let ridx = b.ins().iconst(types::I64, idx as i64);
+                    let pcv = b.ins().iconst(types::I64, pc as i64);
+                    let call = b.ins().call(fn_pop64, &[vm_ptr, ridx, pcv]);
+                    temps.insert(out.id, b.inst_results(call)[0]);
+                }
+                Effect::CheckTarget { src, expected } => {
+                    let v = resolve_atom(b, &temps, src)?;
+                    let ok = b.ins().icmp_imm(IntCC::Equal, v, *expected as i64);
+                    let ok_blk = b.create_block();
+                    let bad_blk = b.create_block();
+                    b.ins().brif(ok, ok_blk, &[], bad_blk, &[]);
+                    b.switch_to_block(bad_blk);
+                    emit_fault(b, 125, pc);
+                    let c125 = b.ins().iconst(types::I64, 125);
+                    b.ins().return_(&[c125]);
+                    b.switch_to_block(ok_blk);
+                }
+                Effect::Fence { .. } => {
+                    b.ins().fence();
+                }
+                Effect::AtomicRmw {
+                    out,
+                    rmw_op,
+                    addr,
+                    src,
+                } => {
+                    let w = ty_width(out.ty)?;
+                    let op_id = match rmw_op.as_str() {
+                        "xchg" => 0,
+                        "add" => 1,
+                        "sub" => 2,
+                        "and" => 3,
+                        "or" => 4,
+                        "xor" => 5,
+                        _ => return Err(format!("unsupported atomic_rmw {rmw_op}")),
+                    };
+                    let a = resolve_atom(b, &temps, addr)?;
+                    let sv = resolve_atom(b, &temps, src)?;
+                    let sz = b.ins().iconst(types::I64, i64::from(w / 8));
+                    let oid = b.ins().iconst(types::I64, op_id);
+                    let pcv = b.ins().iconst(types::I64, pc as i64);
+                    let call = b.ins().call(fn_atomic_rmw, &[vm_ptr, a, sv, sz, oid, pcv]);
+                    temps.insert(out.id, b.inst_results(call)[0]);
+                }
+                Effect::CmpXchg {
+                    out,
+                    exchanged,
+                    addr,
+                    expected,
+                    desired,
+                } => {
+                    let w = ty_width(out.ty)?;
+                    let a = resolve_atom(b, &temps, addr)?;
+                    let exp = resolve_atom(b, &temps, expected)?;
+                    let des = resolve_atom(b, &temps, desired)?;
+                    let sz = b.ins().iconst(types::I64, i64::from(w / 8));
+                    let pcv = b.ins().iconst(types::I64, pc as i64);
+                    let sptr = b.ins().stack_addr(types::I64, scratch_slot, 0);
+                    let call = b
+                        .ins()
+                        .call(fn_cmpxchg, &[vm_ptr, a, exp, des, sz, pcv, sptr]);
+                    temps.insert(out.id, b.inst_results(call)[0]);
+                    let exch = b.ins().load(types::I64, MemFlags::trusted(), sptr, 0);
+                    temps.insert(exchanged.id, exch);
+                }
+                Effect::CmpXchg128 {
+                    out_lo,
+                    out_hi,
+                    exchanged,
+                    addr,
+                    exp_lo,
+                    exp_hi,
+                    des_lo,
+                    des_hi,
+                } => {
+                    let a = resolve_atom(b, &temps, addr)?;
+                    let el = resolve_atom(b, &temps, exp_lo)?;
+                    let eh = resolve_atom(b, &temps, exp_hi)?;
+                    let dl = resolve_atom(b, &temps, des_lo)?;
+                    let dh = resolve_atom(b, &temps, des_hi)?;
+                    let pcv = b.ins().iconst(types::I64, pc as i64);
+                    let sptr = b.ins().stack_addr(types::I64, scratch_slot, 0);
+                    b.ins()
+                        .call(fn_cmpxchg128, &[vm_ptr, a, el, eh, dl, dh, pcv, sptr]);
+                    let ol = b.ins().load(types::I64, MemFlags::trusted(), sptr, 0);
+                    let oh = b.ins().load(types::I64, MemFlags::trusted(), sptr, 8);
+                    let ex = b.ins().load(types::I64, MemFlags::trusted(), sptr, 16);
+                    temps.insert(out_lo.id, ol);
+                    temps.insert(out_hi.id, oh);
+                    temps.insert(exchanged.id, ex);
+                }
+                Effect::Cpuid {
+                    eax_out,
+                    ebx_out,
+                    ecx_out,
+                    edx_out,
+                    leaf,
+                    subleaf,
+                } => {
+                    let lv = resolve_atom(b, &temps, leaf)?;
+                    let sv = resolve_atom(b, &temps, subleaf)?;
+                    let l32 = b.ins().ireduce(types::I32, lv);
+                    let s32 = b.ins().ireduce(types::I32, sv);
+                    let sptr = b.ins().stack_addr(types::I64, scratch_slot, 0);
+                    b.ins().call(fn_cpuid, &[l32, s32, sptr]);
+                    for (i, dst) in [eax_out, ebx_out, ecx_out, edx_out].iter().enumerate() {
+                        let v32 =
+                            b.ins()
+                                .load(types::I32, MemFlags::trusted(), sptr, (i as i32) * 4);
+                        let v64 = b.ins().uextend(types::I64, v32);
+                        temps.insert(dst.id, v64);
+                    }
+                }
+                Effect::Xgetbv {
+                    eax_out,
+                    edx_out,
+                    xcr,
+                } => {
+                    let xv = resolve_atom(b, &temps, xcr)?;
+                    let x32 = b.ins().ireduce(types::I32, xv);
+                    let sptr = b.ins().stack_addr(types::I64, scratch_slot, 0);
+                    let pcv = b.ins().iconst(types::I64, pc as i64);
+                    b.ins().call(fn_xgetbv, &[x32, sptr, pcv]);
+                    let a32 = b.ins().load(types::I32, MemFlags::trusted(), sptr, 0);
+                    let d32 = b.ins().load(types::I32, MemFlags::trusted(), sptr, 4);
+                    temps.insert(eax_out.id, b.ins().uextend(types::I64, a32));
+                    temps.insert(edx_out.id, b.ins().uextend(types::I64, d32));
+                }
+                Effect::ReadMxcsr { out } => {
+                    let m32 = b
+                        .ins()
+                        .load(types::I32, MemFlags::trusted(), vm_ptr, VM_MXCSR_OFF);
+                    temps.insert(out.id, b.ins().uextend(types::I64, m32));
+                }
+                Effect::WriteMxcsr { src } => {
+                    let v = resolve_atom(b, &temps, src)?;
+                    let v32 = b.ins().ireduce(types::I32, v);
+                    b.ins()
+                        .store(MemFlags::trusted(), v32, vm_ptr, VM_MXCSR_OFF);
+                }
+                // --- Vector effects (128-bit & 256-bit YMM/XMM) ---
+                Effect::VReadReg { out, reg } => {
+                    let vidx = vreg_index(reg)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dst = b.ins().stack_addr(types::I64, slot, 0);
+                    let src = b
+                        .ins()
+                        .iadd_imm(vm_ptr, i64::from(VM_VREGS_OFF + (vidx as i32) * 32));
+                    copy32(b, dst, src);
+                }
+                Effect::VWriteReg { reg, src } => {
+                    let vidx = vreg_index(reg)?;
+                    let is_ymm = reg.starts_with("ymm");
+                    let dst = b
+                        .ins()
+                        .iadd_imm(vm_ptr, i64::from(VM_VREGS_OFF + (vidx as i32) * 32));
+                    if let Some(sv) = src {
+                        let sptr = get_vslot_addr(b, &vtemps, sv.id)?;
+                        let lo0 = b.ins().load(types::I64, MemFlags::trusted(), sptr, 0);
+                        let lo1 = b.ins().load(types::I64, MemFlags::trusted(), sptr, 8);
+                        b.ins().store(MemFlags::trusted(), lo0, dst, 0);
+                        b.ins().store(MemFlags::trusted(), lo1, dst, 8);
+                        if is_ymm {
+                            let hi0 = b.ins().load(types::I64, MemFlags::trusted(), sptr, 16);
+                            let hi1 = b.ins().load(types::I64, MemFlags::trusted(), sptr, 24);
+                            b.ins().store(MemFlags::trusted(), hi0, dst, 16);
+                            b.ins().store(MemFlags::trusted(), hi1, dst, 24);
+                        }
+                    }
+                }
+                Effect::VZeroUpper => {
+                    let z = b.ins().iconst(types::I64, 0);
+                    for vidx in 0..16i32 {
+                        let off = VM_VREGS_OFF + vidx * 32;
+                        b.ins().store(MemFlags::trusted(), z, vm_ptr, off + 16);
+                        b.ins().store(MemFlags::trusted(), z, vm_ptr, off + 24);
+                    }
+                }
+                Effect::VZeroHigh { out, src } => {
+                    let sptr = get_vslot_addr(b, &vtemps, src.id)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dst = b.ins().stack_addr(types::I64, slot, 0);
+                    let lo0 = b.ins().load(types::I64, MemFlags::trusted(), sptr, 0);
+                    let lo1 = b.ins().load(types::I64, MemFlags::trusted(), sptr, 8);
+                    let z = b.ins().iconst(types::I64, 0);
+                    b.ins().store(MemFlags::trusted(), lo0, dst, 0);
+                    b.ins().store(MemFlags::trusted(), lo1, dst, 8);
+                    b.ins().store(MemFlags::trusted(), z, dst, 16);
+                    b.ins().store(MemFlags::trusted(), z, dst, 24);
+                }
+                Effect::VConst { out, data } => {
+                    if data.len() != 16 {
+                        return Err("v_const requires 16 bytes".into());
+                    }
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dst = b.ins().stack_addr(types::I64, slot, 0);
+                    let lo = u64::from_le_bytes(data[0..8].try_into().unwrap());
+                    let hi = u64::from_le_bytes(data[8..16].try_into().unwrap());
+                    let v0 = b.ins().iconst(types::I64, lo as i64);
+                    let v1 = b.ins().iconst(types::I64, hi as i64);
+                    let z = b.ins().iconst(types::I64, 0);
+                    b.ins().store(MemFlags::trusted(), v0, dst, 0);
+                    b.ins().store(MemFlags::trusted(), v1, dst, 8);
+                    b.ins().store(MemFlags::trusted(), z, dst, 16);
+                    b.ins().store(MemFlags::trusted(), z, dst, 24);
+                }
+                Effect::VMovD { out, src } => {
+                    let v = resolve_atom(b, &temps, src)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dst = b.ins().stack_addr(types::I64, slot, 0);
+                    let z = b.ins().iconst(types::I64, 0);
+                    b.ins().store(MemFlags::trusted(), v, dst, 0);
+                    b.ins().store(MemFlags::trusted(), z, dst, 8);
+                    b.ins().store(MemFlags::trusted(), z, dst, 16);
+                    b.ins().store(MemFlags::trusted(), z, dst, 24);
+                }
+                Effect::VExtractD { out, src } => {
+                    let sptr = get_vslot_addr(b, &vtemps, src.id)?;
+                    let w = ty_width(out.ty)?;
+                    let raw = b.ins().load(types::I64, MemFlags::trusted(), sptr, 0);
+                    let v = if w < 64 {
+                        b.ins().band_imm(raw, width_mask(w) as i64)
+                    } else {
+                        raw
+                    };
+                    temps.insert(out.id, v);
+                }
+                Effect::VLoad {
+                    out,
+                    addr,
+                    alignment,
+                } => {
+                    let a = resolve_atom(b, &temps, addr)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dst = b.ins().stack_addr(types::I64, slot, 0);
+                    let sz = b.ins().iconst(types::I64, 16);
+                    let al = b.ins().iconst(types::I64, i64::from(*alignment));
+                    let pcv = b.ins().iconst(types::I64, pc as i64);
+                    b.ins().call(fn_vload, &[vm_ptr, a, dst, sz, al, pcv]);
+                }
+                Effect::VLoad256 {
+                    out,
+                    addr,
+                    alignment,
+                } => {
+                    let a = resolve_atom(b, &temps, addr)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dst = b.ins().stack_addr(types::I64, slot, 0);
+                    let sz = b.ins().iconst(types::I64, 32);
+                    let al = b.ins().iconst(types::I64, i64::from(*alignment));
+                    let pcv = b.ins().iconst(types::I64, pc as i64);
+                    b.ins().call(fn_vload, &[vm_ptr, a, dst, sz, al, pcv]);
+                }
+                Effect::VLoadD { out, addr } | Effect::VLoadQ { out, addr } => {
+                    let n = if matches!(eff, Effect::VLoadD { .. }) {
+                        4
+                    } else {
+                        8
+                    };
+                    let a = resolve_atom(b, &temps, addr)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dst = b.ins().stack_addr(types::I64, slot, 0);
+                    let sz = b.ins().iconst(types::I64, n);
+                    let al = b.ins().iconst(types::I64, 1);
+                    let pcv = b.ins().iconst(types::I64, pc as i64);
+                    b.ins().call(fn_vload, &[vm_ptr, a, dst, sz, al, pcv]);
+                }
+                Effect::VStore {
+                    addr,
+                    src,
+                    alignment,
+                } => {
+                    let a = resolve_atom(b, &temps, addr)?;
+                    let sptr = get_vslot_addr(b, &vtemps, src.id)?;
+                    let sz = b.ins().iconst(types::I64, 16);
+                    let al = b.ins().iconst(types::I64, i64::from(*alignment));
+                    let pcv = b.ins().iconst(types::I64, pc as i64);
+                    b.ins().call(fn_vstore, &[vm_ptr, a, sptr, sz, al, pcv]);
+                }
+                Effect::VStore256 {
+                    addr,
+                    src,
+                    alignment,
+                } => {
+                    let a = resolve_atom(b, &temps, addr)?;
+                    let sptr = get_vslot_addr(b, &vtemps, src.id)?;
+                    let sz = b.ins().iconst(types::I64, 32);
+                    let al = b.ins().iconst(types::I64, i64::from(*alignment));
+                    let pcv = b.ins().iconst(types::I64, pc as i64);
+                    b.ins().call(fn_vstore, &[vm_ptr, a, sptr, sz, al, pcv]);
+                }
+                Effect::VStoreD { addr, src } | Effect::VStoreQ { addr, src } => {
+                    let n = if matches!(eff, Effect::VStoreD { .. }) {
+                        4
+                    } else {
+                        8
+                    };
+                    let a = resolve_atom(b, &temps, addr)?;
+                    let sptr = get_vslot_addr(b, &vtemps, src.id)?;
+                    let sz = b.ins().iconst(types::I64, n);
+                    let al = b.ins().iconst(types::I64, 1);
+                    let pcv = b.ins().iconst(types::I64, pc as i64);
+                    b.ins().call(fn_vstore, &[vm_ptr, a, sptr, sz, al, pcv]);
+                }
+                Effect::VIntBin {
+                    out,
+                    iop,
+                    elem_bits,
+                    width,
+                    lhs,
+                    rhs,
+                } => {
+                    let lp = get_vslot_addr(b, &vtemps, lhs.id)?;
+                    let rp = get_vslot_addr(b, &vtemps, rhs.id)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dp = b.ins().stack_addr(types::I64, slot, 0);
+                    let op_c = b.ins().iconst(types::I32, i64::from(iop_code(iop)?));
+                    let eb_c = b.ins().iconst(types::I32, i64::from(*elem_bits));
+                    let w_c = b.ins().iconst(types::I32, i64::from(*width));
+                    b.ins().call(fn_vint_bin, &[dp, lp, rp, op_c, eb_c, w_c]);
+                }
+                Effect::VXor { out, lhs, rhs }
+                | Effect::VAnd { out, lhs, rhs }
+                | Effect::VOr { out, lhs, rhs }
+                | Effect::VPandN { out, lhs, rhs }
+                | Effect::VPaddD { out, lhs, rhs }
+                | Effect::VPcmpeqB { out, lhs, rhs } => {
+                    let (iop, eb) = match eff {
+                        Effect::VXor { .. } => ("xor", 64),
+                        Effect::VAnd { .. } => ("and", 64),
+                        Effect::VOr { .. } => ("or", 64),
+                        Effect::VPandN { .. } => ("andn", 64),
+                        Effect::VPaddD { .. } => ("add", 32),
+                        _ => ("cmpeq", 8),
+                    };
+                    let lp = get_vslot_addr(b, &vtemps, lhs.id)?;
+                    let rp = get_vslot_addr(b, &vtemps, rhs.id)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dp = b.ins().stack_addr(types::I64, slot, 0);
+                    let op_c = b.ins().iconst(types::I32, i64::from(iop_code(iop)?));
+                    let eb_c = b.ins().iconst(types::I32, eb);
+                    let w_c = b.ins().iconst(types::I32, 128);
+                    b.ins().call(fn_vint_bin, &[dp, lp, rp, op_c, eb_c, w_c]);
+                }
+                Effect::VIntShift {
+                    out,
+                    sop,
+                    elem_bits,
+                    width,
+                    src,
+                    count,
+                } => {
+                    let sp = get_vslot_addr(b, &vtemps, src.id)?;
+                    let cnt = resolve_atom(b, &temps, count)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dp = b.ins().stack_addr(types::I64, slot, 0);
+                    let sc = match sop.as_str() {
+                        "shl" => 0,
+                        "lshr" => 1,
+                        "ashr" => 2,
+                        _ => return Err(format!("unsupported v_int_shift {sop}")),
+                    };
+                    let sc_v = b.ins().iconst(types::I32, sc);
+                    let eb_c = b.ins().iconst(types::I32, i64::from(*elem_bits));
+                    let w_c = b.ins().iconst(types::I32, i64::from(*width));
+                    b.ins().call(fn_vint_shift, &[dp, sp, cnt, sc_v, eb_c, w_c]);
+                }
+                Effect::VFpBin {
+                    out,
+                    fop,
+                    elem_bits,
+                    width,
+                    lhs,
+                    rhs,
+                } => {
+                    let lp = get_vslot_addr(b, &vtemps, lhs.id)?;
+                    let rp = get_vslot_addr(b, &vtemps, rhs.id)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dp = b.ins().stack_addr(types::I64, slot, 0);
+                    let fc = b.ins().iconst(types::I32, i64::from(fop_code(fop)?));
+                    let eb_c = b.ins().iconst(types::I32, i64::from(*elem_bits));
+                    let w_c = b.ins().iconst(types::I32, i64::from(*width));
+                    b.ins().call(fn_vfp_bin, &[dp, lp, rp, fc, eb_c, w_c]);
+                }
+                Effect::VF64Bin { out, fop, lhs, rhs } => {
+                    let lp = get_vslot_addr(b, &vtemps, lhs.id)?;
+                    let rp = get_vslot_addr(b, &vtemps, rhs.id)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dp = b.ins().stack_addr(types::I64, slot, 0);
+                    let fc = b.ins().iconst(types::I32, i64::from(fop_code(fop)?));
+                    let eb_c = b.ins().iconst(types::I32, 64);
+                    let w_c = b.ins().iconst(types::I32, 64);
+                    b.ins().call(fn_vfp_bin, &[dp, lp, rp, fc, eb_c, w_c]);
+                }
+                Effect::VF32Bin { out, fop, lhs, rhs } => {
+                    let lp = get_vslot_addr(b, &vtemps, lhs.id)?;
+                    let rp = get_vslot_addr(b, &vtemps, rhs.id)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dp = b.ins().stack_addr(types::I64, slot, 0);
+                    let fc = b.ins().iconst(types::I32, i64::from(fop_code(fop)?));
+                    let eb_c = b.ins().iconst(types::I32, 32);
+                    let w_c = b.ins().iconst(types::I32, 32);
+                    b.ins().call(fn_vfp_bin, &[dp, lp, rp, fc, eb_c, w_c]);
+                }
+                Effect::VAddPD { out, lhs, rhs }
+                | Effect::VMulPD { out, lhs, rhs }
+                | Effect::VSubPD { out, lhs, rhs } => {
+                    let fop = match eff {
+                        Effect::VAddPD { .. } => "add",
+                        Effect::VMulPD { .. } => "mul",
+                        _ => "sub",
+                    };
+                    let lp = get_vslot_addr(b, &vtemps, lhs.id)?;
+                    let rp = get_vslot_addr(b, &vtemps, rhs.id)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dp = b.ins().stack_addr(types::I64, slot, 0);
+                    let fc = b.ins().iconst(types::I32, i64::from(fop_code(fop)?));
+                    let eb_c = b.ins().iconst(types::I32, 64);
+                    let w_c = b.ins().iconst(types::I32, 128);
+                    b.ins().call(fn_vfp_bin, &[dp, lp, rp, fc, eb_c, w_c]);
+                }
+                Effect::VFma {
+                    out,
+                    fma_op,
+                    elem_bits,
+                    width,
+                    a,
+                    b: vb,
+                    c: vc,
+                } => {
+                    let ap = get_vslot_addr(b, &vtemps, a.id)?;
+                    let bp = get_vslot_addr(b, &vtemps, vb.id)?;
+                    let cp = get_vslot_addr(b, &vtemps, vc.id)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dp = b.ins().stack_addr(types::I64, slot, 0);
+                    let fc = match fma_op.as_str() {
+                        "fmadd" => 0,
+                        "fmsub" => 1,
+                        "fnmadd" => 2,
+                        "fnmsub" => 3,
+                        _ => return Err(format!("unsupported v_fma {fma_op}")),
+                    };
+                    let fc_v = b.ins().iconst(types::I32, fc);
+                    let eb_c = b.ins().iconst(types::I32, i64::from(*elem_bits));
+                    let w_c = b.ins().iconst(types::I32, i64::from(*width));
+                    b.ins().call(fn_vfma, &[dp, ap, bp, cp, fc_v, eb_c, w_c]);
+                }
+                Effect::VShuffle {
+                    out,
+                    kind,
+                    width,
+                    lhs,
+                    rhs,
+                    imm8,
+                } => {
+                    let lp = get_vslot_addr(b, &vtemps, lhs.id)?;
+                    let rp = get_vslot_addr(b, &vtemps, rhs.id)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dp = b.ins().stack_addr(types::I64, slot, 0);
+                    let kc = match kind.as_str() {
+                        "pshufd" => 0,
+                        "pshufb" => 1,
+                        "broadcast_32" => 2,
+                        "broadcast_64" => 3,
+                        "perm2i128" => 4,
+                        _ => return Err(format!("unsupported v_shuffle {kind}")),
+                    };
+                    let k_v = b.ins().iconst(types::I32, kc);
+                    let w_c = b.ins().iconst(types::I32, i64::from(*width));
+                    let im_c = b.ins().iconst(types::I32, i64::from(*imm8));
+                    b.ins().call(fn_vshuffle, &[dp, lp, rp, k_v, w_c, im_c]);
+                }
+                Effect::VF64Cmp {
+                    zf,
+                    pf,
+                    cf,
+                    lhs,
+                    rhs,
+                }
+                | Effect::VF32Cmp {
+                    zf,
+                    pf,
+                    cf,
+                    lhs,
+                    rhs,
+                } => {
+                    let lp = get_vslot_addr(b, &vtemps, lhs.id)?;
+                    let rp = get_vslot_addr(b, &vtemps, rhs.id)?;
+                    let fref = if matches!(eff, Effect::VF64Cmp { .. }) {
+                        fn_vf64_cmp
+                    } else {
+                        fn_vf32_cmp
+                    };
+                    let call = b.ins().call(fref, &[lp, rp]);
+                    let bits = b.inst_results(call)[0];
+                    let zf_v = b.ins().band_imm(bits, 1);
+                    let pf_s = b.ins().ushr_imm(bits, 1);
+                    let pf_v = b.ins().band_imm(pf_s, 1);
+                    let cf_s = b.ins().ushr_imm(bits, 2);
+                    let cf_v = b.ins().band_imm(cf_s, 1);
+                    temps.insert(zf.id, zf_v);
+                    temps.insert(pf.id, pf_v);
+                    temps.insert(cf.id, cf_v);
+                }
+                Effect::VMovSD { out, dst, src } => {
+                    let dp_in = get_vslot_addr(b, &vtemps, dst.id)?;
+                    let sp_in = get_vslot_addr(b, &vtemps, src.id)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dp = b.ins().stack_addr(types::I64, slot, 0);
+                    copy32(b, dp, dp_in);
+                    let lo = b.ins().load(types::I64, MemFlags::trusted(), sp_in, 0);
+                    b.ins().store(MemFlags::trusted(), lo, dp, 0);
+                }
+                Effect::VMovSS { out, dst, src } => {
+                    let dp_in = get_vslot_addr(b, &vtemps, dst.id)?;
+                    let sp_in = get_vslot_addr(b, &vtemps, src.id)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dp = b.ins().stack_addr(types::I64, slot, 0);
+                    copy32(b, dp, dp_in);
+                    let lo = b.ins().load(types::I32, MemFlags::trusted(), sp_in, 0);
+                    b.ins().store(MemFlags::trusted(), lo, dp, 0);
+                }
+                Effect::VF64FromInt { out, dst, src } => {
+                    let dp_in = get_vslot_addr(b, &vtemps, dst.id)?;
+                    let sv = resolve_atom(b, &temps, src)?;
+                    let sw = ty_width(src.ty())?;
+                    let fval = if sw == 32 {
+                        let s32 = b.ins().ireduce(types::I32, sv);
+                        b.ins().fcvt_from_sint(types::F64, s32)
+                    } else {
+                        b.ins().fcvt_from_sint(types::F64, sv)
+                    };
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dp = b.ins().stack_addr(types::I64, slot, 0);
+                    copy32(b, dp, dp_in);
+                    b.ins().store(MemFlags::trusted(), fval, dp, 0);
+                }
+                Effect::VF64ToInt { out, src, .. } => {
+                    let sp_in = get_vslot_addr(b, &vtemps, src.id)?;
+                    let fv = b.ins().load(types::F64, MemFlags::trusted(), sp_in, 0);
+                    let dw = ty_width(out.ty)?;
+                    let iv = if dw == 32 {
+                        let i32v = b.ins().fcvt_to_sint_sat(types::I32, fv);
+                        b.ins().uextend(types::I64, i32v)
+                    } else {
+                        b.ins().fcvt_to_sint_sat(types::I64, fv)
+                    };
+                    temps.insert(out.id, iv);
+                }
+                Effect::VUnpackLo8 { out, lhs, rhs }
+                | Effect::VUnpackLo16 { out, lhs, rhs }
+                | Effect::VUnpackLo32 { out, lhs, rhs }
+                | Effect::VUnpackLo64 { out, lhs, rhs }
+                | Effect::VPminUB { out, lhs, rhs }
+                | Effect::VPminSW { out, lhs, rhs }
+                | Effect::VMulUDQ { out, lhs, rhs }
+                | Effect::VCmpGt32 { out, lhs, rhs } => {
+                    let kind = match eff {
+                        Effect::VUnpackLo8 { .. } => 0,
+                        Effect::VUnpackLo16 { .. } => 1,
+                        Effect::VUnpackLo32 { .. } => 2,
+                        Effect::VUnpackLo64 { .. } => 3,
+                        Effect::VPminUB { .. } => 4,
+                        Effect::VPminSW { .. } => 5,
+                        Effect::VMulUDQ { .. } => 8,
+                        _ => 9,
+                    };
+                    let lp = get_vslot_addr(b, &vtemps, lhs.id)?;
+                    let rp = get_vslot_addr(b, &vtemps, rhs.id)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dp = b.ins().stack_addr(types::I64, slot, 0);
+                    let kc = b.ins().iconst(types::I32, kind);
+                    let ic = b.ins().iconst(types::I32, 0);
+                    b.ins().call(fn_vlegacy, &[dp, lp, rp, kc, ic]);
+                }
+                Effect::VShuffleLo16 { out, src, imm8 } | Effect::VShuffle32 { out, src, imm8 } => {
+                    let kind = if matches!(eff, Effect::VShuffleLo16 { .. }) {
+                        6
+                    } else {
+                        7
+                    };
+                    let sp = get_vslot_addr(b, &vtemps, src.id)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dp = b.ins().stack_addr(types::I64, slot, 0);
+                    let kc = b.ins().iconst(types::I32, kind);
+                    let ic = b.ins().iconst(types::I32, i64::from(*imm8));
+                    b.ins().call(fn_vlegacy, &[dp, sp, sp, kc, ic]);
+                }
+                Effect::VPsllDImm { out, src, imm8 }
+                | Effect::VPsraDImm { out, src, imm8 }
+                | Effect::VPsrlDImm { out, src, imm8 } => {
+                    let sc = match eff {
+                        Effect::VPsllDImm { .. } => 0,
+                        Effect::VPsrlDImm { .. } => 1,
+                        _ => 2,
+                    };
+                    let sp = get_vslot_addr(b, &vtemps, src.id)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dp = b.ins().stack_addr(types::I64, slot, 0);
+                    let cnt = b.ins().iconst(types::I64, i64::from(*imm8));
+                    let sc_v = b.ins().iconst(types::I32, sc);
+                    let eb_c = b.ins().iconst(types::I32, 32);
+                    let w_c = b.ins().iconst(types::I32, 128);
+                    b.ins().call(fn_vint_shift, &[dp, sp, cnt, sc_v, eb_c, w_c]);
+                }
+                Effect::VF64CmpMask {
+                    out,
+                    dst,
+                    src,
+                    imm8,
+                } => {
+                    let ap = get_vslot_addr(b, &vtemps, dst.id)?;
+                    let bp = get_vslot_addr(b, &vtemps, src.id)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dp = b.ins().stack_addr(types::I64, slot, 0);
+                    let kc = b.ins().iconst(types::I32, 10);
+                    let ic = b.ins().iconst(types::I32, i64::from(*imm8));
+                    b.ins().call(fn_vlegacy, &[dp, ap, bp, kc, ic]);
+                }
+                Effect::VF64Sqrt { out, dst, src }
+                | Effect::VF32Sqrt { out, dst, src }
+                | Effect::VF64ToF32 { out, dst, src }
+                | Effect::VF32ToF64 { out, dst, src } => {
+                    let kind = match eff {
+                        Effect::VF64Sqrt { .. } => 11,
+                        Effect::VF32Sqrt { .. } => 12,
+                        Effect::VF64ToF32 { .. } => 13,
+                        _ => 14,
+                    };
+                    let ap = get_vslot_addr(b, &vtemps, dst.id)?;
+                    let bp = get_vslot_addr(b, &vtemps, src.id)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dp = b.ins().stack_addr(types::I64, slot, 0);
+                    let kc = b.ins().iconst(types::I32, kind);
+                    let ic = b.ins().iconst(types::I32, 0);
+                    b.ins().call(fn_vlegacy, &[dp, ap, bp, kc, ic]);
+                }
+                Effect::VF64Round {
+                    out,
+                    dst,
+                    src,
+                    mode,
+                } => {
+                    let ap = get_vslot_addr(b, &vtemps, dst.id)?;
+                    let bp = get_vslot_addr(b, &vtemps, src.id)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dp = b.ins().stack_addr(types::I64, slot, 0);
+                    let kc = b.ins().iconst(types::I32, 15);
+                    let ic = b.ins().iconst(types::I32, i64::from(*mode));
+                    b.ins().call(fn_vlegacy, &[dp, ap, bp, kc, ic]);
+                }
+                Effect::VF32FromInt { out, dst, src } => {
+                    let ap = get_vslot_addr(b, &vtemps, dst.id)?;
+                    let sv = resolve_atom(b, &temps, src)?;
+                    let sw = ty_width(src.ty())?;
+                    let sval = if sw == 32 {
+                        let s32 = b.ins().ireduce(types::I32, sv);
+                        b.ins().sextend(types::I64, s32)
+                    } else {
+                        sv
+                    };
+                    let f32v = b.ins().fcvt_from_sint(types::F32, sval);
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dp = b.ins().stack_addr(types::I64, slot, 0);
+                    copy32(b, dp, ap);
+                    b.ins().store(MemFlags::trusted(), f32v, dp, 0);
+                }
+                Effect::VPextrW { out, src, imm8 } => {
+                    let sp = get_vslot_addr(b, &vtemps, src.id)?;
+                    let kc = b.ins().iconst(types::I32, 0);
+                    let ic = b.ins().iconst(types::I32, i64::from(*imm8));
+                    let call = b.ins().call(fn_vscalar, &[sp, kc, ic]);
+                    temps.insert(out.id, b.inst_results(call)[0]);
+                }
+                Effect::VPmovmskb { out, src } => {
+                    let sp = get_vslot_addr(b, &vtemps, src.id)?;
+                    let kc = b.ins().iconst(types::I32, 1);
+                    let ic = b.ins().iconst(types::I32, 0);
+                    let call = b.ins().call(fn_vscalar, &[sp, kc, ic]);
+                    temps.insert(out.id, b.inst_results(call)[0]);
+                }
+                Effect::VF32ToInt { out, src, trunc } => {
+                    let sp = get_vslot_addr(b, &vtemps, src.id)?;
+                    let w = ty_width(out.ty)?;
+                    let flags = i64::from(*trunc) | if w == 64 { 2 } else { 0 };
+                    let kc = b.ins().iconst(types::I32, 2);
+                    let ic = b.ins().iconst(types::I32, flags);
+                    let call = b.ins().call(fn_vscalar, &[sp, kc, ic]);
+                    temps.insert(out.id, b.inst_results(call)[0]);
+                }
+                other => {
+                    return Err(format!(
+                        "Cranelift backend does not yet lower effect {:?} at pc=0x{pc:x}",
+                        std::mem::discriminant(other)
+                    ));
+                }
+            }
+        }
+
+        // Lower block terminator.
+        match &ir_blk.terminator {
+            Terminator::Goto { target } => {
+                jump_or_region_exit(b, target, "goto target")?;
+            }
+            Terminator::Branch { cond, yes, no } => {
+                let c = resolve_atom(b, &temps, cond)?;
+                let cz = b.ins().icmp_imm(IntCC::NotEqual, c, 0);
+                let (yb, y_stub) = resolve_branch_target(b, yes, "branch yes")?;
+                let (nb, n_stub) = resolve_branch_target(b, no, "branch no")?;
+                b.ins().brif(cz, yb, &[], nb, &[]);
+                fill_region_exit_stub(b, y_stub);
+                fill_region_exit_stub(b, n_stub);
+            }
+            Terminator::Call {
+                target,
+                return_pc,
+                stack_reg,
+            } => {
+                let idx = *reg_map
+                    .get(stack_reg)
+                    .ok_or_else(|| format!("undeclared stack reg {stack_reg}"))?;
+                let ridx = b.ins().iconst(types::I64, idx as i64);
+                let rpc = b.ins().iconst(types::I64, *return_pc as i64);
+                let pcv = b.ins().iconst(types::I64, pc as i64);
+                b.ins().call(fn_push64, &[vm_ptr, ridx, rpc, pcv]);
+                jump_or_region_exit(b, target, "call target")?;
+            }
+            Terminator::Ret {
+                target,
+                expected,
+                stack_reg,
+            } => {
+                let idx = *reg_map
+                    .get(stack_reg)
+                    .ok_or_else(|| format!("undeclared stack reg {stack_reg}"))?;
+                let ridx = b.ins().iconst(types::I64, idx as i64);
+                let pcv = b.ins().iconst(types::I64, pc as i64);
+                let call = b.ins().call(fn_pop64, &[vm_ptr, ridx, pcv]);
+                let popped = b.inst_results(call)[0];
+                let ok = b.ins().icmp_imm(IntCC::Equal, popped, *expected as i64);
+                let (dst, dst_stub) = resolve_branch_target(b, target, "ret target")?;
+                let bad_blk = b.create_block();
+                b.ins().brif(ok, dst, &[], bad_blk, &[]);
+                b.switch_to_block(bad_blk);
+                emit_fault(b, 125, pc);
+                emit_ret_fault(b, 125);
+                fill_region_exit_stub(b, dst_stub);
+            }
+            Terminator::DynamicCall {
+                target,
+                continuation,
+                stack_reg,
+            } => {
+                let idx = *reg_map
+                    .get(stack_reg)
+                    .ok_or_else(|| format!("undeclared stack reg {stack_reg}"))?;
+                let ridx = b.ins().iconst(types::I64, idx as i64);
+                let cpc = b.ins().iconst(types::I64, continuation.pc as i64);
+                let pcv = b.ins().iconst(types::I64, pc as i64);
+                b.ins().call(fn_push64, &[vm_ptr, ridx, cpc, pcv]);
+                let sp_off = VM_REGS_OFF + (idx as i32) * 16;
+                let cur_sp = b
+                    .ins()
+                    .load(types::I64, MemFlags::trusted(), vm_ptr, sp_off);
+                b.ins().call(fn_shadow_push, &[vm_ptr, cpc, cur_sp, pcv]);
+                jump_or_region_exit(b, target, "dynamic call target")?;
+            }
+            Terminator::DynamicRet { allowed, stack_reg } => {
+                let idx = *reg_map
+                    .get(stack_reg)
+                    .ok_or_else(|| format!("undeclared stack reg {stack_reg}"))?;
+                let sp_off = VM_REGS_OFF + (idx as i32) * 16;
+                let cur_sp = b
+                    .ins()
+                    .load(types::I64, MemFlags::trusted(), vm_ptr, sp_off);
+                let pcv = b.ins().iconst(types::I64, pc as i64);
+                let sc = b.ins().call(fn_shadow_pop, &[vm_ptr, cur_sp, pcv]);
+                let expected_pc = b.inst_results(sc)[0];
+                let ridx = b.ins().iconst(types::I64, idx as i64);
+                let popc = b.ins().call(fn_pop64, &[vm_ptr, ridx, pcv]);
+                let popped_pc = b.inst_results(popc)[0];
+                let same = b.ins().icmp(IntCC::Equal, expected_pc, popped_pc);
+                let dispatch_blk = b.create_block();
+                let bad_blk = b.create_block();
+                b.ins().brif(same, dispatch_blk, &[], bad_blk, &[]);
+                b.switch_to_block(bad_blk);
+                emit_fault(b, 125, pc);
+                emit_ret_fault(b, 125);
+                b.switch_to_block(dispatch_blk);
+                let _ = allowed;
+                emit_ret_continue(b, popped_pc, pcv);
+            }
+            Terminator::IndirectCall {
+                target,
+                continuation,
+                stack_reg,
+                allowed,
+            } => {
+                let tpc = resolve_atom(b, &temps, target)?;
+                let idx = *reg_map
+                    .get(stack_reg)
+                    .ok_or_else(|| format!("undeclared stack reg {stack_reg}"))?;
+                let ridx = b.ins().iconst(types::I64, idx as i64);
+                let cpc = b.ins().iconst(types::I64, continuation.pc as i64);
+                let pcv = b.ins().iconst(types::I64, pc as i64);
+                b.ins().call(fn_push64, &[vm_ptr, ridx, cpc, pcv]);
+                let sp_off = VM_REGS_OFF + (idx as i32) * 16;
+                let cur_sp = b
+                    .ins()
+                    .load(types::I64, MemFlags::trusted(), vm_ptr, sp_off);
+                b.ins().call(fn_shadow_push, &[vm_ptr, cpc, cur_sp, pcv]);
+                let pcv_d = b.ins().iconst(types::I64, pc as i64);
+                if allowed.is_empty() || !allowed.iter().all(|k| block_map.contains_key(k)) {
+                    emit_ret_continue(b, tpc, pcv_d);
+                } else {
+                    let mut targets: Vec<(u64, ClBlock)> = allowed
+                        .iter()
+                        .filter_map(|k| block_map.get(k).map(|&cb| (k.pc, cb)))
+                        .collect();
+                    targets.sort_by_key(|(p, _)| *p);
+                    targets.dedup_by_key(|(p, _)| *p);
+                    emit_pc_bsearch(b, tpc, &targets, pcv_d, fn_fault, modular_out_ptr);
+                }
+            }
+            Terminator::IndirectJump { target, allowed } => {
+                let tpc = resolve_atom(b, &temps, target)?;
+                let pcv_d = b.ins().iconst(types::I64, pc as i64);
+                if allowed.is_empty() || !allowed.iter().all(|k| block_map.contains_key(k)) {
+                    emit_ret_continue(b, tpc, pcv_d);
+                } else {
+                    let mut targets: Vec<(u64, ClBlock)> = allowed
+                        .iter()
+                        .filter_map(|k| block_map.get(k).map(|&cb| (k.pc, cb)))
+                        .collect();
+                    targets.sort_by_key(|(p, _)| *p);
+                    targets.dedup_by_key(|(p, _)| *p);
+                    emit_pc_bsearch(b, tpc, &targets, pcv_d, fn_fault, modular_out_ptr);
+                }
+            }
+            Terminator::Syscall {
+                service,
+                args,
+                result_reg,
+                next,
+                set_regs,
+                undef_regs,
+                undef_flags,
+            } => {
+                let sid = syscall_id(service)
+                    .ok_or_else(|| format!("unsupported Cranelift syscall {service}"))?;
+                let mut call_args = Vec::with_capacity(9);
+                call_args.push(vm_ptr);
+                call_args.push(b.ins().iconst(types::I64, sid as i64));
+                for i in 0..6 {
+                    if let Some(a) = args.get(i) {
+                        call_args.push(resolve_atom(b, &temps, a)?);
+                    } else {
+                        call_args.push(b.ins().iconst(types::I64, 0));
+                    }
+                }
+                call_args.push(b.ins().iconst(types::I64, pc as i64));
+                let call = b.ins().call(fn_syscall, &call_args);
+                let rv = b.inst_results(call)[0];
+                let ridx = *reg_map
+                    .get(result_reg)
+                    .ok_or_else(|| format!("undeclared result reg {result_reg}"))?;
+                let roff = VM_REGS_OFF + (ridx as i32) * 16;
+                b.ins().store(MemFlags::trusted(), rv, vm_ptr, roff);
+                let all1 = b.ins().iconst(types::I64, -1i64);
+                b.ins().store(MemFlags::trusted(), all1, vm_ptr, roff + 8);
+                for (rname, atom) in set_regs {
+                    let sidx = *reg_map
+                        .get(rname)
+                        .ok_or_else(|| format!("undeclared set_reg {rname}"))?;
+                    let sv = resolve_atom(b, &temps, atom)?;
+                    let soff = VM_REGS_OFF + (sidx as i32) * 16;
+                    b.ins().store(MemFlags::trusted(), sv, vm_ptr, soff);
+                    b.ins().store(MemFlags::trusted(), all1, vm_ptr, soff + 8);
+                }
+                let zero = b.ins().iconst(types::I64, 0);
+                for rname in undef_regs {
+                    if let Some(&uidx) = reg_map.get(rname) {
+                        let uoff = VM_REGS_OFF + (uidx as i32) * 16;
+                        b.ins().store(MemFlags::trusted(), zero, vm_ptr, uoff + 8);
+                    }
+                }
+                let z8 = b.ins().iconst(types::I8, 0);
+                for fname in undef_flags {
+                    if let Some(fi) = flag_index(fname) {
+                        b.ins().store(
+                            MemFlags::trusted(),
+                            z8,
+                            vm_ptr,
+                            VM_FLAGS_OFF + (fi as i32) * 2 + 1,
+                        );
+                    }
+                }
+                jump_or_region_exit(b, next, "syscall next")?;
+            }
+            Terminator::Exit { status } => {
+                let st = resolve_atom(b, &temps, status)?;
+                let masked = b.ins().band_imm(st, 0xff);
+                emit_ret_exit(b, masked);
+            }
+            Terminator::GuestTrap => {
+                emit_fault(b, 125, pc);
+                emit_ret_fault(b, 125);
+            }
+            Terminator::UnimplementedTrap {
+                kind,
+                pc: tpc,
+                text,
+            } => {
+                let msg = format!("{kind}: {text}");
+                let did = alloc_msg(module, &msg)?;
+                let gv = module.declare_data_in_func(did, b.func);
+                let mptr = b.ins().global_value(types::I64, gv);
+                let c124 = b.ins().iconst(types::I64, 124);
+                let pcv = b.ins().iconst(types::I64, *tpc as i64);
+                b.ins().call(fn_fault, &[c124, pcv, mptr]);
+                emit_ret_fault(b, 124);
+            }
+            Terminator::LinkCall { .. } | Terminator::LinkRet { .. } => {
+                return Err("LinkCall/LinkRet not supported in x86-64 Cranelift backend".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn emit_alu_flag(
@@ -2069,12 +2522,22 @@ fn emit_pc_bsearch(
     targets: &[(u64, ClBlock)],
     fault_pc: ClValue,
     fn_fault: cranelift_codegen::ir::FuncRef,
+    modular_out_ptr: Option<ClValue>,
 ) {
-    if targets.is_empty() {
+    let emit_miss = |b: &mut FunctionBuilder<'_>| {
         let c125 = b.ins().iconst(types::I64, 125);
         let null = b.ins().iconst(types::I64, 0);
         b.ins().call(fn_fault, &[c125, fault_pc, null]);
-        b.ins().return_(&[c125]);
+        if let Some(out_ptr) = modular_out_ptr {
+            b.ins().store(MemFlags::trusted(), c125, out_ptr, 0);
+            let c2 = b.ins().iconst(types::I64, 2);
+            b.ins().return_(&[c2]);
+        } else {
+            b.ins().return_(&[c125]);
+        }
+    };
+    if targets.is_empty() {
+        emit_miss(b);
         return;
     }
     if targets.len() <= 4 {
@@ -2084,10 +2547,7 @@ fn emit_pc_bsearch(
             b.ins().brif(eq, cand_blk, &[], next_chk, &[]);
             b.switch_to_block(next_chk);
         }
-        let c125 = b.ins().iconst(types::I64, 125);
-        let null = b.ins().iconst(types::I64, 0);
-        b.ins().call(fn_fault, &[c125, fault_pc, null]);
-        b.ins().return_(&[c125]);
+        emit_miss(b);
         return;
     }
     let mid = targets.len() / 2;
@@ -2100,7 +2560,14 @@ fn emit_pc_bsearch(
     b.ins().brif(lt, lo_blk, &[], ge_blk, &[]);
 
     b.switch_to_block(lo_blk);
-    emit_pc_bsearch(b, target_pc, &targets[..mid], fault_pc, fn_fault);
+    emit_pc_bsearch(
+        b,
+        target_pc,
+        &targets[..mid],
+        fault_pc,
+        fn_fault,
+        modular_out_ptr,
+    );
 
     b.switch_to_block(ge_blk);
     let eq = b.ins().icmp_imm(IntCC::Equal, target_pc, mid_pc as i64);
@@ -2108,7 +2575,14 @@ fn emit_pc_bsearch(
     b.ins().brif(eq, mid_blk, &[], hi_blk, &[]);
 
     b.switch_to_block(hi_blk);
-    emit_pc_bsearch(b, target_pc, &targets[mid + 1..], fault_pc, fn_fault);
+    emit_pc_bsearch(
+        b,
+        target_pc,
+        &targets[mid + 1..],
+        fault_pc,
+        fn_fault,
+        modular_out_ptr,
+    );
 }
 
 /// Extra link options for native bridges (Linux dynamic, Win32, SDL2 Android APK, Vulkan).

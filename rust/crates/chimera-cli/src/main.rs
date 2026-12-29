@@ -211,6 +211,7 @@ fn run() -> Result<(), String> {
             let cl_cfg = CraneliftConfig {
                 android,
                 opt_level: if do_opt { "speed" } else { "none" },
+                ..Default::default()
             };
             let artifact = compile_aarch64_object(&program, &cl_cfg)?;
             if let Some(obj_path) = &emit_obj {

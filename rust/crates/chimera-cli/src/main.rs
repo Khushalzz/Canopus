@@ -41,45 +41,7 @@ enum LiftMode {
     Superset,
 }
 
-fn fnv1a_64_update(mut h: u64, data: &[u8]) -> u64 {
-    for &b in data {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compute_obj_cache_key(
-    raw: &[u8],
-    target: &str,
-    do_opt: bool,
-    region_budget: usize,
-    lift_mode: &str,
-    recover_seeds: bool,
-    dynamic_elf: bool,
-    allow_traps: bool,
-) -> String {
-    let mut h1: u64 = 0xcbf29ce484222325;
-    let mut h2: u64 = 0x84222325cbf29ce4;
-    let meta = format!(
-        "canopus-v3-cache-v1|ver={}|target={}|opt={}|rb={}|lm={}|rs={}|dyn={}|traps={}|len={}",
-        env!("CARGO_PKG_VERSION"),
-        target,
-        do_opt,
-        region_budget,
-        lift_mode,
-        recover_seeds,
-        dynamic_elf,
-        allow_traps,
-        raw.len()
-    );
-    h1 = fnv1a_64_update(h1, meta.as_bytes());
-    h1 = fnv1a_64_update(h1, raw);
-    h2 = fnv1a_64_update(h2, raw);
-    h2 = fnv1a_64_update(h2, meta.as_bytes());
-    format!("{h1:016x}{h2:016x}")
-}
+mod cache;
 
 fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
@@ -241,7 +203,7 @@ fn run() -> Result<(), String> {
         if let Some(parent) = input.parent() {
             pe_opts.dll_search_dirs.push(parent.to_path_buf());
         }
-        pe_opts.dll_search_dirs.extend(dll_dirs);
+        pe_opts.dll_search_dirs.extend(dll_dirs.iter().cloned());
         let pe = load_pe32_plus_from_path(&input, &pe_opts)
             .map_err(|e| format!("pe_loader error: {e}"))?;
         let mut seeds: BTreeSet<u64> = BTreeSet::new();
@@ -287,7 +249,7 @@ fn run() -> Result<(), String> {
         )
     } else if dynamic_elf {
         let mut dcfg = DynLoadConfig::default();
-        dcfg.search_paths.extend(lib_paths);
+        dcfg.search_paths.extend(lib_paths.iter().cloned());
         let resolved = resolve_dyn_closure(&raw, Some(&input), &dcfg)
             .map_err(|e| format!("dyn_elf error: {e}"))?;
         let mut seeds: BTreeSet<u64> = BTreeSet::new();
@@ -355,7 +317,7 @@ fn run() -> Result<(), String> {
         allow_unimplemented_traps: allow_traps,
         linux_runtime: !is_pe,
         dynamic_calls: is_pe || dynamic_elf || !extra_seeds.is_empty(),
-        extra_seeds,
+        extra_seeds: extra_seeds.clone(),
         ..Default::default()
     };
 
@@ -419,46 +381,28 @@ fn run() -> Result<(), String> {
                 LiftMode::Recursive => "recursive",
                 LiftMode::Superset => "superset",
             };
-            let cache_key = compute_obj_cache_key(
-                &raw,
-                &target,
-                do_opt,
-                region_budget,
-                lift_mode_str,
-                recover_seeds,
-                dynamic_elf,
-                allow_traps,
-            );
-            let cached_obj_path = cache_dir.as_ref().map(|d| d.join(format!("{cache_key}.o")));
-            let cached_rt_path = cache_dir
-                .as_ref()
-                .map(|d| d.join(format!("{cache_key}.rt.c")));
-            let artifact = if let (Some(cp), Some(rp)) = (&cached_obj_path, &cached_rt_path) {
-                if cp.exists() && rp.exists() {
+            let artifact = if let Some(cdir) = &cache_dir {
+                let cache_key = cache::compute_cache_key(&cache::CacheKeyInputs {
+                    raw_binary: &raw,
+                    program: &program,
+                    target: &target,
+                    do_opt,
+                    region_budget,
+                    lift_mode: lift_mode_str,
+                    recover_seeds,
+                    dynamic_elf,
+                    allow_traps,
+                    max_blocks,
+                    extra_seeds: &extra_seeds,
+                    lib_paths: &lib_paths,
+                    dll_dirs: &dll_dirs,
+                });
+                if let Some(art) = cache::read_verified_cache(cdir, &cache_key) {
                     cache_hit = true;
-                    chimera_codegen::CraneliftArtifact {
-                        object_bytes: fs::read(cp)
-                            .map_err(|e| format!("cache read {}: {e}", cp.display()))?,
-                        runtime_c: fs::read_to_string(rp)
-                            .map_err(|e| format!("cache read {}: {e}", rp.display()))?,
-                        target_triple: target.clone(),
-                        block_count: program.blocks.len(),
-                        region_count: 1,
-                        region_hashes: Vec::new(),
-                    }
+                    art
                 } else {
                     let art = compile_aarch64_object(&program, &cl_cfg)?;
-                    if let Some(parent) = cp.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    let tmp_o = cp.with_extension("o.tmp");
-                    let tmp_r = rp.with_extension("c.tmp");
-                    if fs::write(&tmp_o, &art.object_bytes).is_ok()
-                        && fs::write(&tmp_r, &art.runtime_c).is_ok()
-                    {
-                        let _ = fs::rename(&tmp_o, cp);
-                        let _ = fs::rename(&tmp_r, rp);
-                    }
+                    cache::write_verified_cache(cdir, &cache_key, &art);
                     art
                 }
             } else {

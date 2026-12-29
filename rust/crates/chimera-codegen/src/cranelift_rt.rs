@@ -47,6 +47,7 @@ pub fn emit_runtime_c(program: &Program, reg_map: &HashMap<String, usize>) -> St
 #include <time.h>
 #include <errno.h>
 #include <poll.h>
+#include <pthread.h>
 #ifdef __ANDROID__
 #include <android/log.h>
 #define CHIMERA_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "ChimeraRT", __VA_ARGS__)
@@ -244,6 +245,13 @@ void chimera_rt_fault(int64_t code, uint64_t pc, const char *msg) {
     // Checked guest memory translation & helpers
     c.push_str(
         r#"
+/* Process-global thread-safe shared guest address space (Canopus V4 P0). */
+static pthread_mutex_t   g_chimera_mem_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t          *g_chimera_arena_mem = NULL;
+static uint64_t          g_chimera_arena_used = 0;
+static ChimeraHostRegion g_chimera_host_regions[CHIMERA_HOST_REGIONS_MAX];
+static uint32_t          g_chimera_host_region_count = 0;
+
 static uint8_t *chimera_map_checked(ChimeraVm *vm, uint64_t addr, uint64_t len, int write, uint64_t pc) {
     if (len == 0 || addr + len < addr) chimera_rt_fault(125, pc, "address overflow");
 #if CHIMERA_HAS_STACK
@@ -270,18 +278,39 @@ static uint8_t *chimera_map_checked(ChimeraVm *vm, uint64_t addr, uint64_t len, 
             return chimera_segs[i].data + (addr - lo);
         }
     }
-    if (vm->arena_mem && addr >= CHIMERA_ARENA_BASE && (addr - CHIMERA_ARENA_BASE) + len <= vm->arena_used) {
-        return vm->arena_mem + (addr - CHIMERA_ARENA_BASE);
+    uint8_t *arena = __atomic_load_n(&g_chimera_arena_mem, __ATOMIC_ACQUIRE);
+    uint64_t used  = __atomic_load_n(&g_chimera_arena_used, __ATOMIC_ACQUIRE);
+    if (!arena && vm && vm->arena_mem) {
+        arena = vm->arena_mem;
+        used  = vm->arena_used;
     }
-    for (uint32_t i = 0; i < vm->host_region_count; i++) {
-        const ChimeraHostRegion *r = &vm->host_regions[i];
-        if (!r->active) continue;
-        if (addr >= r->base && (addr - r->base) + len <= r->len) {
+    if (arena && addr >= CHIMERA_ARENA_BASE && (addr - CHIMERA_ARENA_BASE) + len <= used) {
+        return arena + (addr - CHIMERA_ARENA_BASE);
+    }
+    uint32_t hr_count = __atomic_load_n(&g_chimera_host_region_count, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < hr_count; i++) {
+        if (!__atomic_load_n(&g_chimera_host_regions[i].active, __ATOMIC_ACQUIRE)) continue;
+        uint64_t base = g_chimera_host_regions[i].base;
+        uint64_t rlen = g_chimera_host_regions[i].len;
+        if (addr >= base && (addr - base) + len <= rlen) {
             uint8_t need = write ? CHIMERA_PF_W : CHIMERA_PF_R;
-            if ((r->flags & need) == 0) {
+            if ((g_chimera_host_regions[i].flags & need) == 0) {
                 chimera_rt_fault(125, pc, write ? "write to read-only bridge region" : "read from non-readable bridge region");
             }
             return (uint8_t *)(uintptr_t)addr;
+        }
+    }
+    if (vm) {
+        for (uint32_t i = 0; i < vm->host_region_count; i++) {
+            const ChimeraHostRegion *r = &vm->host_regions[i];
+            if (!r->active) continue;
+            if (addr >= r->base && (addr - r->base) + len <= r->len) {
+                uint8_t need = write ? CHIMERA_PF_W : CHIMERA_PF_R;
+                if ((r->flags & need) == 0) {
+                    chimera_rt_fault(125, pc, write ? "write to read-only bridge region" : "read from non-readable bridge region");
+                }
+                return (uint8_t *)(uintptr_t)addr;
+            }
         }
     }
     chimera_rt_fault(125, pc, "unmapped guest memory access");
@@ -289,43 +318,55 @@ static uint8_t *chimera_map_checked(ChimeraVm *vm, uint64_t addr, uint64_t len, 
 }
 
 int chimera_rt_register_host_region(ChimeraVm *vm, uint64_t base, uint64_t len, uint8_t flags, uint16_t tag) {
-    if (!vm || base == 0 || len == 0 || base + len < base) return -1;
-    for (uint32_t i = 0; i < vm->host_region_count; i++) {
-        if (vm->host_regions[i].active && vm->host_regions[i].base == base) {
-            vm->host_regions[i].len = len;
-            vm->host_regions[i].flags = flags;
-            vm->host_regions[i].tag = tag;
+    if (base == 0 || len == 0 || base + len < base) return -1;
+    pthread_mutex_lock(&g_chimera_mem_lock);
+    uint32_t count = g_chimera_host_region_count;
+    for (uint32_t i = 0; i < count; i++) {
+        if (g_chimera_host_regions[i].active && g_chimera_host_regions[i].base == base) {
+            g_chimera_host_regions[i].len = len;
+            g_chimera_host_regions[i].flags = flags;
+            g_chimera_host_regions[i].tag = tag;
+            pthread_mutex_unlock(&g_chimera_mem_lock);
             return 0;
         }
     }
-    for (uint32_t i = 0; i < vm->host_region_count; i++) {
-        if (!vm->host_regions[i].active) {
-            vm->host_regions[i].base = base;
-            vm->host_regions[i].len = len;
-            vm->host_regions[i].flags = flags;
-            vm->host_regions[i].tag = tag;
-            vm->host_regions[i].active = 1;
+    for (uint32_t i = 0; i < count; i++) {
+        if (!g_chimera_host_regions[i].active) {
+            g_chimera_host_regions[i].base = base;
+            g_chimera_host_regions[i].len = len;
+            g_chimera_host_regions[i].flags = flags;
+            g_chimera_host_regions[i].tag = tag;
+            __atomic_store_n(&g_chimera_host_regions[i].active, 1, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&g_chimera_mem_lock);
             return 0;
         }
     }
-    if (vm->host_region_count >= CHIMERA_HOST_REGIONS_MAX) return -1;
-    uint32_t idx = vm->host_region_count++;
-    vm->host_regions[idx].base = base;
-    vm->host_regions[idx].len = len;
-    vm->host_regions[idx].flags = flags;
-    vm->host_regions[idx].tag = tag;
-    vm->host_regions[idx].active = 1;
+    if (count >= CHIMERA_HOST_REGIONS_MAX) {
+        pthread_mutex_unlock(&g_chimera_mem_lock);
+        return -1;
+    }
+    g_chimera_host_regions[count].base = base;
+    g_chimera_host_regions[count].len = len;
+    g_chimera_host_regions[count].flags = flags;
+    g_chimera_host_regions[count].tag = tag;
+    __atomic_store_n(&g_chimera_host_regions[count].active, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_chimera_host_region_count, count + 1, __ATOMIC_RELEASE);
+    (void)vm;
+    pthread_mutex_unlock(&g_chimera_mem_lock);
     return 0;
 }
 
 void chimera_rt_unregister_host_region(ChimeraVm *vm, uint64_t base) {
-    if (!vm) return;
-    for (uint32_t i = 0; i < vm->host_region_count; i++) {
-        if (vm->host_regions[i].active && vm->host_regions[i].base == base) {
-            vm->host_regions[i].active = 0;
-            return;
+    (void)vm;
+    pthread_mutex_lock(&g_chimera_mem_lock);
+    uint32_t count = g_chimera_host_region_count;
+    for (uint32_t i = 0; i < count; i++) {
+        if (g_chimera_host_regions[i].active && g_chimera_host_regions[i].base == base) {
+            __atomic_store_n(&g_chimera_host_regions[i].active, 0, __ATOMIC_RELEASE);
+            break;
         }
     }
+    pthread_mutex_unlock(&g_chimera_mem_lock);
 }
 
 uint8_t *chimera_rt_host_ptr(ChimeraVm *vm, uint64_t addr, uint64_t len, int write, uint64_t pc) {
@@ -334,12 +375,34 @@ uint8_t *chimera_rt_host_ptr(ChimeraVm *vm, uint64_t addr, uint64_t len, int wri
 
 uint64_t chimera_rt_alloc_arena(ChimeraVm *vm, uint64_t size, uint64_t align) {
     if (align < 8) align = 8;
-    if (!vm->arena_mem) vm->arena_mem = (uint8_t *)calloc(1, CHIMERA_ARENA_SIZE);
-    if (!vm->arena_mem) return 0;
-    uint64_t cur = (vm->arena_used + (align - 1)) & ~(align - 1);
-    if (size == 0 || cur + size > CHIMERA_ARENA_SIZE || cur + size < cur) return 0;
+    if (size == 0) return 0;
+    pthread_mutex_lock(&g_chimera_mem_lock);
+    if (!g_chimera_arena_mem) {
+        if (vm && vm->arena_mem) {
+            g_chimera_arena_mem = vm->arena_mem;
+            g_chimera_arena_used = vm->arena_used;
+        } else {
+            uint8_t *mem = (uint8_t *)calloc(1, CHIMERA_ARENA_SIZE);
+            if (!mem) {
+                pthread_mutex_unlock(&g_chimera_mem_lock);
+                return 0;
+            }
+            __atomic_store_n(&g_chimera_arena_mem, mem, __ATOMIC_RELEASE);
+        }
+    }
+    uint64_t cur = (g_chimera_arena_used + (align - 1)) & ~(align - 1);
+    if (cur + size > CHIMERA_ARENA_SIZE || cur + size < cur) {
+        pthread_mutex_unlock(&g_chimera_mem_lock);
+        return 0;
+    }
     uint64_t va = CHIMERA_ARENA_BASE + cur;
-    vm->arena_used = cur + size;
+    uint64_t next = cur + size;
+    __atomic_store_n(&g_chimera_arena_used, next, __ATOMIC_RELEASE);
+    if (vm) {
+        vm->arena_mem = g_chimera_arena_mem;
+        vm->arena_used = next;
+    }
+    pthread_mutex_unlock(&g_chimera_mem_lock);
     return va;
 }
 

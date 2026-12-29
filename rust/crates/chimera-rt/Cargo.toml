@@ -11,3 +11,7 @@ description = "Pure-Rust Win32 runtime layer (16KB-safe virtual heap, sandboxed 
 [dependencies]
 chimera-abi = { path = "../chimera-abi" }
 thiserror.workspace = true
+cap-std.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true

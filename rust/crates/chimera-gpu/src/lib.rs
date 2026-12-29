@@ -2,6 +2,12 @@
 //! Backend-agnostic GPU command-buffer IR, Adreno 619 pipeline cache, and D3D11 COM-style shims
 //! backed by `chimera-shader` DXBC SM4/SM5 metadata parsing and SPIR-V 1.3 translation.
 
+pub mod capability;
+pub use capability::{
+    select_audio_backend, select_graphics_backend, CapabilityError, GuestGraphicsApi,
+    HostAudioBackend, HostGraphicsBackend, VulkanProbe,
+};
+
 use chimera_abi::media::{MediaError, SpirvModule};
 use chimera_shader::{translate_dxbc, CbDecl, ShaderStage, SignatureElement, D3D_NAME_POSITION};
 use std::collections::BTreeMap;

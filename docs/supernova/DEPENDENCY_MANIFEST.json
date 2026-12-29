@@ -1,0 +1,87 @@
+{
+  "schema": "canopus-supernova-dependency-manifest-1.0",
+  "generated_at": "2026-12-29",
+  "baseline_commit": "063011e",
+  "eclipse_merged_commit": "1a9cd95",
+  "components": [
+    {
+      "name": "rustix",
+      "workstream": "AEGIS",
+      "upstream": "https://github.com/bytecodealliance/rustix",
+      "version": "1.1.7",
+      "license": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+      "msrv": "1.65",
+      "status": "integrated",
+      "crate": "chimera-rt",
+      "role": "Safe host OS page_size, getpid, and monotonic clock_gettime syscalls under #![forbid(unsafe_code)]"
+    },
+    {
+      "name": "cap-std",
+      "workstream": "AEGIS",
+      "upstream": "https://github.com/cap-std/cap-std",
+      "version": "3.4.6",
+      "license": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+      "msrv": "1.88-verified",
+      "status": "integrated",
+      "crate": "chimera-rt",
+      "role": "Kernel-enforced capability-scoped VirtualFdTable blocking .. traversal and symlink escapes"
+    },
+    {
+      "name": "Ghidra SLEIGH / P-code",
+      "workstream": "PROMETHEUS",
+      "upstream": "https://github.com/NationalSecurityAgency/ghidra",
+      "version": "12.2 (offline P-code model + 11.0.3 rule table)",
+      "license": "Apache-2.0",
+      "status": "integrated_lowerer",
+      "crate": "chimera-lift",
+      "role": "Generic P-code -> Canopus IR lowering engine (pcode_lower.rs) with fail-closed CALLOTHER"
+    },
+    {
+      "name": "Z3 QF_BV SMT",
+      "workstream": "SENTINEL",
+      "upstream": "https://github.com/Z3Prover/z3",
+      "version": "5.5.0",
+      "license": "MIT",
+      "status": "integrated",
+      "crate": "tools/v3/z3_validator.py",
+      "role": "Bounded block-level semantic refinement with UNSAT/SAT/UNKNOWN/UNMODELED and mandatory negative controls"
+    },
+    {
+      "name": "Win32Metadata",
+      "workstream": "ATLAS",
+      "upstream": "https://github.com/microsoft/win32metadata",
+      "version": "v71.0.45-preview",
+      "license": "MIT",
+      "status": "integrated_codegen",
+      "crate": "chimera-abi",
+      "role": "Offline COM vtable & Win64 -> AAPCS64/RV64 ABI bridge generator (gen_com_vtables.py -> com_vtable.rs)"
+    },
+    {
+      "name": "DXVK Native / VKD3D-Proton / FAudio",
+      "workstream": "SPECTRA",
+      "upstream": "https://github.com/doitsujin/dxvk | https://github.com/fna-xna/faudio",
+      "version": "DXVK Native v1.10.3 (Vulkan 1.1) | VKD3D-Proton v2.14.1 (LGPL-2.1 dynamic, Vulkan 1.3+) | FAudio 26.12 (zlib)",
+      "license": "zlib / LGPL-2.1-or-later (dynamic only)",
+      "status": "capability_routed",
+      "crate": "chimera-gpu",
+      "role": "Runtime Vulkan 1.1/1.3 + extension capability router enforcing Adreno 619 floor and FAudio XAudio2 path"
+    },
+    {
+      "name": "mimalloc",
+      "workstream": "AEGIS",
+      "upstream": "https://github.com/microsoft/mimalloc",
+      "version": "3.7.3",
+      "license": "MIT",
+      "status": "evaluated_deferred",
+      "role": "Per-thread external-arena guest heap candidate (requires 32 MiB min arena / 256 MiB alignment; Canopus coalescing free-list used for 4 KiB sub-page protection)"
+    },
+    {
+      "name": "libsla / Jingle / Berkeley SoftFloat-3 / Relink elf_loader / libffi",
+      "workstream": "PROMETHEUS / ATLAS",
+      "upstream": "https://github.com/mnemonikr/libsla | https://github.com/toolchainz/jingle | https://github.com/ucb-bar/berkeley-softfloat-3 | https://github.com/weizhiao/Relink | https://github.com/libffi/libffi",
+      "license": "Apache-2.0 / MIT / BSD-3-Clause",
+      "status": "evaluated_next_milestone",
+      "role": "Queued for Milestone 2: static C++ SLEIGH .sla decoding, Rust Z3 crate, C SoftFloat-3 extF80 oracle, Relink ELF dynamic loader, and libffi cold-path fallback"
+    }
+  ]
+}

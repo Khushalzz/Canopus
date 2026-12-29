@@ -26,6 +26,43 @@ pub const GUEST_DLL_END: u64 = 0x1000_0000;
 pub const GUEST_DLL_STRIDE: u64 = 0x0010_0000;
 /// Exclusive end of the synthetic Win32 stub range.
 pub const WIN32_STUB_END: u64 = chimera_abi::WIN32_DYNAMIC_STUB_BASE;
+/// Writable guest data segment for MSVCRT/UCRT imported data variables (`_fmode`, `_commode`, etc.).
+pub const WIN32_CRT_DATA_BASE: u64 = 0x6F00_0000;
+const WIN32_CRT_DATA_SIZE: usize = 0x1000;
+const WIN32_CRT_DATA_STRIDE: u64 = 64;
+
+fn is_crt_data_import(dll: &str, symbol: &str) -> bool {
+    let norm = normalize_dll_name(dll);
+    let is_crt = norm == "msvcrt.dll"
+        || norm == "ucrtbase.dll"
+        || norm.starts_with("api-ms-win-crt-")
+        || norm.starts_with("vcruntime")
+        || norm.starts_with("msvcr");
+    if !is_crt {
+        return false;
+    }
+    matches!(
+        symbol,
+        "_fmode"
+            | "_commode"
+            | "_acmdln"
+            | "_wcmdln"
+            | "_environ"
+            | "__initenv"
+            | "__winitenv"
+            | "__argc"
+            | "__argv"
+            | "__wargv"
+            | "_iob"
+            | "_daylight"
+            | "_timezone"
+            | "_tzname"
+            | "_pctype"
+            | "__mb_cur_max"
+            | "_sys_nerr"
+            | "_sys_errlist"
+    )
+}
 
 const MAX_ZERO_PAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TLS_CALLBACKS: usize = 256;
@@ -139,6 +176,8 @@ struct LoaderState {
     meta: Win32MetaRegistry,
     next_dll_base: u64,
     next_stub_va: u64,
+    next_crt_data_va: u64,
+    crt_data_used: bool,
     stub_index_by_key: BTreeMap<(String, String), u64>,
     external_stubs: Vec<ExternalStub>,
     stub_map: BTreeMap<u64, (String, String)>,
@@ -549,6 +588,18 @@ impl LoaderState {
             let tier = self.meta.resolve(dll, symbol).ok().map(|m| m.tier);
             return Ok((existing, tier));
         }
+        if is_crt_data_import(dll, symbol) {
+            let data_va = self.next_crt_data_va;
+            if data_va + WIN32_CRT_DATA_STRIDE > WIN32_CRT_DATA_BASE + WIN32_CRT_DATA_SIZE as u64 {
+                return Err(LoadError::Unsupported(
+                    "Win32 CRT data import region exhausted".into(),
+                ));
+            }
+            self.next_crt_data_va = data_va + WIN32_CRT_DATA_STRIDE;
+            self.crt_data_used = true;
+            self.stub_index_by_key.insert(key, data_va);
+            return Ok((data_va, None));
+        }
 
         let resolved = self.meta.resolve(dll, symbol);
         let (stub_dll, arg_count, fp_args, has_fp_ret, tier) = match resolved {
@@ -814,6 +865,8 @@ pub fn load_pe32_plus_with_options(
         meta: Win32MetaRegistry::with_defaults(),
         next_dll_base: GUEST_DLL_BASE,
         next_stub_va: WIN32_STUB_BASE,
+        next_crt_data_va: WIN32_CRT_DATA_BASE,
+        crt_data_used: false,
         stub_index_by_key: BTreeMap::new(),
         external_stubs: Vec::new(),
         stub_map: BTreeMap::new(),
@@ -833,6 +886,39 @@ pub fn load_pe32_plus_with_options(
     }
 
     let mut combined_segments = main_mod.segments;
+    // Map PE headers at image_base (real Windows maps SizeOfHeaders as read-only at ImageBase;
+    // standard MinGW/MSVC CRT startup inspects MZ/PE headers via __ImageBase).
+    let hdr_len = pe
+        .header
+        .optional_header
+        .as_ref()
+        .map(|oh| oh.windows_fields.size_of_headers as usize)
+        .unwrap_or(0x1000)
+        .min(bytes.len())
+        .max(0x200.min(bytes.len()));
+    if hdr_len > 0
+        && !combined_segments
+            .iter()
+            .any(|seg| seg.vaddr == main_mod.image_base)
+    {
+        combined_segments.insert(
+            0,
+            Segment {
+                vaddr: main_mod.image_base,
+                memsz: hdr_len as u64,
+                data: bytes[..hdr_len].to_vec(),
+                flags: 4, // PF_R
+            },
+        );
+    }
+    if state.crt_data_used {
+        combined_segments.push(Segment {
+            vaddr: WIN32_CRT_DATA_BASE,
+            memsz: WIN32_CRT_DATA_SIZE as u64,
+            data: vec![0u8; WIN32_CRT_DATA_SIZE],
+            flags: 6, // PF_R | PF_W
+        });
+    }
     combined_segments.extend(state.all_segments);
 
     let image = LoadedImage {

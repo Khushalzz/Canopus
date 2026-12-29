@@ -484,7 +484,21 @@ pub fn try_lower_iced(
     let _rule = PcodeRuleTable::global().lookup_iced(&insn);
 
     // Fail closed on x87 (opt-in only) and AVX-512 / EVEX / XOP.
-    if is_x87_instruction(&insn) {
+    if is_x87_instruction(&insn)
+        && !matches!(
+            insn.mnemonic(),
+            Mnemonic::Fninit
+                | Mnemonic::Finit
+                | Mnemonic::Wait
+                | Mnemonic::Fnclex
+                | Mnemonic::Fclex
+                | Mnemonic::Fnstcw
+                | Mnemonic::Fstcw
+                | Mnemonic::Fldcw
+                | Mnemonic::Fnstsw
+                | Mnemonic::Fstsw
+        )
+    {
         return IcedLowerOutcome::Unsupported {
             len: insn.len(),
             text: format!("x87:{desc}"),

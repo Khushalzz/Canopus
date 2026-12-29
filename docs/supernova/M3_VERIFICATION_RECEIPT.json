@@ -1,0 +1,300 @@
+{
+  "schema": "canopus-supernova-m3-receipt-1.0",
+  "generated_at": "2026-12-29",
+  "base_commit": "0a66e44",
+  "integration_pre_receipt_commit": "f3889d6",
+  "branches": {
+    "spectra": {
+      "name": "supernova/m3-spectra-d3d11",
+      "tip": "dd67e6d",
+      "merged": true
+    },
+    "atlas_ffi": {
+      "name": "supernova/m3-atlas-libffi",
+      "tip": "98d6d3a",
+      "merged": true
+    },
+    "velocity": {
+      "name": "supernova/m3-velocity-cache",
+      "tip": "579a787",
+      "merged": true
+    }
+  },
+  "environment": {
+    "sandbox_ram_gib": 7.8,
+    "vcpus": 2,
+    "target_peak_rss_gib": 6.0,
+    "vulkan_installed_x86_64": [
+      "libvulkan.so.1.3.239",
+      "libvulkan_lvp.so (Mesa Lavapipe)"
+    ],
+    "arm64_dxvk_native_installed": false,
+    "physical_gpu_attached": false
+  },
+  "workstream_1_spectra_d3d11": {
+    "status": "verified_e2e_arm64_headless_sw_rasterizer; physical_gpu_pending_device",
+    "backend_used_in_sandbox": "headless_sw_rasterizer (ARM64 libdxvk_d3d11.so absent in x86-64 container; DXVK Native dlopen hook wired and ready for physical device)",
+    "e2e_execution": {
+      "cmd": "qemu-aarch64 /tmp/supernova_m3_evidence/m3_d3d11_triangle.aarch64",
+      "exit": 0,
+      "stdout": "SPECTRA_D3D11_E2E fl=0xb000 corner=(25,51,102,255) center=(125,66,63,255) fnv=0x74b2286da20414ed com=(2,1,0)",
+      "stderr": "",
+      "ppm_sha256": "6cc7616cc7cee46f9664a2c1f7b6d4543d5a23f0ad1c4d0e4a39e5c2bb155121",
+      "trace_sha256": "f0162cbcd9fef20c2600dae1caf49d951c8754c9f0c46f4a86aed323e3a94c1f",
+      "trace_events": 56,
+      "pe_sha256": "05f04bb15be2afe4664db03d2de5da7b0827b25493c01cdeed73acd1e538b7c1",
+      "arm64_sha256": "4081535b1512e2acf72fe63b0ebafd9e4ec8d8fb079862ad085c208f3f4560f9"
+    },
+    "reference_pixel_verification": {
+      "dimensions": "128x96 RGB PPM (36,878 bytes)",
+      "corner_rgba": [
+        25,
+        51,
+        102,
+        255
+      ],
+      "center_rgba": [
+        125,
+        66,
+        63,
+        255
+      ],
+      "com_refcounts_after_addref_release": [
+        2,
+        1,
+        0
+      ],
+      "pixel_tolerance_max_channel_delta": 0
+    },
+    "moto_adreno619_manifest": "docs/supernova/MOTO_ADRENO619_DEPLOY.json",
+    "hardware_verification_status": "pending_physical_device"
+  },
+  "workstream_2_atlas_typed_ffi": {
+    "status": "verified_e2e_bit_exact_3way_with_negative_controls",
+    "host_native_dsos_built": [
+      "libhost_m3_math.so (x86-64 oracle)",
+      "libhost_m3_math.aarch64.so (native AArch64 host DSO)",
+      "libhost_m3_math.riscv64.so (native RV64GC host DSO)"
+    ],
+    "oracle_x86_64": {
+      "cmd": "LD_LIBRARY_PATH=/tmp/supernova_m3_evidence /tmp/supernova_m3_evidence/app_ffi_m3.x86_64",
+      "exit": 0,
+      "stdout": "ATLAS_FFI_E2E res=0x0000000000000511 bsum=0x00000000000000c8 tls=0x00000000beef0042",
+      "stderr": ""
+    },
+    "native_arm64": {
+      "cmd": "qemu-aarch64 -L /usr/aarch64-linux-gnu /tmp/supernova_m3_evidence/app_ffi_m3.aarch64",
+      "exit": 0,
+      "stdout": "ATLAS_FFI_E2E res=0x0000000000000511 bsum=0x00000000000000c8 tls=0x00000000beef0042",
+      "stderr": ""
+    },
+    "native_riscv64": {
+      "cmd": "qemu-riscv64 -L /usr/riscv64-linux-gnu /tmp/supernova_m3_evidence/app_ffi_m3.riscv64",
+      "exit": 0,
+      "stdout": "ATLAS_FFI_E2E res=0x0000000000000511 bsum=0x00000000000000c8 tls=0x00000000beef0042",
+      "stderr": ""
+    },
+    "bit_exact_3way_match": true,
+    "negative_controls": {
+      "readonly_guest_buffer_rejected_by_aegis": {
+        "cmd": "qemu-aarch64 -L /usr/aarch64-linux-gnu /tmp/supernova_m3_evidence/app_ffi_neg_ro.aarch64",
+        "exit": 125,
+        "stdout": "",
+        "stderr": "CHIMERA: guest fault at 0x401010: write to read-only guest page"
+      },
+      "unlisted_symbol_rejected_fail_closed": {
+        "cmd": "qemu-aarch64 -L /usr/aarch64-linux-gnu /tmp/supernova_m3_evidence/app_ffi_neg_unlisted.aarch64",
+        "exit": 124,
+        "stdout": "",
+        "stderr": "CHIMERA: unimplemented bridge stub libhost_m3_math.so!host_unlisted_secret at guest 0x401010"
+      },
+      "unsupported_abi_rejected_fail_closed": {
+        "cmd": "qemu-aarch64 -L /usr/aarch64-linux-gnu /tmp/supernova_m3_evidence/app_ffi_m3.aarch64",
+        "exit": 124,
+        "stdout": "",
+        "stderr": "CHIMERA typed-ffi: rejected unsupported ABI 'stdcall' for host_compute_and_callback\nCHIMERA: unimplemented bridge stub libc.so.6!host_compute_and_callback at guest 0x401040"
+      }
+    }
+  },
+  "workstream_3_velocity_cache_and_scale": {
+    "status": "verified_e2e_and_scaled_to_350k_blocks_under_0.46_gib",
+    "features": [
+      "Bounded per-region ObjectModule compilation spilling each Tarjan-SCC region to <cache_dir>/velocity_regions/<key>.o",
+      "Full-content streaming FNV-1a region hashing (fixed region.rs metadata-only hash bug)",
+      "Deterministic region cache key folding (target_triple, opt_level, ir_schema, runtime_abi, region_id, content_hash)",
+      "Linker @objs.rsp response file support for 1,000+ spilled region objects",
+      "VelocityTelemetry (partition_ms, compile_ms, hits/misses, spilled_bytes, VmHWM peak_rss_kib, cgroup_memory_bytes)"
+    ],
+    "e2e_native_arm64_selective_invalidation_test": "velocity_disk_spilled_cache_and_selective_invalidation_e2e (PASS: cold exit=60, warm 100% hits, 1-block mutation -> 1 miss / R-1 hits -> exit=70)",
+    "measured_scale_benchmarks": [
+      {
+        "blocks": 50000,
+        "region_budget": 256,
+        "regions": 196,
+        "build_ir_ms": 26,
+        "cold": {
+          "total_ms": 769,
+          "partition_ms": 81,
+          "compile_ms": 676,
+          "hits": 0,
+          "misses": 196,
+          "spilled_bytes": 3806576,
+          "dispatch_obj_bytes": 2011016,
+          "peak_rss_mib": 57.57,
+          "cgroup_mib": 0.0
+        },
+        "warm": {
+          "total_ms": 75,
+          "partition_ms": 65,
+          "compile_ms": 5,
+          "hits": 196,
+          "misses": 0,
+          "peak_rss_mib": 65.66
+        },
+        "selective_invalidation": {
+          "total_ms": 71,
+          "partition_ms": 59,
+          "compile_ms": 8,
+          "hits": 195,
+          "misses": 1,
+          "peak_rss_mib": 70.5,
+          "cgroup_mib": 0.0
+        }
+      },
+      {
+        "blocks": 100000,
+        "region_budget": 256,
+        "regions": 391,
+        "build_ir_ms": 40,
+        "cold": {
+          "total_ms": 1498,
+          "partition_ms": 145,
+          "compile_ms": 1333,
+          "hits": 0,
+          "misses": 391,
+          "spilled_bytes": 7611312,
+          "dispatch_obj_bytes": 4019400,
+          "peak_rss_mib": 110.72,
+          "cgroup_mib": 0.0
+        },
+        "warm": {
+          "total_ms": 203,
+          "partition_ms": 177,
+          "compile_ms": 10,
+          "hits": 391,
+          "misses": 0,
+          "peak_rss_mib": 126.12
+        },
+        "selective_invalidation": {
+          "total_ms": 170,
+          "partition_ms": 142,
+          "compile_ms": 14,
+          "hits": 390,
+          "misses": 1,
+          "peak_rss_mib": 132.72,
+          "cgroup_mib": 0.0
+        }
+      },
+      {
+        "blocks": 200000,
+        "region_budget": 256,
+        "regions": 782,
+        "build_ir_ms": 91,
+        "cold": {
+          "total_ms": 3360,
+          "partition_ms": 354,
+          "compile_ms": 2965,
+          "hits": 0,
+          "misses": 782,
+          "spilled_bytes": 15224968,
+          "dispatch_obj_bytes": 8036216,
+          "peak_rss_mib": 219.52,
+          "cgroup_mib": 0.0
+        },
+        "warm": {
+          "total_ms": 366,
+          "partition_ms": 326,
+          "compile_ms": 18,
+          "hits": 782,
+          "misses": 0,
+          "peak_rss_mib": 241.08
+        },
+        "selective_invalidation": {
+          "total_ms": 366,
+          "partition_ms": 306,
+          "compile_ms": 30,
+          "hits": 781,
+          "misses": 1,
+          "peak_rss_mib": 264.77,
+          "cgroup_mib": 0.0
+        }
+      },
+      {
+        "blocks": 350000,
+        "region_budget": 256,
+        "regions": 1368,
+        "build_ir_ms": 149,
+        "cold": {
+          "total_ms": 5841,
+          "partition_ms": 611,
+          "compile_ms": 5158,
+          "hits": 0,
+          "misses": 1368,
+          "spilled_bytes": 26643112,
+          "dispatch_obj_bytes": 14061784,
+          "peak_rss_mib": 385.72,
+          "cgroup_mib": 0.0
+        },
+        "warm": {
+          "total_ms": 885,
+          "partition_ms": 768,
+          "compile_ms": 47,
+          "hits": 1368,
+          "misses": 0,
+          "peak_rss_mib": 433.82
+        },
+        "selective_invalidation": {
+          "total_ms": 821,
+          "partition_ms": 698,
+          "compile_ms": 51,
+          "hits": 1367,
+          "misses": 1,
+          "peak_rss_mib": 467.75,
+          "cgroup_mib": 0.0
+        }
+      }
+    ],
+    "cgroup_telemetry_note": "/sys/fs/cgroup/memory.current not mounted in container namespace (reports 0.00 MiB); /proc/self/status VmHWM reports exact kernel peak RSS."
+  },
+  "regressions_and_honest_gaps": {
+    "rust_workspace_tests": {
+      "passed": 128,
+      "failed": 0,
+      "ignored": 0,
+      "filtered": 1,
+      "clippy_warnings": 0,
+      "fmt_clean": true
+    },
+    "python_pytest_suite": {
+      "passed": 522,
+      "skipped": 26,
+      "subtests_passed": 402,
+      "failed": 0
+    },
+    "z3_smt_self_test": {
+      "status": "PASS",
+      "negative_controls_and_unmodeled_verified": true
+    },
+    "busybox_real_binary_check": {
+      "binary": "/usr/bin/busybox (2.1 MB stripped static x86-64 ELF, >120,000 basic blocks)",
+      "status": "blocked_lift_oom_in_7.8gib_sandbox",
+      "detail": "chimera-lift whole-program IR materialization + cache JSON serialization hit SIGKILL (exit 137) before reaching VELOCITY compile_native_object; identified as Milestone 4 streaming-lifter target."
+    },
+    "missing_sandbox_fixtures": {
+      "lua_binary": "not_installed_in_sandbox",
+      "sqlite3_binary": "not_installed_in_sandbox",
+      "7zip_static_binary": "not_installed_in_sandbox (nonblocking stress)",
+      "cdogs_sdl_binary": "not_present_in_sandbox (SDL2/Win32 bridge unit & pytest regressions remain green)"
+    }
+  }
+}

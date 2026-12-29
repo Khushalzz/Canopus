@@ -54,5 +54,21 @@
       "Six-direction cross-ISA matrix (x86_64 <-> aarch64 <-> riscv64) 6/6 verified"
     ],
     "receipt": "docs/supernova/M2_VERIFICATION_RECEIPT.json"
+  },
+  "milestone_3": {
+    "status": "completed",
+    "base_commit": "0a66e44",
+    "branches": [
+      "supernova/m3-spectra-d3d11",
+      "supernova/m3-atlas-libffi",
+      "supernova/m3-velocity-cache",
+      "supernova/integration"
+    ],
+    "highlights": [
+      "SPECTRA: wired D3D11CreateDevice/SwapChain, shaders, input layout, staging CopyResource/Map/Unmap readback, COM AddRef/Release lifecycle, and JSONL API trace; translated unchanged x86-64 PE32+ D3D11 sample to native ARM64 with bit-exact barycentric frame verification; documented Moto G34 / Adreno 619 Vulkan 1.1 deployment (hardware_verification_status: pending_physical_device)",
+      "ATLAS Typed FFI: integrated explicit manifest allowlist, ABI validation, AEGIS checked R/W guest buffers, and TLS-preserving host->guest callback trampoline into production ELF bridge; verified bit-exact 3-way match across x86-64 oracle, native ARM64, and native RV64GC plus 3 fail-closed negative controls (RO buffer exit 125, unlisted symbol exit 124, unsupported ABI exit 124)",
+      "VELOCITY: implemented bounded per-region ObjectModule disk-spilled .o cache, fixed full-content region hashing for selective invalidation, added @objs.rsp linker response files and VelocityTelemetry; scaled 50k->100k->200k->350k basic blocks (350k cold 5.84s / warm 0.89s / 1-block selective 0.82s at 467.75 MiB peak RSS, 13x below 6 GiB budget)"
+    ],
+    "receipt": "docs/supernova/M3_VERIFICATION_RECEIPT.json"
   }
 }

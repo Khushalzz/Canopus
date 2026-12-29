@@ -16,6 +16,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +28,46 @@
 #define HOST_LOGI(...) __android_log_print(ANDROID_LOG_INFO,  "CanopusHost", __VA_ARGS__)
 #define HOST_LOGW(...) __android_log_print(ANDROID_LOG_WARN,  "CanopusHost", __VA_ARGS__)
 #define HOST_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "CanopusHost", __VA_ARGS__)
+
+static int g_stdio_pipe[2] = { -1, -1 };
+
+static void *stdio_log_thread(void *arg) {
+    (void)arg;
+    char buf[1024];
+    size_t pos = 0;
+    for (;;) {
+        char ch;
+        ssize_t r = read(g_stdio_pipe[0], &ch, 1);
+        if (r <= 0) break;
+        if (ch == '\n' || pos + 1 >= sizeof(buf)) {
+            buf[pos] = '\0';
+            if (pos > 0) __android_log_print(ANDROID_LOG_INFO, "CanopusStdio", "%s", buf);
+            pos = 0;
+        } else if (ch != '\r') {
+            buf[pos++] = ch;
+        }
+    }
+    if (pos > 0) {
+        buf[pos] = '\0';
+        __android_log_print(ANDROID_LOG_INFO, "CanopusStdio", "%s", buf);
+    }
+    return NULL;
+}
+
+static void redirect_stdio_to_logcat(void) {
+    static int started = 0;
+    if (started) return;
+    started = 1;
+    if (pipe(g_stdio_pipe) != 0) return;
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+    dup2(g_stdio_pipe[1], STDOUT_FILENO);
+    dup2(g_stdio_pipe[1], STDERR_FILENO);
+    pthread_t th;
+    if (pthread_create(&th, NULL, stdio_log_thread, NULL) == 0) {
+        pthread_detach(th);
+    }
+}
 #else
 #define HOST_LOGI(...) do { fprintf(stderr, "[CanopusHost] " __VA_ARGS__); fputc('\n', stderr); } while (0)
 #define HOST_LOGW(...) do { fprintf(stderr, "[CanopusHost WARN] " __VA_ARGS__); fputc('\n', stderr); } while (0)
@@ -68,6 +109,9 @@ static void ensure_dir(const char *path) {
 }
 
 int SDL_main(int argc, char **argv) {
+#ifdef __ANDROID__
+    redirect_stdio_to_logcat();
+#endif
     char asset_dir[PATH_MAX];
     asset_dir[0] = '\0';
 
@@ -87,6 +131,10 @@ int SDL_main(int argc, char **argv) {
 #endif
 
     if (asset_dir[0] != '\0') {
+        char real_asset[PATH_MAX];
+        if (realpath(asset_dir, real_asset) != NULL) {
+            snprintf(asset_dir, sizeof(asset_dir), "%s", real_asset);
+        }
         size_t n = strlen(asset_dir);
         if (n > 0 && asset_dir[n - 1] != '/' && n + 1 < sizeof(asset_dir)) {
             asset_dir[n++] = '/';
@@ -99,10 +147,18 @@ int SDL_main(int argc, char **argv) {
         if (snprintf(logs_dir, sizeof(logs_dir), "%slogs", asset_dir) < (int)sizeof(logs_dir)) {
             ensure_dir(logs_dir);
         }
-        if (chdir(asset_dir) != 0) {
-            HOST_LOGW("chdir(%s) failed: %s", asset_dir, strerror(errno));
+        char cwd_dir[PATH_MAX];
+        snprintf(cwd_dir, sizeof(cwd_dir), "%s", asset_dir);
+        char bin_dir[PATH_MAX];
+        struct stat st;
+        if (snprintf(bin_dir, sizeof(bin_dir), "%sbin", asset_dir) < (int)sizeof(bin_dir) &&
+            stat(bin_dir, &st) == 0 && S_ISDIR(st.st_mode)) {
+            snprintf(cwd_dir, sizeof(cwd_dir), "%s", bin_dir);
+        }
+        if (chdir(cwd_dir) != 0) {
+            HOST_LOGW("chdir(%s) failed: %s", cwd_dir, strerror(errno));
         } else {
-            HOST_LOGI("Working directory / CANOPUS_ASSET_DIR = %s", asset_dir);
+            HOST_LOGI("Working directory=%s CANOPUS_ASSET_DIR=%s", cwd_dir, asset_dir);
         }
     } else {
         HOST_LOGW("No asset directory resolved; relying on process cwd");
@@ -129,27 +185,40 @@ int SDL_main(int argc, char **argv) {
     g_dyn_win32_thunk = (win32_thunk_fn)dlsym(ctx_lookup, "chimera_win32_thunk");
 
     /* If libcanopus_guest.so compiled its own chimera_sdl2_bridge.c directly,
-     * prefer its ctx_create/destroy so ABI structs always match 1:1. */
+     * prefer its ctx_create/destroy so ABI structs always match 1:1.
+     * Note: when libcanopus_guest.so links against libcanopus_host.so (-lcanopus_host),
+     * dlsym(guest_handle, ...) searches DT_NEEDED and returns the host symbols; compare
+     * function pointers so we still bind dynamic RT ops in that case. */
     guest_ctx_create_fn g_create = (guest_ctx_create_fn)dlsym(ctx_lookup, "chimera_sdl2_ctx_create");
     guest_ctx_destroy_fn g_destroy = (guest_ctx_destroy_fn)dlsym(ctx_lookup, "chimera_sdl2_ctx_destroy");
 
     ChimeraSdl2Ctx *ctx = NULL;
     int ctx_from_guest = 0;
-    if (g_create && g_destroy) {
+    if (g_create && g_destroy &&
+        g_create != chimera_sdl2_ctx_create &&
+        g_destroy != chimera_sdl2_ctx_destroy) {
         ctx = g_create(asset_dir);
         ctx_from_guest = 1;
         HOST_LOGI("Using guest-linked ChimeraSdl2Ctx");
     } else {
         ctx = chimera_sdl2_ctx_create(asset_dir);
-        if (ctx && guest_handle) {
-            (void)chimera_sdl2_bind_guest(ctx, guest_handle);
+        void *bind_handle = guest_handle ? guest_handle : RTLD_DEFAULT;
+        if (!ctx || chimera_sdl2_bind_guest(ctx, bind_handle) != 0) {
+            HOST_LOGE("Failed to bind dynamic RT ops from libcanopus_guest.so");
+            if (ctx) chimera_sdl2_ctx_destroy(ctx);
+            if (guest_handle) dlclose(guest_handle);
+            return 127;
         }
         HOST_LOGI("Using host ChimeraSdl2Ctx (dynamic RT bindings)");
     }
 
     const char *guest_name = getenv("CANOPUS_GUEST_NAME");
     if (!guest_name || guest_name[0] == '\0') {
-        guest_name = "star";
+        if (argc >= 3 && argv[2] && argv[2][0] != '\0') {
+            guest_name = argv[2];
+        } else {
+            guest_name = "star";
+        }
     }
     char *guest_argv[2] = { (char *)guest_name, NULL };
     HOST_LOGI("Entering canopus_guest_run(argc=1, argv=['%s'], bridge_ctx=%p)", guest_name, (void *)ctx);

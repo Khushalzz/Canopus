@@ -693,6 +693,12 @@ void chimera_host_init_globals(ChimeraVm *vm) {
     } else {
         strncpy(ctx->drive_root, "/tmp/canopus-c", sizeof(ctx->drive_root) - 1);
     }
+    {
+        char real_root[PATH_MAX];
+        if (realpath(ctx->drive_root, real_root) != NULL && strlen(real_root) < sizeof(ctx->drive_root)) {
+            snprintf(ctx->drive_root, sizeof(ctx->drive_root), "%s", real_root);
+        }
+    }
     size_t dr_len = strlen(ctx->drive_root);
     while (dr_len > 1 && ctx->drive_root[dr_len - 1] == '/') {
         ctx->drive_root[--dr_len] = '\0';
@@ -1829,14 +1835,17 @@ void chimera_win32_free(ChimeraVm *vm, uint64_t va) {
 
 /* Reusable Win32 free-list heap entrypoints for host bridges (SDL2 surfaces, SDL_malloc). */
 uint64_t chimera_win32_heap_alloc(ChimeraVm *vm, size_t size) {
+    if (!win32_ctx(vm)->initialized) chimera_host_init_globals(vm);
     return win32_slab_alloc(vm, size, 16, 1);
 }
 
 uint64_t chimera_win32_heap_realloc(ChimeraVm *vm, uint64_t old_va, size_t new_size) {
+    if (!win32_ctx(vm)->initialized) chimera_host_init_globals(vm);
     return win32_slab_realloc(vm, old_va, new_size, 0);
 }
 
 void chimera_win32_heap_free(ChimeraVm *vm, uint64_t va) {
+    if (!win32_ctx(vm)->initialized) return;
     win32_slab_free(vm, va);
 }
 

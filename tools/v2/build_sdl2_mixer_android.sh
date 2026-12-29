@@ -5,8 +5,17 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-SDL2_SRC="${SDL2_SRC:-$REPO_ROOT/third_party/SDL2}"
-SDL2_MIXER_SRC="${SDL2_MIXER_SRC:-$REPO_ROOT/third_party/SDL2_mixer}"
+resolve_src() {
+  for cand in "$@"; do
+    if [[ -n "$cand" && -d "$cand" ]]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+SDL2_SRC="${SDL2_SRC:-$(resolve_src "$REPO_ROOT/third_party/SDL2" "/home/etamania/canopus-external/sdl2" || echo "$REPO_ROOT/third_party/SDL2")}"
+SDL2_MIXER_SRC="${SDL2_MIXER_SRC:-$(resolve_src "$REPO_ROOT/third_party/SDL2_mixer" "/home/etamania/canopus-external/sdl2_mixer" || echo "$REPO_ROOT/third_party/SDL2_mixer")}"
 SDL2_SO="${SDL2_SO:-$REPO_ROOT/build/android-sdl2/libs/arm64-v8a/libSDL2.so}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/build/android-sdl2-mixer}"
 API_LEVEL="${API_LEVEL:-28}"
@@ -73,11 +82,15 @@ LOCAL_EXPORT_C_INCLUDES := ${SDL2_SRC}/include
 include \$(PREBUILT_SHARED_LIBRARY)
 
 SUPPORT_WAV := true
-SUPPORT_OGG := true
-SUPPORT_MP3_DRMP3 := true
+SUPPORT_FLAC_DRFLAC := true
+SUPPORT_FLAC_LIBFLAC := false
+SUPPORT_OGG_STB := true
+SUPPORT_OGG := false
+SUPPORT_MP3_MINIMP3 := true
+SUPPORT_MP3_MPG123 := false
+SUPPORT_WAVPACK := false
+SUPPORT_GME := false
 SUPPORT_MOD_XMP := true
-SUPPORT_FLAC := false
-SUPPORT_OPUS := false
 SUPPORT_MID_TIMIDITY := false
 
 include ${SDL2_MIXER_SRC}/Android.mk

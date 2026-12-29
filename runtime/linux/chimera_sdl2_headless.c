@@ -15,9 +15,11 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #include "chimera_vm.h"
 
@@ -46,11 +48,14 @@ typedef struct {
     int in_use;
     int w;
     int h;
-    uint32_t *pixels; /* RGBA8888 */
+    uint32_t format;
+    int bytes_pp;
+    uint32_t *pixels; /* canonical ABGR8888 (RGBA32: R=byte0,G=byte1,B=byte2,A=byte3) */
     int has_colorkey;
-    uint32_t colorkey;
+    uint32_t colorkey; /* canonical ABGR8888 RGB masked */
     uint64_t guest_va;
     uint64_t pix_va;
+    size_t pix_cap;
     uint64_t fmt_va;
 } HeadlessSurface;
 
@@ -58,9 +63,13 @@ typedef struct {
     int in_use;
     int w;
     int h;
-    uint32_t *pixels;
+    uint32_t format;
+    int access;
+    uint32_t *pixels; /* canonical ABGR8888 (RGBA32) */
     uint64_t guest_va;
     int blend_mode;
+    uint8_t alpha_mod;
+    uint8_t color_r, color_g, color_b;
 } HeadlessTexture;
 
 typedef struct {
@@ -72,6 +81,15 @@ typedef struct {
     uint64_t guest_va;
 } HeadlessRwOps;
 
+typedef struct HeadlessHeapHdr {
+    size_t size;
+    int in_use;
+    struct HeadlessHeapHdr *next;
+} HeadlessHeapHdr;
+
+#define SDL_HEADLESS_FALLBACK_HEAP_SZ (64U * 1024U * 1024U)
+#define SDL_HEADLESS_TAG_HEAP         0x5348U
+
 typedef struct {
     int initialized;
     int width;
@@ -79,6 +97,9 @@ typedef struct {
     int logical_w;
     int logical_h;
     uint8_t draw_r, draw_g, draw_b, draw_a;
+    int draw_blend_mode;
+    int has_clip;
+    int clip_x, clip_y, clip_w, clip_h;
     uint32_t *fb;
     uint32_t frame_count;
     uint32_t max_frames;
@@ -94,9 +115,15 @@ typedef struct {
     uint64_t renderer_va;
     uint64_t keystate_va;
     uint64_t render_target_va;
+    uint64_t audio_buf_va;
+    uint64_t cursor_va;
     int audio_is_win64;
     uint64_t err_va;
+    char err_msg[256];
     uint8_t keystate[SDL_HEADLESS_KEYSTATE_LEN];
+
+    uint8_t *fallback_heap;
+    HeadlessHeapHdr *fallback_heap_head;
 
     HeadlessSurface surfaces[SDL_HEADLESS_MAX_SURFACES];
     HeadlessTexture textures[SDL_HEADLESS_MAX_TEXTURES];
@@ -163,6 +190,282 @@ static uint64_t sdl_copy_str(ChimeraVm *vm, const char *s, uint64_t pc) {
 static inline void sdl_ret(ChimeraVm *vm, uint64_t v) {
     vm->regs[CHIMERA_REG_RAX][0] = v;
     vm->regs[CHIMERA_REG_RAX][1] = ~0ULL;
+}
+
+static void sdl_set_error(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_sdl.err_msg, sizeof(g_sdl.err_msg), fmt ? fmt : "", ap);
+    va_end(ap);
+}
+
+static inline int sdl_is_in_arena(uint64_t va) {
+    return va >= CHIMERA_ARENA_BASE && va < (CHIMERA_ARENA_BASE + CHIMERA_ARENA_SIZE);
+}
+
+static uint64_t sdl_fallback_alloc(ChimeraVm *vm, size_t size, int zero) {
+    if (size == 0) size = 16;
+    size_t req = (size + 15U) & ~(size_t)15U;
+    if (!g_sdl.fallback_heap) {
+        g_sdl.fallback_heap = (uint8_t *)calloc(1, SDL_HEADLESS_FALLBACK_HEAP_SZ);
+        if (!g_sdl.fallback_heap) return 0ULL;
+        if (chimera_rt_register_host_region(vm, (uint64_t)(uintptr_t)g_sdl.fallback_heap,
+                                            SDL_HEADLESS_FALLBACK_HEAP_SZ,
+                                            CHIMERA_PF_R | CHIMERA_PF_W, SDL_HEADLESS_TAG_HEAP) != 0) {
+            free(g_sdl.fallback_heap);
+            g_sdl.fallback_heap = NULL;
+            return 0ULL;
+        }
+        g_sdl.fallback_heap_head = (HeadlessHeapHdr *)g_sdl.fallback_heap;
+        g_sdl.fallback_heap_head->size = SDL_HEADLESS_FALLBACK_HEAP_SZ - sizeof(HeadlessHeapHdr);
+        g_sdl.fallback_heap_head->in_use = 0;
+        g_sdl.fallback_heap_head->next = NULL;
+    }
+    HeadlessHeapHdr *cur = g_sdl.fallback_heap_head;
+    while (cur) {
+        if (!cur->in_use && cur->size >= req) {
+            size_t rem = cur->size - req;
+            if (rem > sizeof(HeadlessHeapHdr) + 32U) {
+                HeadlessHeapHdr *nxt = (HeadlessHeapHdr *)((uint8_t *)(cur + 1) + req);
+                nxt->size = rem - sizeof(HeadlessHeapHdr);
+                nxt->in_use = 0;
+                nxt->next = cur->next;
+                cur->next = nxt;
+                cur->size = req;
+            }
+            cur->in_use = 1;
+            void *p = (void *)(cur + 1);
+            if (zero) memset(p, 0, size);
+            return (uint64_t)(uintptr_t)p;
+        }
+        cur = cur->next;
+    }
+    return 0ULL;
+}
+
+static void sdl_fallback_free(uint64_t va) {
+    if (!va || !g_sdl.fallback_heap) return;
+    uint64_t base = (uint64_t)(uintptr_t)g_sdl.fallback_heap;
+    if (va < base + sizeof(HeadlessHeapHdr) || va >= base + SDL_HEADLESS_FALLBACK_HEAP_SZ) return;
+    HeadlessHeapHdr *h = ((HeadlessHeapHdr *)(uintptr_t)va) - 1;
+    h->in_use = 0;
+    HeadlessHeapHdr *cur = g_sdl.fallback_heap_head;
+    while (cur && cur->next) {
+        uint8_t *end = (uint8_t *)(cur + 1) + cur->size;
+        if (!cur->in_use && !cur->next->in_use && end == (uint8_t *)cur->next) {
+            cur->size += sizeof(HeadlessHeapHdr) + cur->next->size;
+            cur->next = cur->next->next;
+            continue;
+        }
+        cur = cur->next;
+    }
+}
+
+static uint64_t sdl_fallback_realloc(ChimeraVm *vm, uint64_t old_va, size_t new_size) {
+    if (!old_va) return sdl_fallback_alloc(vm, new_size, 0);
+    if (new_size == 0) new_size = 16;
+    uint64_t base = (uint64_t)(uintptr_t)g_sdl.fallback_heap;
+    size_t old_sz = 0;
+    if (g_sdl.fallback_heap && old_va >= base + sizeof(HeadlessHeapHdr) &&
+        old_va < base + SDL_HEADLESS_FALLBACK_HEAP_SZ) {
+        HeadlessHeapHdr *h = ((HeadlessHeapHdr *)(uintptr_t)old_va) - 1;
+        old_sz = h->size;
+        if (new_size <= old_sz) return old_va;
+    }
+    uint64_t nva = sdl_fallback_alloc(vm, new_size, 0);
+    if (!nva) return 0ULL;
+    if (old_sz > 0) {
+        size_t copy_n = old_sz < new_size ? old_sz : new_size;
+        memcpy((void *)(uintptr_t)nva, (const void *)(uintptr_t)old_va, copy_n);
+    }
+    sdl_fallback_free(old_va);
+    return nva;
+}
+
+static uint64_t sdl_guest_alloc(ChimeraVm *vm, size_t size, int zero) {
+    if (size == 0) size = 16;
+    if (chimera_win32_heap_alloc) {
+        return chimera_win32_heap_alloc(vm, size);
+    }
+    return sdl_fallback_alloc(vm, size, zero);
+}
+
+static uint64_t sdl_guest_realloc(ChimeraVm *vm, uint64_t old_va, size_t new_size, uint64_t pc) {
+    if (new_size == 0) new_size = 16;
+    if (old_va && sdl_is_in_arena(old_va)) {
+        uint64_t nva = sdl_guest_alloc(vm, new_size, 0);
+        if (nva) {
+            uint64_t avail = (CHIMERA_ARENA_BASE + CHIMERA_ARENA_SIZE) - old_va;
+            size_t copy_n = new_size < avail ? new_size : (size_t)avail;
+            const uint8_t *src = chimera_rt_host_ptr(vm, old_va, copy_n, 0, pc);
+            uint8_t *dst = chimera_rt_host_ptr(vm, nva, copy_n, 1, pc);
+            if (src && dst) memcpy(dst, src, copy_n);
+        }
+        return nva;
+    }
+    if (chimera_win32_heap_realloc) {
+        return chimera_win32_heap_realloc(vm, old_va, new_size);
+    }
+    return sdl_fallback_realloc(vm, old_va, new_size);
+}
+
+static void sdl_guest_free(ChimeraVm *vm, uint64_t va) {
+    if (!va || sdl_is_in_arena(va)) return;
+    if (chimera_win32_heap_free) {
+        chimera_win32_heap_free(vm, va);
+    } else {
+        sdl_fallback_free(va);
+    }
+}
+
+/* Pixel format helpers (internal canonical pixel is ABGR8888 / RGBA32: byte0=R,byte1=G,byte2=B,byte3=A). */
+#define CANOPUS_SDL_FMT_ARGB8888 0x16362004U
+#define CANOPUS_SDL_FMT_RGBA8888 0x16462004U
+#define CANOPUS_SDL_FMT_ABGR8888 0x16762004U
+#define CANOPUS_SDL_FMT_BGRA8888 0x16862004U
+#define CANOPUS_SDL_FMT_XRGB8888 0x16161804U
+#define CANOPUS_SDL_FMT_RGBX8888 0x16261804U
+#define CANOPUS_SDL_FMT_XBGR8888 0x16561804U
+#define CANOPUS_SDL_FMT_BGRX8888 0x16661804U
+#define CANOPUS_SDL_FMT_RGB24    0x17101803U
+#define CANOPUS_SDL_FMT_BGR24    0x17401803U
+
+static void sdl_format_layout(uint32_t fmt, uint8_t *bpp, uint8_t *bytes_pp,
+                              uint32_t *rm, uint32_t *gm, uint32_t *bm, uint32_t *am,
+                              uint8_t *rs, uint8_t *gs, uint8_t *bs, uint8_t *as) {
+    *bpp = 32; *bytes_pp = 4;
+    *rm = 0x00FF0000U; *gm = 0x0000FF00U; *bm = 0x000000FFU; *am = 0xFF000000U;
+    *rs = 16; *gs = 8; *bs = 0; *as = 24;
+    switch (fmt) {
+        case CANOPUS_SDL_FMT_ABGR8888:
+            *rm = 0x000000FFU; *gm = 0x0000FF00U; *bm = 0x00FF0000U; *am = 0xFF000000U;
+            *rs = 0; *gs = 8; *bs = 16; *as = 24;
+            break;
+        case CANOPUS_SDL_FMT_XBGR8888:
+            *bpp = 24;
+            *rm = 0x000000FFU; *gm = 0x0000FF00U; *bm = 0x00FF0000U; *am = 0;
+            *rs = 0; *gs = 8; *bs = 16; *as = 0;
+            break;
+        case CANOPUS_SDL_FMT_RGBA8888:
+            *rm = 0xFF000000U; *gm = 0x00FF0000U; *bm = 0x0000FF00U; *am = 0x000000FFU;
+            *rs = 24; *gs = 16; *bs = 8; *as = 0;
+            break;
+        case CANOPUS_SDL_FMT_RGBX8888:
+            *bpp = 24;
+            *rm = 0xFF000000U; *gm = 0x00FF0000U; *bm = 0x0000FF00U; *am = 0;
+            *rs = 24; *gs = 16; *bs = 8; *as = 0;
+            break;
+        case CANOPUS_SDL_FMT_BGRA8888:
+            *rm = 0x0000FF00U; *gm = 0x00FF0000U; *bm = 0xFF000000U; *am = 0x000000FFU;
+            *rs = 8; *gs = 16; *bs = 24; *as = 0;
+            break;
+        case CANOPUS_SDL_FMT_BGRX8888:
+            *bpp = 24;
+            *rm = 0x0000FF00U; *gm = 0x00FF0000U; *bm = 0xFF000000U; *am = 0;
+            *rs = 8; *gs = 16; *bs = 24; *as = 0;
+            break;
+        case CANOPUS_SDL_FMT_XRGB8888:
+            *bpp = 24;
+            *rm = 0x00FF0000U; *gm = 0x0000FF00U; *bm = 0x000000FFU; *am = 0;
+            *rs = 16; *gs = 8; *bs = 0; *as = 0;
+            break;
+        case CANOPUS_SDL_FMT_RGB24:
+            *bpp = 24; *bytes_pp = 3;
+            *rm = 0x000000FFU; *gm = 0x0000FF00U; *bm = 0x00FF0000U; *am = 0;
+            *rs = 0; *gs = 8; *bs = 16; *as = 0;
+            break;
+        case CANOPUS_SDL_FMT_BGR24:
+            *bpp = 24; *bytes_pp = 3;
+            *rm = 0x00FF0000U; *gm = 0x0000FF00U; *bm = 0x000000FFU; *am = 0;
+            *rs = 16; *gs = 8; *bs = 0; *as = 0;
+            break;
+        case CANOPUS_SDL_FMT_ARGB8888:
+        default:
+            break;
+    }
+}
+
+static void sdl_write_pixel_format_struct(uint8_t *p, uint32_t fmt) {
+    if (!p) return;
+    memset(p, 0, 64);
+    uint8_t bpp, bytes_pp, rs, gs, bs, as;
+    uint32_t rm, gm, bm, am;
+    sdl_format_layout(fmt, &bpp, &bytes_pp, &rm, &gm, &bm, &am, &rs, &gs, &bs, &as);
+    memcpy(p + 0, &fmt, 4);
+    p[16] = bpp;
+    p[17] = bytes_pp;
+    memcpy(p + 20, &rm, 4);
+    memcpy(p + 24, &gm, 4);
+    memcpy(p + 28, &bm, 4);
+    memcpy(p + 32, &am, 4);
+    p[36] = 0; p[37] = 0; p[38] = 0; p[39] = am ? 0 : 8;
+    p[40] = rs; p[41] = gs; p[42] = bs; p[43] = as;
+}
+
+static uint32_t sdl_pixel_to_rgba32(uint32_t fmt, uint32_t raw) {
+    uint8_t r, g, b, a;
+    switch (fmt) {
+        case CANOPUS_SDL_FMT_ABGR8888:
+            return raw;
+        case CANOPUS_SDL_FMT_XBGR8888:
+            return raw | 0xFF000000U;
+        case CANOPUS_SDL_FMT_RGBA8888:
+            r = (uint8_t)((raw >> 24) & 0xFFU);
+            g = (uint8_t)((raw >> 16) & 0xFFU);
+            b = (uint8_t)((raw >> 8) & 0xFFU);
+            a = (uint8_t)(raw & 0xFFU);
+            return ((uint32_t)a << 24) | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+        case CANOPUS_SDL_FMT_RGBX8888:
+            r = (uint8_t)((raw >> 24) & 0xFFU);
+            g = (uint8_t)((raw >> 16) & 0xFFU);
+            b = (uint8_t)((raw >> 8) & 0xFFU);
+            return 0xFF000000U | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+        case CANOPUS_SDL_FMT_BGRA8888:
+            b = (uint8_t)((raw >> 24) & 0xFFU);
+            g = (uint8_t)((raw >> 16) & 0xFFU);
+            r = (uint8_t)((raw >> 8) & 0xFFU);
+            a = (uint8_t)(raw & 0xFFU);
+            return ((uint32_t)a << 24) | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+        case CANOPUS_SDL_FMT_BGRX8888:
+            b = (uint8_t)((raw >> 24) & 0xFFU);
+            g = (uint8_t)((raw >> 16) & 0xFFU);
+            r = (uint8_t)((raw >> 8) & 0xFFU);
+            return 0xFF000000U | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+        case CANOPUS_SDL_FMT_XRGB8888:
+            r = (uint8_t)((raw >> 16) & 0xFFU);
+            g = (uint8_t)((raw >> 8) & 0xFFU);
+            b = (uint8_t)(raw & 0xFFU);
+            return 0xFF000000U | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+        case CANOPUS_SDL_FMT_ARGB8888:
+        default:
+            a = (uint8_t)((raw >> 24) & 0xFFU);
+            r = (uint8_t)((raw >> 16) & 0xFFU);
+            g = (uint8_t)((raw >> 8) & 0xFFU);
+            b = (uint8_t)(raw & 0xFFU);
+            return ((uint32_t)a << 24) | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+    }
+}
+
+static uint32_t sdl_rgba32_to_pixel(uint32_t fmt, uint32_t rgba32) {
+    uint8_t r = (uint8_t)(rgba32 & 0xFFU);
+    uint8_t g = (uint8_t)((rgba32 >> 8) & 0xFFU);
+    uint8_t b = (uint8_t)((rgba32 >> 16) & 0xFFU);
+    uint8_t a = (uint8_t)((rgba32 >> 24) & 0xFFU);
+    switch (fmt) {
+        case CANOPUS_SDL_FMT_ABGR8888:
+        case CANOPUS_SDL_FMT_XBGR8888:
+            return rgba32;
+        case CANOPUS_SDL_FMT_RGBA8888:
+        case CANOPUS_SDL_FMT_RGBX8888:
+            return ((uint32_t)r << 24) | ((uint32_t)g << 16) | ((uint32_t)b << 8) | (uint32_t)a;
+        case CANOPUS_SDL_FMT_BGRA8888:
+        case CANOPUS_SDL_FMT_BGRX8888:
+            return ((uint32_t)b << 24) | ((uint32_t)g << 16) | ((uint32_t)r << 8) | (uint32_t)a;
+        case CANOPUS_SDL_FMT_ARGB8888:
+        case CANOPUS_SDL_FMT_XRGB8888:
+        default:
+            return ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+    }
 }
 
 static uint64_t fnv1a_pixels(const uint32_t *px, size_t count) {
@@ -283,7 +586,63 @@ static HeadlessRwOps *find_rwops(uint64_t va) {
     return NULL;
 }
 
-static void fb_fill_rect(int x, int y, int w, int h, uint32_t rgba) {
+static void fb_clip_bounds(int max_w, int max_h, int is_rt, int *x0, int *y0, int *x1, int *y1) {
+    if (*x0 < 0) *x0 = 0;
+    if (*y0 < 0) *y0 = 0;
+    if (*x1 > max_w) *x1 = max_w;
+    if (*y1 > max_h) *y1 = max_h;
+    if (!is_rt && g_sdl.has_clip) {
+        int cx0 = g_sdl.clip_x < 0 ? 0 : g_sdl.clip_x;
+        int cy0 = g_sdl.clip_y < 0 ? 0 : g_sdl.clip_y;
+        int cx1 = g_sdl.clip_x + g_sdl.clip_w;
+        int cy1 = g_sdl.clip_y + g_sdl.clip_h;
+        if (*x0 < cx0) *x0 = cx0;
+        if (*y0 < cy0) *y0 = cy0;
+        if (*x1 > cx1) *x1 = cx1;
+        if (*y1 > cy1) *y1 = cy1;
+    }
+}
+
+static inline uint32_t blend_pixel(uint32_t dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa, int blend_mode) {
+    if (blend_mode == 0) { /* SDL_BLENDMODE_NONE */
+        return ((uint32_t)sa << 24) | ((uint32_t)sb << 16) | ((uint32_t)sg << 8) | (uint32_t)sr;
+    }
+    uint8_t dr = (uint8_t)(dst & 0xFFU);
+    uint8_t dg = (uint8_t)((dst >> 8) & 0xFFU);
+    uint8_t db = (uint8_t)((dst >> 16) & 0xFFU);
+    uint8_t da = (uint8_t)((dst >> 24) & 0xFFU);
+    if (blend_mode == 1) { /* SDL_BLENDMODE_BLEND */
+        if (sa == 0) return dst;
+        if (sa == 255) {
+            return 0xFF000000U | ((uint32_t)sb << 16) | ((uint32_t)sg << 8) | (uint32_t)sr;
+        }
+        uint32_t inv = 255U - sa;
+        uint8_t or_ = (uint8_t)((sr * (uint32_t)sa + dr * inv) / 255U);
+        uint8_t og  = (uint8_t)((sg * (uint32_t)sa + dg * inv) / 255U);
+        uint8_t ob  = (uint8_t)((sb * (uint32_t)sa + db * inv) / 255U);
+        uint8_t oa  = (uint8_t)(sa + (da * inv) / 255U);
+        return ((uint32_t)oa << 24) | ((uint32_t)ob << 16) | ((uint32_t)og << 8) | (uint32_t)or_;
+    }
+    if (blend_mode == 2) { /* SDL_BLENDMODE_ADD */
+        if (sa == 0) return dst;
+        uint32_t ar = dr + (sr * (uint32_t)sa) / 255U;
+        uint32_t ag = dg + (sg * (uint32_t)sa) / 255U;
+        uint32_t ab = db + (sb * (uint32_t)sa) / 255U;
+        uint8_t or_ = ar > 255U ? 255 : (uint8_t)ar;
+        uint8_t og  = ag > 255U ? 255 : (uint8_t)ag;
+        uint8_t ob  = ab > 255U ? 255 : (uint8_t)ab;
+        return ((uint32_t)da << 24) | ((uint32_t)ob << 16) | ((uint32_t)og << 8) | (uint32_t)or_;
+    }
+    if (blend_mode == 4) { /* SDL_BLENDMODE_MOD */
+        uint8_t or_ = (uint8_t)(((uint32_t)sr * dr) / 255U);
+        uint8_t og  = (uint8_t)(((uint32_t)sg * dg) / 255U);
+        uint8_t ob  = (uint8_t)(((uint32_t)sb * db) / 255U);
+        return ((uint32_t)da << 24) | ((uint32_t)ob << 16) | ((uint32_t)og << 8) | (uint32_t)or_;
+    }
+    return ((uint32_t)sa << 24) | ((uint32_t)sb << 16) | ((uint32_t)sg << 8) | (uint32_t)sr;
+}
+
+static void fb_fill_rect(int x, int y, int w, int h, uint32_t rgba, int respect_clip, int blend_mode) {
     if (!g_sdl.fb || w <= 0 || h <= 0) return;
     HeadlessTexture *rt = g_sdl.render_target_va ? find_texture(g_sdl.render_target_va) : NULL;
     uint32_t *dst_buf = (rt && rt->pixels) ? rt->pixels : g_sdl.fb;
@@ -294,23 +653,33 @@ static void fb_fill_rect(int x, int y, int w, int h, uint32_t rgba) {
         if (max_w > SDL_HEADLESS_MAX_W) max_w = SDL_HEADLESS_MAX_W;
         if (max_h > SDL_HEADLESS_MAX_H) max_h = SDL_HEADLESS_MAX_H;
     }
-    int x0 = x < 0 ? 0 : x;
-    int y0 = y < 0 ? 0 : y;
-    int x1 = x + w > max_w ? max_w : x + w;
-    int y1 = y + h > max_h ? max_h : y + h;
+    int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+    if (respect_clip) {
+        fb_clip_bounds(max_w, max_h, rt != NULL, &x0, &y0, &x1, &y1);
+    } else {
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > max_w) x1 = max_w;
+        if (y1 > max_h) y1 = max_h;
+    }
+    uint8_t sr = (uint8_t)(rgba & 0xFFU);
+    uint8_t sg = (uint8_t)((rgba >> 8) & 0xFFU);
+    uint8_t sb = (uint8_t)((rgba >> 16) & 0xFFU);
+    uint8_t sa = (uint8_t)((rgba >> 24) & 0xFFU);
     for (int py = y0; py < y1; py++) {
         uint32_t *row = dst_buf + (size_t)py * (size_t)stride;
         for (int px = x0; px < x1; px++) {
-            row[px] = rgba;
+            row[px] = (blend_mode == 0) ? rgba : blend_pixel(row[px], sr, sg, sb, sa, blend_mode);
         }
     }
 }
 
 static void fb_blit_texture_rect(const HeadlessTexture *tex, int sx0, int sy0, int sw, int sh,
-                                 int dx, int dy, int dw, int dh) {
+                                 int dx, int dy, int dw, int dh, int flip) {
     if (!g_sdl.fb || !tex || !tex->pixels || tex->w <= 0 || tex->h <= 0 || dw <= 0 || dh <= 0) return;
     if (sw <= 0) { sx0 = 0; sw = tex->w; }
     if (sh <= 0) { sy0 = 0; sh = tex->h; }
+    if (tex->blend_mode == 1 && tex->alpha_mod == 0) return;
     HeadlessTexture *rt = g_sdl.render_target_va ? find_texture(g_sdl.render_target_va) : NULL;
     uint32_t *dst_buf = (rt && rt->pixels) ? rt->pixels : g_sdl.fb;
     int stride = (rt && rt->pixels) ? rt->w : SDL_HEADLESS_MAX_W;
@@ -320,39 +689,65 @@ static void fb_blit_texture_rect(const HeadlessTexture *tex, int sx0, int sy0, i
         if (max_w > SDL_HEADLESS_MAX_W) max_w = SDL_HEADLESS_MAX_W;
         if (max_h > SDL_HEADLESS_MAX_H) max_h = SDL_HEADLESS_MAX_H;
     }
-    int use_alpha = (tex->blend_mode != 0);
-    for (int y = 0; y < dh; y++) {
-        int py = dy + y;
-        if (py < 0 || py >= max_h) continue;
-        int sy = sy0 + (int)(((int64_t)y * sh) / dh);
+    int x0 = dx, y0 = dy, x1 = dx + dw, y1 = dy + dh;
+    fb_clip_bounds(max_w, max_h, rt != NULL, &x0, &y0, &x1, &y1);
+    if (x0 >= x1 || y0 >= y1) return;
+    int flip_h = (flip & 1) != 0;
+    int flip_v = (flip & 2) != 0;
+    uint8_t cr = tex->color_r, cg = tex->color_g, cb = tex->color_b, am = tex->alpha_mod;
+    int mod_rgb = (cr != 255 || cg != 255 || cb != 255);
+    for (int py = y0; py < y1; py++) {
+        int y = py - dy;
+        int sy_off = (int)(((int64_t)y * sh) / dh);
+        if (flip_v) sy_off = (sh - 1) - sy_off;
+        int sy = sy0 + sy_off;
         if (sy < 0) sy = 0;
         if (sy >= tex->h) sy = tex->h - 1;
         uint32_t *drow = dst_buf + (size_t)py * (size_t)stride;
         const uint32_t *srow = tex->pixels + (size_t)sy * (size_t)tex->w;
-        for (int x = 0; x < dw; x++) {
-            int px = dx + x;
-            if (px < 0 || px >= max_w) continue;
-            int sx = sx0 + (int)(((int64_t)x * sw) / dw);
+        for (int px = x0; px < x1; px++) {
+            int x = px - dx;
+            int sx_off = (int)(((int64_t)x * sw) / dw);
+            if (flip_h) sx_off = (sw - 1) - sx_off;
+            int sx = sx0 + sx_off;
             if (sx < 0) sx = 0;
             if (sx >= tex->w) sx = tex->w - 1;
             uint32_t spx = srow[sx];
-            if (!use_alpha || (spx >> 24) != 0U) {
-                drow[px] = spx | 0xFF000000U;
+            uint8_t sr = (uint8_t)(spx & 0xFFU);
+            uint8_t sg = (uint8_t)((spx >> 8) & 0xFFU);
+            uint8_t sb = (uint8_t)((spx >> 16) & 0xFFU);
+            uint8_t sa = (uint8_t)((spx >> 24) & 0xFFU);
+            if (mod_rgb) {
+                sr = (uint8_t)(((uint32_t)sr * cr) / 255U);
+                sg = (uint8_t)(((uint32_t)sg * cg) / 255U);
+                sb = (uint8_t)(((uint32_t)sb * cb) / 255U);
             }
+            if (am != 255) {
+                sa = (uint8_t)(((uint32_t)sa * am) / 255U);
+            }
+            drow[px] = blend_pixel(drow[px], sr, sg, sb, sa, tex->blend_mode);
         }
     }
 }
 
-static uint64_t create_surface(ChimeraVm *vm, int w, int h, const uint32_t *px, uint64_t pc) {
+static uint64_t create_surface(ChimeraVm *vm, int w, int h, uint32_t fmt, const uint32_t *px_rgba32, uint64_t pc) {
+    if (!fmt) fmt = CANOPUS_SDL_FMT_ARGB8888;
+    uint8_t bpp, bytes_pp, rs, gs, bs, as;
+    uint32_t rm, gm, bm, am;
+    sdl_format_layout(fmt, &bpp, &bytes_pp, &rm, &gm, &bm, &am, &rs, &gs, &bs, &as);
     for (int i = 0; i < SDL_HEADLESS_MAX_SURFACES; i++) {
         if (!g_sdl.surfaces[i].in_use) {
             HeadlessSurface *s = &g_sdl.surfaces[i];
             s->in_use = 1;
             s->w = w > 0 ? w : 16;
             s->h = h > 0 ? h : 16;
+            s->format = fmt;
+            s->bytes_pp = bytes_pp;
+            s->has_colorkey = 0;
+            s->colorkey = 0;
             s->pixels = (uint32_t *)calloc((size_t)s->w * (size_t)s->h, sizeof(uint32_t));
-            if (px && s->pixels) {
-                memcpy(s->pixels, px, (size_t)s->w * (size_t)s->h * sizeof(uint32_t));
+            if (px_rgba32 && s->pixels) {
+                memcpy(s->pixels, px_rgba32, (size_t)s->w * (size_t)s->h * sizeof(uint32_t));
             } else if (s->pixels) {
                 /* Deterministic non-zero fallback sprite pattern when BMP asset is absent */
                 for (int y = 0; y < s->h; y++) {
@@ -365,41 +760,82 @@ static uint64_t create_surface(ChimeraVm *vm, int w, int h, const uint32_t *px, 
                     }
                 }
             }
-            /* Allocate a guest-visible SDL_Surface struct (96 bytes):
-             * offset 8: format ptr, offset 16: w, offset 20: h, offset 24: pitch, offset 32: pixels */
             if (s->guest_va == 0ULL) s->guest_va = chimera_rt_alloc_arena(vm, 96, 16);
             if (s->fmt_va == 0ULL) s->fmt_va = chimera_rt_alloc_arena(vm, 64, 16);
             uint64_t fmt_va = s->fmt_va;
-            uint8_t *fp = chimera_rt_host_ptr(vm, fmt_va, 64, 1, pc);
-            if (fp) {
-                memset(fp, 0, 64);
-                uint32_t fmt = 0x16362004U; /* SDL_PIXELFORMAT_ARGB8888 */
-                uint32_t rm = 0x00FF0000U, gm = 0x0000FF00U, bm = 0x000000FFU, am = 0xFF000000U;
-                memcpy(fp + 0, &fmt, 4);
-                fp[16] = 32; fp[17] = 4;
-                memcpy(fp + 20, &rm, 4); memcpy(fp + 24, &gm, 4);
-                memcpy(fp + 28, &bm, 4); memcpy(fp + 32, &am, 4);
-                fp[40] = 16; fp[41] = 8; fp[42] = 0; fp[43] = 24;
-            }
-            size_t pix_bytes = (size_t)s->w * (size_t)s->h * 4U;
+            uint8_t *fp = fmt_va ? chimera_rt_host_ptr(vm, fmt_va, 64, 1, pc) : NULL;
+            sdl_write_pixel_format_struct(fp, fmt);
+            size_t pitch = (size_t)s->w * (size_t)bytes_pp;
+            size_t pix_bytes = (size_t)s->h * pitch;
             size_t alloc_bytes = pix_bytes ? pix_bytes : 16U;
-            uint64_t pix_va = chimera_win32_heap_alloc
-                ? chimera_win32_heap_alloc(vm, alloc_bytes)
-                : chimera_rt_alloc_arena(vm, (uint64_t)alloc_bytes, 16);
+            uint64_t pix_va = sdl_guest_alloc(vm, alloc_bytes, 1);
             s->pix_va = pix_va;
+            s->pix_cap = pix_va ? alloc_bytes : 0;
             if (pix_va && s->pixels && pix_bytes > 0) {
                 uint8_t *dst_pix = chimera_rt_host_ptr(vm, pix_va, pix_bytes, 1, pc);
-                if (dst_pix) memcpy(dst_pix, s->pixels, pix_bytes);
+                if (dst_pix) {
+                    size_t n = (size_t)s->w * (size_t)s->h;
+                    if (bytes_pp == 4) {
+                        uint32_t *d32 = (uint32_t *)dst_pix;
+                        for (size_t k = 0; k < n; k++) d32[k] = sdl_rgba32_to_pixel(fmt, s->pixels[k]);
+                    } else {
+                        for (size_t k = 0; k < n; k++) {
+                            uint32_t c = s->pixels[k];
+                            if (fmt == CANOPUS_SDL_FMT_BGR24) {
+                                dst_pix[k * 3 + 0] = (uint8_t)((c >> 16) & 0xFFU);
+                                dst_pix[k * 3 + 1] = (uint8_t)((c >> 8) & 0xFFU);
+                                dst_pix[k * 3 + 2] = (uint8_t)(c & 0xFFU);
+                            } else {
+                                dst_pix[k * 3 + 0] = (uint8_t)(c & 0xFFU);
+                                dst_pix[k * 3 + 1] = (uint8_t)((c >> 8) & 0xFFU);
+                                dst_pix[k * 3 + 2] = (uint8_t)((c >> 16) & 0xFFU);
+                            }
+                        }
+                    }
+                }
+            }
+            if (!s->guest_va) {
+                free(s->pixels); s->pixels = NULL;
+                if (s->pix_va) { sdl_guest_free(vm, s->pix_va); s->pix_va = 0; }
+                s->in_use = 0;
+                sdl_set_error("Out of guest arena memory for SDL_Surface");
+                return 0ULL;
             }
             chimera_rt_store(vm, s->guest_va + 8, 8, fmt_va, pc);
             chimera_rt_store(vm, s->guest_va + 16, 4, (uint32_t)s->w, pc);
             chimera_rt_store(vm, s->guest_va + 20, 4, (uint32_t)s->h, pc);
-            chimera_rt_store(vm, s->guest_va + 24, 4, (uint32_t)(s->w * 4), pc);
+            chimera_rt_store(vm, s->guest_va + 24, 4, (uint32_t)pitch, pc);
             chimera_rt_store(vm, s->guest_va + 32, 8, pix_va, pc);
             return s->guest_va;
         }
     }
+    sdl_set_error("SDL_HEADLESS_MAX_SURFACES (%d) exhausted", SDL_HEADLESS_MAX_SURFACES);
     return 0ULL;
+}
+
+static void sync_surface_from_guest(ChimeraVm *vm, HeadlessSurface *s, uint64_t pc) {
+    if (!s || !s->pixels || !s->pix_va || s->w <= 0 || s->h <= 0) return;
+    size_t pitch = (size_t)s->w * (size_t)(s->bytes_pp > 0 ? s->bytes_pp : 4);
+    size_t pix_bytes = (size_t)s->h * pitch;
+    const uint8_t *src = chimera_rt_host_ptr(vm, s->pix_va, pix_bytes, 0, pc);
+    if (!src) return;
+    size_t n = (size_t)s->w * (size_t)s->h;
+    if (s->bytes_pp == 3) {
+        for (size_t k = 0; k < n; k++) {
+            uint8_t r, g, b;
+            if (s->format == CANOPUS_SDL_FMT_BGR24) {
+                b = src[k * 3 + 0]; g = src[k * 3 + 1]; r = src[k * 3 + 2];
+            } else {
+                r = src[k * 3 + 0]; g = src[k * 3 + 1]; b = src[k * 3 + 2];
+            }
+            s->pixels[k] = 0xFF000000U | ((uint32_t)b << 16) | ((uint32_t)g << 8) | (uint32_t)r;
+        }
+    } else {
+        const uint32_t *s32 = (const uint32_t *)src;
+        for (size_t k = 0; k < n; k++) {
+            s->pixels[k] = sdl_pixel_to_rgba32(s->format, s32[k]);
+        }
+    }
 }
 
 static void update_synthetic_input(ChimeraVm *vm, uint64_t pc) {
@@ -478,20 +914,26 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
     } else if (strcmp(sym, "SDL_RenderClear") == 0) {
         uint32_t rgba = ((uint32_t)g_sdl.draw_a << 24) | ((uint32_t)g_sdl.draw_b << 16) |
                         ((uint32_t)g_sdl.draw_g << 8) | (uint32_t)g_sdl.draw_r;
-        fb_fill_rect(0, 0, g_sdl.logical_w, g_sdl.logical_h, rgba);
+        HeadlessTexture *rt = g_sdl.render_target_va ? find_texture(g_sdl.render_target_va) : NULL;
+        int cw = rt ? rt->w : (g_sdl.logical_w > 0 ? g_sdl.logical_w : g_sdl.width);
+        int ch = rt ? rt->h : (g_sdl.logical_h > 0 ? g_sdl.logical_h : g_sdl.height);
+        fb_fill_rect(0, 0, cw, ch, rgba, 0, 0);
         g_sdl.draw_ops_total++;
         sdl_ret(vm, 0ULL);
     } else if (strcmp(sym, "SDL_RenderFillRect") == 0) {
         uint32_t rgba = ((uint32_t)g_sdl.draw_a << 24) | ((uint32_t)g_sdl.draw_b << 16) |
                         ((uint32_t)g_sdl.draw_g << 8) | (uint32_t)g_sdl.draw_r;
         if (a1 == 0ULL) {
-            fb_fill_rect(0, 0, g_sdl.logical_w, g_sdl.logical_h, rgba);
+            HeadlessTexture *rt = g_sdl.render_target_va ? find_texture(g_sdl.render_target_va) : NULL;
+            int cw = rt ? rt->w : (g_sdl.logical_w > 0 ? g_sdl.logical_w : g_sdl.width);
+            int ch = rt ? rt->h : (g_sdl.logical_h > 0 ? g_sdl.logical_h : g_sdl.height);
+            fb_fill_rect(0, 0, cw, ch, rgba, 1, g_sdl.draw_blend_mode);
         } else {
             int rx = (int)(int32_t)chimera_rt_load(vm, a1 + 0, 4, pc);
             int ry = (int)(int32_t)chimera_rt_load(vm, a1 + 4, 4, pc);
             int rw = (int)(int32_t)chimera_rt_load(vm, a1 + 8, 4, pc);
             int rh = (int)(int32_t)chimera_rt_load(vm, a1 + 12, 4, pc);
-            fb_fill_rect(rx, ry, rw, rh, rgba);
+            fb_fill_rect(rx, ry, rw, rh, rgba, 1, g_sdl.draw_blend_mode);
         }
         g_sdl.draw_ops_total++;
         sdl_ret(vm, 0ULL);
@@ -514,16 +956,19 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
             dw = (int)(int32_t)chimera_rt_load(vm, a3 + 8, 4, pc);
             dh = (int)(int32_t)chimera_rt_load(vm, a3 + 12, 4, pc);
         }
+        int flip = 0;
+        if (strcmp(sym, "SDL_RenderCopyEx") == 0) {
+            flip = (int)(int32_t)sdl_arg_abi(vm, is_win64, is_win64 ? 6 : 5, rsp, pc);
+        }
         if (tex) {
-            fb_blit_texture_rect(tex, sx, sy, sw, sh, dx, dy, dw, dh);
+            fb_blit_texture_rect(tex, sx, sy, sw, sh, dx, dy, dw, dh, flip);
         } else {
-            fb_fill_rect(dx, dy, dw, dh, 0xFFCCDDEEU);
+            fb_fill_rect(dx, dy, dw, dh, 0xFFCCDDEEU, 1, 0);
         }
         g_sdl.draw_ops_total++;
         sdl_ret(vm, 0ULL);
     } else if (strcmp(sym, "SDL_RenderPresent") == 0) {
         g_sdl.frame_count++;
-        if (getenv("CANOPUS_SDL_PROGRESS")) fprintf(stderr, "[progress] frame=%u draw_ops=%u nonblack=%u\n", g_sdl.frame_count, g_sdl.draw_ops_total, g_sdl.nonblack_pixels_last);
         int w = g_sdl.logical_w > 0 ? g_sdl.logical_w : g_sdl.width;
         int h = g_sdl.logical_h > 0 ? g_sdl.logical_h : g_sdl.height;
         uint32_t nonblack = 0;
@@ -539,6 +984,7 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
             }
         }
         g_sdl.nonblack_pixels_last = nonblack;
+        if (getenv("CANOPUS_SDL_PROGRESS")) fprintf(stderr, "[progress] frame=%u draw_ops=%u nonblack=%u\n", g_sdl.frame_count, g_sdl.draw_ops_total, nonblack);
         if (g_sdl.frame_count == 1) {
             g_sdl.first_frame_hash = fh;
             g_sdl.distinct_frame_hashes = 1;
@@ -550,7 +996,8 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
         /* Pull one audio callback frame if guest registered a callback */
         if (g_sdl.audio_open && !g_sdl.audio_paused && g_sdl.audio_callback_pc != 0ULL) {
             uint32_t chunk_bytes = 2048;
-            uint64_t buf_va = chimera_rt_alloc_arena(vm, chunk_bytes, 16);
+            if (g_sdl.audio_buf_va == 0ULL) g_sdl.audio_buf_va = chimera_rt_alloc_arena(vm, chunk_bytes, 16);
+            uint64_t buf_va = g_sdl.audio_buf_va;
             if (buf_va != 0ULL) {
                 uint64_t cb_args[3] = { g_sdl.audio_userdata, buf_va, chunk_bytes };
                 if (g_sdl.audio_is_win64) chimera_guest_call_win64(vm, g_sdl.audio_callback_pc, 3, cb_args);
@@ -604,11 +1051,20 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
                 g_sdl.rwops[i].mem_va = 0ULL;
                 g_sdl.rwops[i].mem_size = 0;
                 g_sdl.rwops[i].mem_pos = 0;
-                g_sdl.rwops[i].guest_va = chimera_rt_alloc_arena(vm, 32, 16);
+                if (g_sdl.rwops[i].guest_va == 0ULL) {
+                    g_sdl.rwops[i].guest_va = chimera_rt_alloc_arena(vm, 64, 16);
+                }
                 rw_va = g_sdl.rwops[i].guest_va;
+                if (!rw_va) {
+                    if (fp) fclose(fp);
+                    g_sdl.rwops[i].fp = NULL;
+                    g_sdl.rwops[i].in_use = 0;
+                    sdl_set_error("Out of arena memory for SDL_RWops");
+                }
                 break;
             }
         }
+        if (rw_va == 0ULL && fp) fclose(fp);
         sdl_ret(vm, rw_va);
     } else if (strcmp(sym, "SDL_LoadBMP_RW") == 0) {
         HeadlessRwOps *rw = find_rwops(a0);
@@ -656,68 +1112,112 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
         } else if (rw && freesrc) {
             rw->in_use = 0;
         }
-        uint64_t surf_va = create_surface(vm, w, h, px, pc);
+        uint64_t surf_va = create_surface(vm, w, h, CANOPUS_SDL_FMT_ARGB8888, px, pc);
         free(px);
         sdl_ret(vm, surf_va);
     } else if (strcmp(sym, "SDL_MapRGB") == 0) {
-        uint32_t c = (255U << 24) | ((uint32_t)(a3 & 0xFFU) << 16) |
-                     ((uint32_t)(a2 & 0xFFU) << 8) | (uint32_t)(a1 & 0xFFU);
-        sdl_ret(vm, (uint64_t)c);
+        uint32_t fmt = a0 ? (uint32_t)chimera_rt_load(vm, a0, 4, pc) : CANOPUS_SDL_FMT_ARGB8888;
+        uint32_t rgba32 = 0xFF000000U | ((uint32_t)(a3 & 0xFFU) << 16) |
+                          ((uint32_t)(a2 & 0xFFU) << 8) | (uint32_t)(a1 & 0xFFU);
+        sdl_ret(vm, (uint64_t)sdl_rgba32_to_pixel(fmt, rgba32));
     } else if (strcmp(sym, "SDL_SetColorKey") == 0) {
         HeadlessSurface *s = find_surface(a0);
         if (s) {
             s->has_colorkey = (a1 != 0ULL);
-            s->colorkey = (uint32_t)a2;
+            s->colorkey = sdl_pixel_to_rgba32(s->format, (uint32_t)a2);
         }
         sdl_ret(vm, 0ULL);
     } else if (strcmp(sym, "SDL_CreateTextureFromSurface") == 0) {
         HeadlessSurface *s = find_surface(a1);
         uint64_t tex_va = 0ULL;
-        for (int i = 0; i < SDL_HEADLESS_MAX_TEXTURES; i++) {
-            if (!g_sdl.textures[i].in_use) {
-                HeadlessTexture *t = &g_sdl.textures[i];
-                t->in_use = 1;
-                t->w = s ? s->w : 16;
-                t->h = s ? s->h : 16;
-                t->pixels = (uint32_t *)calloc((size_t)t->w * (size_t)t->h, sizeof(uint32_t));
-                if (s && s->pixels && t->pixels) {
-                    size_t n = (size_t)t->w * (size_t)t->h;
-                    for (size_t k = 0; k < n; k++) {
-                        uint32_t px = s->pixels[k];
-                        if (s->has_colorkey && (px & 0x00FFFFFFU) == (s->colorkey & 0x00FFFFFFU)) {
-                            px = 0U;
-                        }
-                        t->pixels[k] = px;
+        if (!s) {
+            sdl_set_error("SDL_CreateTextureFromSurface: invalid surface 0x%llx", (unsigned long long)a1);
+        } else {
+            sync_surface_from_guest(vm, s, pc);
+            for (int i = 0; i < SDL_HEADLESS_MAX_TEXTURES; i++) {
+                if (!g_sdl.textures[i].in_use) {
+                    HeadlessTexture *t = &g_sdl.textures[i];
+                    t->in_use = 1;
+                    t->w = s->w;
+                    t->h = s->h;
+                    t->format = CANOPUS_SDL_FMT_ABGR8888;
+                    t->access = 0;
+                    t->blend_mode = (s->has_colorkey || s->bytes_pp == 4) ? 1 : 0;
+                    t->alpha_mod = 255;
+                    t->color_r = 255;
+                    t->color_g = 255;
+                    t->color_b = 255;
+                    t->pixels = (uint32_t *)calloc((size_t)t->w * (size_t)t->h, sizeof(uint32_t));
+                    if (!t->pixels) {
+                        t->in_use = 0;
+                        sdl_set_error("SDL_CreateTextureFromSurface: out of host memory (%dx%d)", t->w, t->h);
+                        break;
                     }
+                    if (s->pixels) {
+                        size_t n = (size_t)t->w * (size_t)t->h;
+                        for (size_t k = 0; k < n; k++) {
+                            uint32_t px = s->pixels[k];
+                            if (s->has_colorkey && (px & 0x00FFFFFFU) == (s->colorkey & 0x00FFFFFFU)) {
+                                px = 0U;
+                            }
+                            t->pixels[k] = px;
+                        }
+                    }
+                    if (t->guest_va == 0ULL) t->guest_va = chimera_rt_alloc_arena(vm, 32, 16);
+                    tex_va = t->guest_va;
+                    if (tex_va == 0ULL) {
+                        free(t->pixels); t->pixels = NULL; t->in_use = 0;
+                        sdl_set_error("SDL_CreateTextureFromSurface: guest arena exhausted");
+                    }
+                    break;
                 }
-                if (t->guest_va == 0ULL) t->guest_va = chimera_rt_alloc_arena(vm, 32, 16);
-                tex_va = t->guest_va;
-                break;
+            }
+            if (tex_va == 0ULL && g_sdl.err_msg[0] == '\0') {
+                sdl_set_error("SDL_CreateTextureFromSurface: texture table full (%d)", SDL_HEADLESS_MAX_TEXTURES);
             }
         }
         sdl_ret(vm, tex_va);
     } else if (strcmp(sym, "SDL_FreeSurface") == 0) {
         HeadlessSurface *s = find_surface(a0);
-        if (s) { free(s->pixels); s->pixels = NULL; if (s->pix_va && chimera_win32_heap_free) chimera_win32_heap_free(vm, s->pix_va); s->pix_va = 0; s->in_use = 0; }
+        if (s) {
+            free(s->pixels);
+            s->pixels = NULL;
+            if (s->pix_va) { sdl_guest_free(vm, s->pix_va); s->pix_va = 0; }
+            s->pix_cap = 0;
+            s->in_use = 0;
+        }
         sdl_ret(vm, 0ULL);
     } else if (strcmp(sym, "SDL_DestroyTexture") == 0) {
         HeadlessTexture *t = find_texture(a0);
-        if (t) { free(t->pixels); t->pixels = NULL; t->in_use = 0; }
+        if (t) {
+            if (g_sdl.render_target_va == a0) g_sdl.render_target_va = 0ULL;
+            free(t->pixels);
+            t->pixels = NULL;
+            t->in_use = 0;
+        }
         sdl_ret(vm, 0ULL);
     } else if (strcmp(sym, "SDL_GetBasePath") == 0) {
         const char *bp = getenv("CANOPUS_SDL_BASE_PATH");
         if (!bp || !*bp) bp = "./";
         size_t len = strlen(bp) + 1U;
-        uint64_t va = chimera_rt_alloc_arena(vm, len, 8);
-        for (size_t i = 0; i < len; i++) chimera_rt_store(vm, va + i, 1, (uint8_t)bp[i], pc);
+        uint64_t va = sdl_guest_alloc(vm, len, 1);
+        if (!va) va = chimera_rt_alloc_arena(vm, len, 8);
+        if (va) {
+            for (size_t i = 0; i < len; i++) chimera_rt_store(vm, va + i, 1, (uint8_t)bp[i], pc);
+        }
         sdl_ret(vm, va);
     } else if (strcmp(sym, "SDL_SetHint") == 0) {
         sdl_ret(vm, 1ULL);
-    } else if (strcmp(sym, "SDL_free") == 0 || strcmp(sym, "SDL_GL_SetAttribute") == 0 ||
-               strcmp(sym, "SDL_ShowCursor") == 0) {
+    } else if (strcmp(sym, "SDL_free") == 0) {
+        sdl_guest_free(vm, a0);
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_GL_SetAttribute") == 0 || strcmp(sym, "SDL_ShowCursor") == 0) {
         sdl_ret(vm, 0ULL);
     } else if (strcmp(sym, "SDL_GetError") == 0) {
-        chimera_rt_store(vm, g_sdl.err_va, 1, 0, pc);
+        size_t n = strlen(g_sdl.err_msg);
+        if (n > 127) n = 127;
+        for (size_t i = 0; i < n; i++) chimera_rt_store(vm, g_sdl.err_va + i, 1, (uint8_t)g_sdl.err_msg[i], pc);
+        chimera_rt_store(vm, g_sdl.err_va + n, 1, 0, pc);
         sdl_ret(vm, g_sdl.err_va);
     } else if (strcmp(sym, "SDL_OpenAudio") == 0 || strcmp(sym, "SDL_OpenAudioDevice") == 0) {
         uint64_t desired_va = (strcmp(sym, "SDL_OpenAudio") == 0) ? a0 : a2;
@@ -761,29 +1261,71 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
         sdl_ret(vm, 0ULL);
     /* ---- Additional SDL2 graphics, surface, RWops, input & audio thunks ---- */
     } else if (strcmp(sym, "SDL_VideoQuit") == 0 || strcmp(sym, "SDL_SetWindowIcon") == 0 ||
-               strcmp(sym, "SDL_SetWindowPosition") == 0 || strcmp(sym, "SDL_UnlockSurface") == 0 ||
+               strcmp(sym, "SDL_SetWindowPosition") == 0 ||
                strcmp(sym, "SDL_FreeCursor") == 0 || strcmp(sym, "SDL_GameControllerClose") == 0 ||
                strcmp(sym, "SDL_HapticClose") == 0) {
         sdl_ret(vm, 0ULL);
-    } else if (strcmp(sym, "SDL_SetRenderTarget") == 0) {
-        g_sdl.render_target_va = a1;
+    } else if (strcmp(sym, "SDL_UnlockSurface") == 0) {
+        HeadlessSurface *s = find_surface(a0);
+        if (s) sync_surface_from_guest(vm, s, pc);
         sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_SetRenderTarget") == 0) {
+        if (a1 != 0ULL && !find_texture(a1)) {
+            sdl_set_error("SDL_SetRenderTarget: invalid texture 0x%llx", (unsigned long long)a1);
+            sdl_ret(vm, (uint64_t)(int64_t)-1);
+        } else {
+            g_sdl.render_target_va = a1;
+            sdl_ret(vm, 0ULL);
+        }
     } else if (strcmp(sym, "SDL_SetTextureBlendMode") == 0) {
         HeadlessTexture *t = find_texture(a0);
-        if (t) t->blend_mode = (int)a1;
+        if (t) t->blend_mode = (int)(int32_t)a1;
         sdl_ret(vm, 0ULL);
-    } else if (strcmp(sym, "SDL_SetRenderDrawBlendMode") == 0 ||
-               strcmp(sym, "SDL_RenderSetClipRect") == 0 || strcmp(sym, "SDL_SetTextureAlphaMod") == 0 ||
-               strcmp(sym, "SDL_SetTextureColorMod") == 0 ||
-               strcmp(sym, "SDL_LockSurface") == 0 || strcmp(sym, "SDL_CaptureMouse") == 0 ||
-               strcmp(sym, "SDL_SetError") == 0) {
+    } else if (strcmp(sym, "SDL_SetRenderDrawBlendMode") == 0) {
+        g_sdl.draw_blend_mode = (int)(int32_t)a1;
         sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_RenderSetClipRect") == 0) {
+        if (a1 == 0ULL) {
+            g_sdl.has_clip = 0;
+        } else {
+            g_sdl.has_clip = 1;
+            g_sdl.clip_x = (int)(int32_t)chimera_rt_load(vm, a1 + 0, 4, pc);
+            g_sdl.clip_y = (int)(int32_t)chimera_rt_load(vm, a1 + 4, 4, pc);
+            g_sdl.clip_w = (int)(int32_t)chimera_rt_load(vm, a1 + 8, 4, pc);
+            g_sdl.clip_h = (int)(int32_t)chimera_rt_load(vm, a1 + 12, 4, pc);
+        }
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_SetTextureAlphaMod") == 0) {
+        HeadlessTexture *t = find_texture(a0);
+        if (t) t->alpha_mod = (uint8_t)(a1 & 0xFFU);
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_SetTextureColorMod") == 0) {
+        HeadlessTexture *t = find_texture(a0);
+        if (t) {
+            t->color_r = (uint8_t)(a1 & 0xFFU);
+            t->color_g = (uint8_t)(a2 & 0xFFU);
+            t->color_b = (uint8_t)(a3 & 0xFFU);
+        }
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_LockSurface") == 0 || strcmp(sym, "SDL_CaptureMouse") == 0) {
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_SetError") == 0) {
+        if (a0) chimera_rt_copy_cstr(vm, a0, g_sdl.err_msg, sizeof(g_sdl.err_msg), pc);
+        else g_sdl.err_msg[0] = '\0';
+        sdl_ret(vm, (uint64_t)(int64_t)-1);
     } else if (strcmp(sym, "SDL_RenderGetClipRect") == 0) {
         if (a1) {
-            chimera_rt_store(vm, a1 + 0, 4, 0, pc);
-            chimera_rt_store(vm, a1 + 4, 4, 0, pc);
-            chimera_rt_store(vm, a1 + 8, 4, (uint32_t)g_sdl.logical_w, pc);
-            chimera_rt_store(vm, a1 + 12, 4, (uint32_t)g_sdl.logical_h, pc);
+            if (g_sdl.has_clip) {
+                chimera_rt_store(vm, a1 + 0, 4, (uint32_t)g_sdl.clip_x, pc);
+                chimera_rt_store(vm, a1 + 4, 4, (uint32_t)g_sdl.clip_y, pc);
+                chimera_rt_store(vm, a1 + 8, 4, (uint32_t)g_sdl.clip_w, pc);
+                chimera_rt_store(vm, a1 + 12, 4, (uint32_t)g_sdl.clip_h, pc);
+            } else {
+                chimera_rt_store(vm, a1 + 0, 4, 0, pc);
+                chimera_rt_store(vm, a1 + 4, 4, 0, pc);
+                chimera_rt_store(vm, a1 + 8, 4, 0, pc);
+                chimera_rt_store(vm, a1 + 12, 4, 0, pc);
+            }
         }
         sdl_ret(vm, 0ULL);
     } else if (strcmp(sym, "SDL_GetWindowPosition") == 0) {
@@ -823,88 +1365,161 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
         }
         sdl_ret(vm, 0ULL);
     } else if (strcmp(sym, "SDL_CreateTexture") == 0) {
+        uint32_t fmt = (uint32_t)a1;
+        int access = (int32_t)a2;
         int tw = (int32_t)a3, th = (int32_t)a4;
-        if (tw <= 0) tw = 16; if (th <= 0) th = 16;
         uint64_t tex_va = 0ULL;
-        for (int i = 0; i < SDL_HEADLESS_MAX_TEXTURES; i++) {
-            if (!g_sdl.textures[i].in_use) {
-                g_sdl.textures[i].in_use = 1;
-                g_sdl.textures[i].w = tw;
-                g_sdl.textures[i].h = th;
-                g_sdl.textures[i].pixels = (uint32_t *)calloc((size_t)tw * (size_t)th, sizeof(uint32_t));
-                if (g_sdl.textures[i].guest_va == 0ULL) g_sdl.textures[i].guest_va = chimera_rt_alloc_arena(vm, 32, 16);
-                tex_va = g_sdl.textures[i].guest_va;
-                break;
+        if (tw <= 0 || th <= 0 || tw > 8192 || th > 8192) {
+            sdl_set_error("SDL_CreateTexture: invalid dimensions %dx%d", tw, th);
+        } else {
+            for (int i = 0; i < SDL_HEADLESS_MAX_TEXTURES; i++) {
+                if (!g_sdl.textures[i].in_use) {
+                    HeadlessTexture *t = &g_sdl.textures[i];
+                    t->in_use = 1;
+                    t->w = tw;
+                    t->h = th;
+                    t->format = fmt ? fmt : CANOPUS_SDL_FMT_ARGB8888;
+                    t->access = access;
+                    t->blend_mode = 0;
+                    t->alpha_mod = 255;
+                    t->color_r = 255;
+                    t->color_g = 255;
+                    t->color_b = 255;
+                    t->pixels = (uint32_t *)calloc((size_t)tw * (size_t)th, sizeof(uint32_t));
+                    if (!t->pixels) {
+                        t->in_use = 0;
+                        sdl_set_error("SDL_CreateTexture: out of host memory (%dx%d)", tw, th);
+                        break;
+                    }
+                    if (t->guest_va == 0ULL) t->guest_va = chimera_rt_alloc_arena(vm, 32, 16);
+                    tex_va = t->guest_va;
+                    if (tex_va == 0ULL) {
+                        free(t->pixels); t->pixels = NULL; t->in_use = 0;
+                        sdl_set_error("SDL_CreateTexture: guest arena exhausted");
+                    }
+                    break;
+                }
+            }
+            if (tex_va == 0ULL && g_sdl.err_msg[0] == '\0') {
+                sdl_set_error("SDL_CreateTexture: texture table full (%d)", SDL_HEADLESS_MAX_TEXTURES);
             }
         }
         sdl_ret(vm, tex_va);
     } else if (strcmp(sym, "SDL_UpdateTexture") == 0) {
         HeadlessTexture *t = find_texture(a0);
+        uint64_t rect_va = a1;
         uint64_t pix_va = a2;
         int pitch = (int32_t)a3;
         g_sdl_tex_updates++;
         g_sdl.draw_ops_total++;
-        if (t && t->pixels && pix_va && pitch > 0) {
-            int copy_h = t->h;
-            int copy_w = t->w;
-            if (copy_h > 0 && copy_w > 0 && (size_t)copy_h * (size_t)pitch <= 16U * 1024U * 1024U) {
-                const uint8_t *src = chimera_rt_host_ptr(vm, pix_va, (uint64_t)copy_h * (uint64_t)pitch, 0, pc);
-                if (src) {
-                    for (int y = 0; y < copy_h; y++) {
-                        int row_bytes = copy_w * 4;
-                        if (row_bytes > pitch) row_bytes = pitch;
-                        memcpy(t->pixels + (size_t)y * (size_t)copy_w, src + (size_t)y * (size_t)pitch, (size_t)row_bytes);
+        int rc = 0;
+        if (!t || !t->pixels) {
+            sdl_set_error("SDL_UpdateTexture: invalid texture 0x%llx", (unsigned long long)a0);
+            rc = -1;
+        } else if (pix_va && pitch > 0) {
+            int rx = 0, ry = 0, rw = t->w, rh = t->h;
+            if (rect_va != 0ULL) {
+                rx = (int)(int32_t)chimera_rt_load(vm, rect_va + 0, 4, pc);
+                ry = (int)(int32_t)chimera_rt_load(vm, rect_va + 4, 4, pc);
+                rw = (int)(int32_t)chimera_rt_load(vm, rect_va + 8, 4, pc);
+                rh = (int)(int32_t)chimera_rt_load(vm, rect_va + 12, 4, pc);
+            }
+            if (rx < 0) { rw += rx; rx = 0; }
+            if (ry < 0) { rh += ry; ry = 0; }
+            if (rx + rw > t->w) rw = t->w - rx;
+            if (ry + rh > t->h) rh = t->h - ry;
+            if (rw > 0 && rh > 0) {
+                uint8_t bpp_bits, bytes_pp, rs, gs, bs, as;
+                uint32_t rm, gm, bm, am;
+                sdl_format_layout(t->format, &bpp_bits, &bytes_pp, &rm, &gm, &bm, &am, &rs, &gs, &bs, &as);
+                size_t row_bytes = (size_t)rw * (size_t)bytes_pp;
+                size_t need = (size_t)(rh - 1) * (size_t)pitch + (row_bytes < (size_t)pitch ? row_bytes : (size_t)pitch);
+                if (need > 0 && need <= 16U * 1024U * 1024U) {
+                    const uint8_t *src = chimera_rt_host_ptr(vm, pix_va, (uint64_t)need, 0, pc);
+                    if (src) {
+                        for (int y = 0; y < rh; y++) {
+                            const uint8_t *srow = src + (size_t)y * (size_t)pitch;
+                            uint32_t *drow = t->pixels + (size_t)(ry + y) * (size_t)t->w + (size_t)rx;
+                            if (bytes_pp == 4) {
+                                int max_x = rw;
+                                if ((size_t)max_x * 4U > (size_t)pitch) max_x = pitch / 4;
+                                for (int x = 0; x < max_x; x++) {
+                                    uint32_t raw;
+                                    memcpy(&raw, srow + (size_t)x * 4U, 4);
+                                    drow[x] = sdl_pixel_to_rgba32(t->format, raw);
+                                }
+                            } else if (bytes_pp == 3) {
+                                int max_x = rw;
+                                if ((size_t)max_x * 3U > (size_t)pitch) max_x = pitch / 3;
+                                for (int x = 0; x < max_x; x++) {
+                                    uint8_t c0 = srow[x * 3 + 0], c1 = srow[x * 3 + 1], c2 = srow[x * 3 + 2];
+                                    if (t->format == CANOPUS_SDL_FMT_BGR24) {
+                                        drow[x] = 0xFF000000U | ((uint32_t)c0 << 16) | ((uint32_t)c1 << 8) | (uint32_t)c2;
+                                    } else {
+                                        drow[x] = 0xFF000000U | ((uint32_t)c2 << 16) | ((uint32_t)c1 << 8) | (uint32_t)c0;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-        sdl_ret(vm, 0ULL);
+        sdl_ret(vm, (uint64_t)(int64_t)rc);
     } else if (strcmp(sym, "SDL_RenderDrawPoint") == 0 || strcmp(sym, "SDL_RenderDrawLine") == 0 ||
                strcmp(sym, "SDL_RenderDrawRect") == 0) {
         g_sdl.draw_ops_total++;
         sdl_ret(vm, 0ULL);
     } else if (strcmp(sym, "SDL_AllocFormat") == 0) {
-        uint64_t fva = chimera_rt_alloc_arena(vm, 64, 16);
-        uint8_t *p = chimera_rt_host_ptr(vm, fva, 64, 1, pc);
-        if (p) {
-            memset(p, 0, 64);
-            uint32_t fmt = (uint32_t)a0;
-            uint32_t rm = 0x00FF0000U, gm = 0x0000FF00U, bm = 0x000000FFU, am = 0xFF000000U;
-            memcpy(p + 0, &fmt, 4);
-            p[16] = 32; p[17] = 4;
-            memcpy(p + 20, &rm, 4); memcpy(p + 24, &gm, 4); memcpy(p + 28, &bm, 4); memcpy(p + 32, &am, 4);
-            p[40] = 16; p[41] = 8; p[42] = 0; p[43] = 24;
-        }
+        uint32_t fmt = (uint32_t)a0;
+        uint64_t fva = sdl_guest_alloc(vm, 64, 1);
+        if (!fva) fva = chimera_rt_alloc_arena(vm, 64, 16);
+        uint8_t *p = fva ? chimera_rt_host_ptr(vm, fva, 64, 1, pc) : NULL;
+        sdl_write_pixel_format_struct(p, fmt ? fmt : CANOPUS_SDL_FMT_ARGB8888);
         sdl_ret(vm, fva);
     } else if (strcmp(sym, "SDL_FreeFormat") == 0) {
+        sdl_guest_free(vm, a0);
         sdl_ret(vm, 0ULL);
     } else if (strcmp(sym, "SDL_MapRGBA") == 0) {
-        uint32_t c = ((uint32_t)(a4 & 0xFFU) << 24) | ((uint32_t)(a3 & 0xFFU) << 16) |
-                     ((uint32_t)(a2 & 0xFFU) << 8) | (uint32_t)(a1 & 0xFFU);
-        sdl_ret(vm, (uint64_t)c);
+        uint32_t fmt = a0 ? (uint32_t)chimera_rt_load(vm, a0, 4, pc) : CANOPUS_SDL_FMT_ARGB8888;
+        uint32_t rgba32 = ((uint32_t)(a4 & 0xFFU) << 24) | ((uint32_t)(a3 & 0xFFU) << 16) |
+                          ((uint32_t)(a2 & 0xFFU) << 8) | (uint32_t)(a1 & 0xFFU);
+        sdl_ret(vm, (uint64_t)sdl_rgba32_to_pixel(fmt, rgba32));
     } else if (strcmp(sym, "SDL_GetRGBA") == 0) {
-        uint32_t px = (uint32_t)a0;
-        if (a2) chimera_rt_store(vm, a2, 1, (px >> 16) & 0xFFU, pc);
-        if (a3) chimera_rt_store(vm, a3, 1, (px >> 8) & 0xFFU, pc);
-        if (a4) chimera_rt_store(vm, a4, 1, px & 0xFFU, pc);
-        if (a5) chimera_rt_store(vm, a5, 1, (px >> 24) & 0xFFU, pc);
+        uint32_t raw = (uint32_t)a0;
+        uint32_t fmt = a1 ? (uint32_t)chimera_rt_load(vm, a1, 4, pc) : CANOPUS_SDL_FMT_ARGB8888;
+        uint32_t rgba32 = sdl_pixel_to_rgba32(fmt, raw);
+        if (a2) chimera_rt_store(vm, a2, 1, rgba32 & 0xFFU, pc);
+        if (a3) chimera_rt_store(vm, a3, 1, (rgba32 >> 8) & 0xFFU, pc);
+        if (a4) chimera_rt_store(vm, a4, 1, (rgba32 >> 16) & 0xFFU, pc);
+        if (a5) chimera_rt_store(vm, a5, 1, (rgba32 >> 24) & 0xFFU, pc);
         sdl_ret(vm, 0ULL);
     } else if (strcmp(sym, "SDL_CreateRGBSurfaceWithFormatFrom") == 0) {
         int w = (int32_t)a1, h = (int32_t)a2, depth = (int32_t)a3, pitch = (int32_t)a4;
-        if (w <= 0) w = 16; if (h <= 0) h = 16;
-        if (pitch <= 0) pitch = w * (depth > 0 ? (depth / 8) : 4);
+        uint32_t fmt = (uint32_t)a5;
+        if (w <= 0) w = 16;
+        if (h <= 0) h = 16;
+        if (!fmt) fmt = (depth == 24) ? CANOPUS_SDL_FMT_RGB24 : CANOPUS_SDL_FMT_ARGB8888;
+        uint8_t bpp_bits, bytes_pp, rs, gs, bs, as;
+        uint32_t rm, gm, bm, am;
+        sdl_format_layout(fmt, &bpp_bits, &bytes_pp, &rm, &gm, &bm, &am, &rs, &gs, &bs, &as);
+        if (pitch <= 0) pitch = w * (int)bytes_pp;
         uint32_t *px = (uint32_t *)calloc((size_t)w * (size_t)h, sizeof(uint32_t));
         if (a0 != 0ULL && px && pitch > 0 && (size_t)h * (size_t)pitch <= 16U * 1024U * 1024U) {
-            const uint8_t *src = chimera_rt_host_ptr(vm, a0, (uint64_t)h * (uint64_t)pitch, 0, pc);
+            size_t row_bytes = (size_t)w * (size_t)bytes_pp;
+            size_t need = (size_t)(h - 1) * (size_t)pitch + (row_bytes < (size_t)pitch ? row_bytes : (size_t)pitch);
+            const uint8_t *src = chimera_rt_host_ptr(vm, a0, (uint64_t)need, 0, pc);
             if (src) {
-                int bpp = depth == 24 ? 3 : 4;
                 for (int y = 0; y < h; y++) {
                     const uint8_t *row = src + (size_t)y * (size_t)pitch;
                     for (int x = 0; x < w; x++) {
-                        if (bpp == 4) {
+                        if (bytes_pp == 4) {
                             uint32_t v;
                             memcpy(&v, row + x * 4, 4);
-                            px[(size_t)y * (size_t)w + (size_t)x] = v;
+                            px[(size_t)y * (size_t)w + (size_t)x] = sdl_pixel_to_rgba32(fmt, v);
+                        } else if (fmt == CANOPUS_SDL_FMT_BGR24) {
+                            px[(size_t)y * (size_t)w + (size_t)x] =
+                                (255U << 24) | ((uint32_t)row[x*3+0] << 16) | ((uint32_t)row[x*3+1] << 8) | (uint32_t)row[x*3+2];
                         } else {
                             px[(size_t)y * (size_t)w + (size_t)x] =
                                 (255U << 24) | ((uint32_t)row[x*3+2] << 16) | ((uint32_t)row[x*3+1] << 8) | (uint32_t)row[x*3+0];
@@ -913,15 +1528,22 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
                 }
             }
         }
-        uint64_t sva = create_surface(vm, w, h, px, pc);
+        uint64_t sva = create_surface(vm, w, h, fmt, px, pc);
         free(px);
         sdl_ret(vm, sva);
     } else if (strcmp(sym, "SDL_ConvertSurfaceFormat") == 0) {
         HeadlessSurface *s = find_surface(a0);
+        uint32_t fmt = (uint32_t)a1;
+        if (!fmt) fmt = CANOPUS_SDL_FMT_ARGB8888;
         int w = s ? s->w : 16, h = s ? s->h : 16;
+        if (s) sync_surface_from_guest(vm, s, pc);
         uint32_t *px = (uint32_t *)calloc((size_t)w * (size_t)h, sizeof(uint32_t));
         if (s && s->pixels && px) memcpy(px, s->pixels, (size_t)w * (size_t)h * sizeof(uint32_t));
-        uint64_t sva = create_surface(vm, w, h, px, pc);
+        uint64_t sva = create_surface(vm, w, h, fmt, px, pc);
+        if (sva && s && s->has_colorkey) {
+            HeadlessSurface *ns = find_surface(sva);
+            if (ns) { ns->has_colorkey = 1; ns->colorkey = s->colorkey; }
+        }
         free(px);
         sdl_ret(vm, sva);
     } else if (strcmp(sym, "SDL_RWFromMem") == 0) {
@@ -933,8 +1555,11 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
                 g_sdl.rwops[i].mem_va = a0;
                 g_sdl.rwops[i].mem_size = (size_t)((int32_t)a1 > 0 ? (int32_t)a1 : 0);
                 g_sdl.rwops[i].mem_pos = 0;
-                g_sdl.rwops[i].guest_va = chimera_rt_alloc_arena(vm, 64, 16);
+                if (g_sdl.rwops[i].guest_va == 0ULL) {
+                    g_sdl.rwops[i].guest_va = chimera_rt_alloc_arena(vm, 64, 16);
+                }
                 rva = g_sdl.rwops[i].guest_va;
+                if (!rva) { g_sdl.rwops[i].in_use = 0; sdl_set_error("Out of arena memory for SDL_RWFromMem"); }
                 break;
             }
         }
@@ -997,7 +1622,8 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
         }
         sdl_ret(vm, 0ULL);
     } else if (strcmp(sym, "SDL_CreateSystemCursor") == 0) {
-        sdl_ret(vm, chimera_rt_alloc_arena(vm, 16, 16));
+        if (g_sdl.cursor_va == 0ULL) g_sdl.cursor_va = chimera_rt_alloc_arena(vm, 16, 16);
+        sdl_ret(vm, g_sdl.cursor_va);
     } else if (strcmp(sym, "SDL_GameControllerOpen") == 0 || strcmp(sym, "SDL_GameControllerName") == 0 ||
                strcmp(sym, "SDL_GameControllerGetJoystick") == 0 || strcmp(sym, "SDL_JoystickName") == 0 ||
                strcmp(sym, "SDL_HapticOpenFromJoystick") == 0) {
@@ -1023,30 +1649,13 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
             vm->regs[CHIMERA_REG_RDX][0] = 0ULL;
             vm->regs[CHIMERA_REG_RDX][1] = ~0ULL;
         }
-    } else if (strcmp(sym, "SDL_malloc") == 0 || strcmp(sym, "SDL_realloc") == 0) {
-        int is_realloc = (strcmp(sym, "SDL_realloc") == 0);
-        uint64_t old_ptr = is_realloc ? a0 : 0ULL;
-        uint64_t sz = is_realloc ? a1 : a0;
-        if (sz == 0) sz = 16;
-        uint64_t hdr_va = chimera_rt_alloc_arena(vm, sz + 16ULL, 16);
-        uint64_t user_va = hdr_va ? (hdr_va + 16ULL) : 0ULL;
-        if (hdr_va) {
-            chimera_rt_store(vm, hdr_va, 8, sz, pc);
-            chimera_rt_store(vm, hdr_va + 8, 8, 0x53444C4D414C4C4FULL, pc);
-            if (is_realloc && old_ptr >= 16ULL) {
-                uint64_t magic = chimera_rt_load(vm, old_ptr - 8ULL, 8, pc);
-                uint64_t old_sz = (magic == 0x53444C4D414C4C4FULL)
-                    ? chimera_rt_load(vm, old_ptr - 16ULL, 8, pc)
-                    : 0ULL;
-                uint64_t copy_n = old_sz < sz ? old_sz : sz;
-                if (copy_n > 0ULL && copy_n <= 64ULL * 1024ULL * 1024ULL) {
-                    const uint8_t *src = chimera_rt_host_ptr(vm, old_ptr, copy_n, 0, pc);
-                    uint8_t *dst = chimera_rt_host_ptr(vm, user_va, copy_n, 1, pc);
-                    if (src && dst) memcpy(dst, src, (size_t)copy_n);
-                }
-            }
-        }
-        sdl_ret(vm, user_va);
+    } else if (strcmp(sym, "SDL_malloc") == 0) {
+        size_t sz = (size_t)a0;
+        sdl_ret(vm, sdl_guest_alloc(vm, sz, 0));
+    } else if (strcmp(sym, "SDL_realloc") == 0) {
+        uint64_t old_ptr = a0;
+        size_t sz = (size_t)a1;
+        sdl_ret(vm, sdl_guest_realloc(vm, old_ptr, sz, pc));
     } else if (strcmp(sym, "SDL_BuildAudioCVT") == 0 || strcmp(sym, "SDL_ConvertAudio") == 0) {
         if (strcmp(sym, "SDL_BuildAudioCVT") == 0 && a0) {
             uint8_t *p = chimera_rt_host_ptr(vm, a0, 136, 1, pc);
@@ -1057,8 +1666,10 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
     } else if (strcmp(sym, "Mix_Init") == 0) {
         sdl_ret(vm, a0);
     } else if (strcmp(sym, "Mix_Quit") == 0 || strcmp(sym, "Mix_CloseAudio") == 0 ||
-               strcmp(sym, "Mix_FreeChunk") == 0 || strcmp(sym, "Mix_FreeMusic") == 0 ||
                strcmp(sym, "Mix_Pause") == 0 || strcmp(sym, "Mix_Resume") == 0) {
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "Mix_FreeChunk") == 0 || strcmp(sym, "Mix_FreeMusic") == 0) {
+        sdl_guest_free(vm, a0);
         sdl_ret(vm, 0ULL);
     } else if (strcmp(sym, "Mix_OpenAudioDevice") == 0) {
         g_sdl.audio_open = 1;
@@ -1079,16 +1690,25 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
         int n = (int32_t)a0;
         if (n >= 0) g_mix_channels = (uint32_t)n;
         sdl_ret(vm, (uint64_t)g_mix_channels);
-    } else if (strcmp(sym, "Mix_LoadWAV") == 0 || strcmp(sym, "Mix_QuickLoad_RAW") == 0) {
+    } else if (strcmp(sym, "Mix_LoadWAV") == 0 || strcmp(sym, "Mix_LoadWAV_RW") == 0 ||
+               strcmp(sym, "Mix_QuickLoad_RAW") == 0) {
         g_mix_chunks_loaded++;
-        sdl_ret(vm, chimera_rt_alloc_arena(vm, 32, 16));
+        if (strcmp(sym, "Mix_LoadWAV_RW") == 0 && a1) {
+            HeadlessRwOps *rw = find_rwops(a0);
+            if (rw) { if (rw->fp) { fclose(rw->fp); rw->fp = NULL; } rw->in_use = 0; }
+        }
+        uint64_t va = sdl_guest_alloc(vm, 32, 1);
+        if (!va) va = chimera_rt_alloc_arena(vm, 32, 16);
+        sdl_ret(vm, va);
     } else if (strcmp(sym, "Mix_LoadMUS") == 0 || strcmp(sym, "Mix_LoadMUS_RW") == 0) {
         g_mix_music_loaded++;
         if (strcmp(sym, "Mix_LoadMUS_RW") == 0 && a1) {
             HeadlessRwOps *rw = find_rwops(a0);
             if (rw) { if (rw->fp) { fclose(rw->fp); rw->fp = NULL; } rw->in_use = 0; }
         }
-        sdl_ret(vm, chimera_rt_alloc_arena(vm, 32, 16));
+        uint64_t va = sdl_guest_alloc(vm, 32, 1);
+        if (!va) va = chimera_rt_alloc_arena(vm, 32, 16);
+        sdl_ret(vm, va);
     } else if (strcmp(sym, "Mix_PlayChannel") == 0) {
         g_mix_plays++;
         int16_t sfx_pcm[128];

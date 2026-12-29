@@ -82,23 +82,28 @@ public class CanopusGameActivity extends SDLActivity {
     protected String[] getLibraries() {
         List<String> libs = new ArrayList<>();
         libs.add("SDL2");
-        if (hasBundledLibrary("libSDL2_mixer.so")) {
+        if (hasBundledLibrary("libSDL2_mixer.so", "SDL2_mixer")) {
             libs.add("SDL2_mixer");
         }
         libs.add("canopus_host");
         return libs.toArray(new String[0]);
     }
 
-    private boolean hasBundledLibrary(String soname) {
+    private boolean hasBundledLibrary(String soname, String libName) {
         try {
             String nativeDir = getApplicationInfo().nativeLibraryDir;
             if (nativeDir != null && new File(nativeDir, soname).exists()) {
                 return true;
             }
+            ClassLoader cl = getClassLoader();
+            if (cl instanceof dalvik.system.BaseDexClassLoader) {
+                if (((dalvik.system.BaseDexClassLoader) cl).findLibrary(libName) != null) {
+                    return true;
+                }
+            }
         } catch (Throwable ignored) {
         }
-        // Also allow APK-extracted uncompressed lib loading via System.loadLibrary probe.
-        return true;
+        return false;
     }
 
     @Override
@@ -109,7 +114,8 @@ public class CanopusGameActivity extends SDLActivity {
     @Override
     protected String[] getArguments() {
         return new String[] {
-            getFilesDir().getAbsolutePath()
+            getFilesDir().getAbsolutePath(),
+            getPackageName()
         };
     }
 
@@ -194,13 +200,57 @@ public class CanopusGameActivity extends SDLActivity {
         );
     }
 
+    private String computePackageStamp() {
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return pi.versionCode + ":" + pi.lastUpdateTime;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private boolean isAssetStampCurrent(File stampFile, String expectedStamp) {
+        if (expectedStamp == null || !stampFile.isFile()) {
+            return false;
+        }
+        try (InputStream in = new java.io.FileInputStream(stampFile)) {
+            byte[] buf = new byte[128];
+            int n = in.read(buf);
+            if (n <= 0) {
+                return false;
+            }
+            String existing = new String(buf, 0, n, "UTF-8").trim();
+            return expectedStamp.equals(existing);
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    private void writeAssetStamp(File stampFile, String stamp) {
+        if (stamp == null) {
+            return;
+        }
+        try (OutputStream out = new FileOutputStream(stampFile)) {
+            out.write(stamp.getBytes("UTF-8"));
+        } catch (IOException e) {
+            Log.w(TAG, "Failed to write asset stamp", e);
+        }
+    }
+
     private void extractAssetsToFilesDir() {
         File root = getFilesDir();
         File logsDir = new File(root, "logs");
         if (!logsDir.exists() && !logsDir.mkdirs()) {
             Log.w(TAG, "Failed to create logs dir: " + logsDir.getAbsolutePath());
         }
+        String stamp = computePackageStamp();
+        File stampFile = new File(root, ".canopus_assets_stamp");
+        if (isAssetStampCurrent(stampFile, stamp)) {
+            Log.i(TAG, "Assets already extracted for stamp " + stamp);
+            return;
+        }
         AssetManager am = getAssets();
+        Set<String> topEntries = new HashSet<>();
         // Extract all top-level bundled game asset trees (e.g. graphics/, sounds/, music/,
         // missions/, dogfights/, data/, or star's assets/img/fonts/audio) recursively.
         try {
@@ -210,6 +260,7 @@ public class CanopusGameActivity extends SDLActivity {
                     if (entry == null || entry.isEmpty() || ANDROID_SYSTEM_ASSET_DIRS.contains(entry)) {
                         continue;
                     }
+                    topEntries.add(entry);
                     copyAssetTree(am, entry, new File(root, entry));
                 }
             }
@@ -217,9 +268,16 @@ public class CanopusGameActivity extends SDLActivity {
             Log.w(TAG, "Failed to list top-level APK assets", e);
         }
         // Preserve star APK layout compatibility where img/fonts/audio may also be looked up under assets/.
-        copyAssetTree(am, "img", new File(root, "assets/img"));
-        copyAssetTree(am, "fonts", new File(root, "assets/fonts"));
-        copyAssetTree(am, "audio", new File(root, "assets/audio"));
+        if (topEntries.contains("img")) {
+            copyAssetTree(am, "img", new File(root, "assets/img"));
+        }
+        if (topEntries.contains("fonts")) {
+            copyAssetTree(am, "fonts", new File(root, "assets/fonts"));
+        }
+        if (topEntries.contains("audio")) {
+            copyAssetTree(am, "audio", new File(root, "assets/audio"));
+        }
+        writeAssetStamp(stampFile, stamp);
     }
 
     private void copyAssetTree(AssetManager am, String assetPath, File dest) {

@@ -242,6 +242,8 @@ pub fn is_x87_instruction(insn: &Instruction) -> bool {
             | Mnemonic::Fidiv
             | Mnemonic::Fidivr
             | Mnemonic::Fstcw
+            | Mnemonic::Fprem
+            | Mnemonic::Fprem1
     ) {
         return true;
     }

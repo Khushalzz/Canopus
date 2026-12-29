@@ -802,6 +802,14 @@ pub fn try_lower_iced(
                 emit_x87(ctx, "fyl2x", None, 0, 0, None);
                 true
             }
+            Mnemonic::Fprem => {
+                emit_x87(ctx, "fprem", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fprem1 => {
+                emit_x87(ctx, "fprem1", None, 0, 0, None);
+                true
+            }
             Mnemonic::Fxch => {
                 let i = if op0_st == Some(0) {
                     op1_st.unwrap_or(1)

@@ -450,6 +450,15 @@ uint64_t chimera_rt_dispatch_stub(ChimeraVm *vm, uint64_t stub_va, uint64_t pc) 
             _exit(124);
         }
     }
+    {
+        extern int chimera_host_com_dispatch(ChimeraVm *vm, uint64_t stub_va, uint64_t pc, uint64_t *next_pc_out) __attribute__((weak));
+        if (chimera_host_com_dispatch && stub_va >= 0x70080000ULL && stub_va < 0x70100000ULL) {
+            uint64_t next_pc = 0;
+            if (chimera_host_com_dispatch(vm, stub_va, pc, &next_pc)) {
+                return next_pc;
+            }
+        }
+    }
     chimera_rt_fault(124, pc, "unregistered external stub");
     return CHIMERA_CALLBACK_RET_PC;
 }
@@ -1654,6 +1663,8 @@ uint64_t chimera_rt_x87(ChimeraVm *vm, int32_t op, uint64_t addr, int32_t msz, i
         case 70: g_x87.st[i0] = exp2l(g_x87.st[i0]) - 1.0L; return 0;
         case 71: { long double x = x87_pop(); g_x87.st[x87_idx(0)] *= log2l(x); return 0; }
         case 72: { long double tmp = g_x87.st[i0]; g_x87.st[i0] = g_x87.st[ii]; g_x87.st[ii] = tmp; return 0; }
+        case 73: g_x87.st[i0] = x87_round80(fmodl(g_x87.st[i0], g_x87.st[x87_idx(1)])); g_x87.fsw &= (uint16_t)~0x0400U; return 0;
+        case 74: g_x87.st[i0] = x87_round80(remainderl(g_x87.st[i0], g_x87.st[x87_idx(1)])); g_x87.fsw &= (uint16_t)~0x0400U; return 0;
         case 80: return x87_compare_flags(g_x87.st[i0], x87_load_fp(vm, addr, (uint32_t)msz, pc));
         case 81: { uint64_t f = x87_compare_flags(g_x87.st[i0], x87_load_fp(vm, addr, (uint32_t)msz, pc)); (void)x87_pop(); return f; }
         case 82: return x87_compare_flags(g_x87.st[i0], g_x87.st[ii]);

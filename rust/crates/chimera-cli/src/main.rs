@@ -239,6 +239,11 @@ fn run() -> Result<(), String> {
             if repo_win32_rt.exists() {
                 link_opts.extra_c_files.push(repo_win32_rt);
             }
+            let repo_dxvk_bridge = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../runtime/win32/chimera_dxvk_vkd3d_bridge.c");
+            if repo_dxvk_bridge.exists() {
+                link_opts.extra_c_files.push(repo_dxvk_bridge);
+            }
         }
         (
             pe.image,

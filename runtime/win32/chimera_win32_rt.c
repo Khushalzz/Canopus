@@ -1802,6 +1802,11 @@ int chimera_host_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
         handled = dispatch_kernel32(vm, stub->symbol, rsp, pc);
     } else if (is_crt_dll(stub->library)) {
         handled = dispatch_crt(vm, stub->symbol, rsp, pc);
+    } else {
+        extern int chimera_win32_dispatch_media(ChimeraVm *vm, const char *dll, const char *sym, uint64_t rsp, uint64_t pc) __attribute__((weak));
+        if (chimera_win32_dispatch_media) {
+            handled = chimera_win32_dispatch_media(vm, stub->library, stub->symbol, rsp, pc);
+        }
     }
     if (!handled) {
         return 0;

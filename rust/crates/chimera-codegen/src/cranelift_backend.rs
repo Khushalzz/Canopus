@@ -2336,6 +2336,8 @@ where
                         "f2xm1" => 70,
                         "fyl2x" => 71,
                         "fxch" => 72,
+                        "fprem" => 73,
+                        "fprem1" => 74,
                         "fcom_mem" => 80,
                         "fcomp_mem" => 81,
                         "fcom_st" => 82,

@@ -1129,6 +1129,7 @@ ins v2.d[0], x0"
             | Effect::VIntBin { .. }
             | Effect::VIntShift { .. }
             | Effect::VFpBin { .. }
+            | Effect::VFpSqrt { .. }
             | Effect::VFma { .. }
             | Effect::VShuffle { .. } => {
                 return Err("expanded IR effect requires Cranelift backend".into());

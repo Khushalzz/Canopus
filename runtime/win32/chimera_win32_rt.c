@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -82,9 +83,10 @@ extern uint64_t chimera_rt_shadow_pop(ChimeraVm *vm, uint64_t expected_sp, uint6
 #define WIN32_MEM_RELEASE            0x00008000U
 #define WIN32_HEAP_ZERO_MEMORY       0x00000008U
 
-#define WIN32_MAX_FILES              64U
+#define WIN32_RT_CTX_MAGIC           0x57333243U /* "W32C" */
+#define WIN32_MAX_FILES              256U
 #define WIN32_IOB_SLOT_SIZE          48U /* matches x64 msvcrt _iobuf size */
-#define WIN32_HEAP_SLAB_SIZE         (16U * 1024U * 1024U)
+#define WIN32_HEAP_SLAB_SIZE         (256U * 1024U * 1024U)
 #define WIN32_HEAP_TAG               0x5748U
 #define WIN32_TEB_TAG                0x5754U
 #define WIN32_PEB_TAG                0x5750U
@@ -92,14 +94,24 @@ extern uint64_t chimera_rt_shadow_pop(ChimeraVm *vm, uint64_t expected_sp, uint6
 #define WIN32_MAX_MODULES            32U
 #define WIN32_MAX_ONEXIT             64U
 #define WIN32_MAX_FMT_OUT            16384U
+#define WIN32_HEAP_NUM_BINS          24U
+#define WIN32_HEAP_MAGIC_USED        0x4855U
+#define WIN32_HEAP_MAGIC_FREE        0x4846U
+#define WIN32_HEAP_BIN_TAIL          0xFFU
 
 typedef struct Win32HeapHdr {
-    uint64_t size;       /* payload bytes */
-    uint64_t user_off;   /* offset from slab base to payload */
+    uint64_t size;                 /* payload bytes (16-byte multiple) */
+    uint64_t user_off;             /* offset from slab base to payload */
+    struct Win32HeapHdr *prev_phys;
+    struct Win32HeapHdr *next_free;
+    struct Win32HeapHdr *prev_free;
+    uint16_t magic;
     uint8_t  in_use;
-    uint8_t  _pad[7];
-    struct Win32HeapHdr *next;
+    uint8_t  bin_idx;
+    uint32_t _pad;
 } Win32HeapHdr;
+
+_Static_assert(sizeof(Win32HeapHdr) % 16U == 0U, "Win32HeapHdr must be 16-byte aligned");
 
 typedef struct {
     FILE *fp;
@@ -120,6 +132,7 @@ typedef struct {
     int32_t  fmode_val;
     int32_t  commode_val;
     int32_t  argc_val;
+    uint64_t argv_ptr;
     uint64_t argv_ptrs[4];
     uint64_t environ_ptrs[2];
     uint64_t acmdln_ptr;
@@ -133,12 +146,17 @@ typedef struct {
 } Win32CrtGlobals;
 
 typedef struct {
+    uint32_t         magic;
+    uint32_t         _magic_pad;
     uint8_t          teb[WIN32_TEB_SIZE] __attribute__((aligned(16)));
     uint8_t          peb[WIN32_PEB_SIZE] __attribute__((aligned(16)));
+    uint64_t         static_tls_ptrs[64] __attribute__((aligned(16)));
+    uint8_t          static_tls_block[8192] __attribute__((aligned(16)));
     Win32CrtGlobals  crt;
     uint8_t         *heap_slab;
     uint64_t         heap_slab_size;
-    Win32HeapHdr    *heap_head;
+    Win32HeapHdr    *heap_tail;
+    Win32HeapHdr    *heap_free_bins[WIN32_HEAP_NUM_BINS];
     uint8_t          tls_used[WIN32_TLS_SLOT_COUNT];
     Win32FileSlot    files[WIN32_MAX_FILES];
     Win32ModuleSlot  modules[WIN32_MAX_MODULES];
@@ -152,7 +170,10 @@ static Win32RtCtx g_default_win32_ctx;
 
 static Win32RtCtx *win32_ctx(ChimeraVm *vm) {
     if (vm && vm->bridge_ctx) {
-        return (Win32RtCtx *)vm->bridge_ctx;
+        uint32_t m = *(const uint32_t *)vm->bridge_ctx;
+        if (m == WIN32_RT_CTX_MAGIC) {
+            return (Win32RtCtx *)vm->bridge_ctx;
+        }
     }
     return &g_default_win32_ctx;
 }
@@ -294,53 +315,169 @@ static int win32_resolve_path(const Win32RtCtx *ctx, const char *win_path, char 
 }
 
 /* Slab allocator (single registered ChimeraHostRegion avoids exhausting region slots) */
-static uint64_t win32_slab_alloc(ChimeraVm *vm, size_t size, size_t align, int zero) {
-    Win32RtCtx *ctx = win32_ctx(vm);
+static pthread_mutex_t g_win32_heap_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static inline uint8_t win32_heap_bin(uint64_t sz) {
+    if (sz <= 256U) {
+        uint32_t b = (uint32_t)(sz > 16U ? (sz - 1U) >> 4 : 0U);
+        return (uint8_t)(b < 16U ? b : 15U);
+    }
+    uint8_t b = 16U;
+    uint64_t lim = 512U;
+    while (b + 1U < WIN32_HEAP_NUM_BINS && sz > lim) {
+        lim <<= 1;
+        b++;
+    }
+    return b;
+}
+
+static inline Win32HeapHdr *win32_heap_next_phys(Win32RtCtx *ctx, Win32HeapHdr *h) {
+    uint8_t *end = (uint8_t *)(h + 1) + h->size;
+    if (end >= ctx->heap_slab + ctx->heap_slab_size) return NULL;
+    return (Win32HeapHdr *)end;
+}
+
+static void win32_heap_bin_insert(Win32RtCtx *ctx, Win32HeapHdr *h) {
+    uint8_t b = win32_heap_bin(h->size);
+    h->in_use = 0;
+    h->magic = WIN32_HEAP_MAGIC_FREE;
+    h->bin_idx = b;
+    h->prev_free = NULL;
+    h->next_free = ctx->heap_free_bins[b];
+    if (ctx->heap_free_bins[b]) ctx->heap_free_bins[b]->prev_free = h;
+    ctx->heap_free_bins[b] = h;
+}
+
+static void win32_heap_bin_remove(Win32RtCtx *ctx, Win32HeapHdr *h) {
+    uint8_t b = h->bin_idx;
+    if (b >= WIN32_HEAP_NUM_BINS) return;
+    if (h->prev_free) {
+        h->prev_free->next_free = h->next_free;
+    } else if (ctx->heap_free_bins[b] == h) {
+        ctx->heap_free_bins[b] = h->next_free;
+    }
+    if (h->next_free) h->next_free->prev_free = h->prev_free;
+    h->prev_free = NULL;
+    h->next_free = NULL;
+    h->bin_idx = WIN32_HEAP_BIN_TAIL;
+}
+
+static int win32_heap_block_fits(Win32HeapHdr *cur, size_t req, size_t align, uint64_t *aligned_out, uint64_t *pad_out) {
+    uint64_t payload_va = (uint64_t)(uintptr_t)(cur + 1);
+    uint64_t aligned_va = (payload_va + (align - 1U)) & ~(uint64_t)(align - 1U);
+    uint64_t pad = aligned_va - payload_va;
+    if (pad > 0U && pad < sizeof(Win32HeapHdr)) {
+        uint64_t min_va = payload_va + sizeof(Win32HeapHdr);
+        aligned_va = (min_va + (align - 1U)) & ~(uint64_t)(align - 1U);
+        pad = aligned_va - payload_va;
+    }
+    if (cur->size < (uint64_t)req + pad) return 0;
+    *aligned_out = aligned_va;
+    *pad_out = pad;
+    return 1;
+}
+
+static uint64_t win32_heap_carve(Win32RtCtx *ctx, Win32HeapHdr *cur, uint64_t aligned_va, uint64_t pad,
+                                     size_t req, size_t orig_size, int zero) {
+    if (pad > 0U) {
+        Win32HeapHdr *mid = (Win32HeapHdr *)(uintptr_t)(aligned_va - sizeof(Win32HeapHdr));
+        Win32HeapHdr *orig_next = win32_heap_next_phys(ctx, cur);
+        int was_tail = (cur == ctx->heap_tail);
+        mid->size = cur->size - pad;
+        mid->user_off = (uint64_t)((uint8_t *)(mid + 1) - ctx->heap_slab);
+        mid->prev_phys = cur;
+        mid->next_free = NULL;
+        mid->prev_free = NULL;
+        mid->magic = WIN32_HEAP_MAGIC_FREE;
+        mid->in_use = 0;
+        mid->bin_idx = WIN32_HEAP_BIN_TAIL;
+        cur->size = pad - sizeof(Win32HeapHdr);
+        if (orig_next) orig_next->prev_phys = mid;
+        win32_heap_bin_insert(ctx, cur);
+        if (was_tail) ctx->heap_tail = mid;
+        cur = mid;
+    }
+    uint64_t rem = cur->size - (uint64_t)req;
+    int cur_was_tail = (cur == ctx->heap_tail);
+    if (rem >= sizeof(Win32HeapHdr) + (cur_was_tail ? 0U : 16U)) {
+        Win32HeapHdr *nxt = (Win32HeapHdr *)((uint8_t *)(cur + 1) + req);
+        Win32HeapHdr *orig_next = win32_heap_next_phys(ctx, cur);
+        nxt->size = rem - sizeof(Win32HeapHdr);
+        nxt->user_off = (uint64_t)((uint8_t *)(nxt + 1) - ctx->heap_slab);
+        nxt->prev_phys = cur;
+        nxt->next_free = NULL;
+        nxt->prev_free = NULL;
+        nxt->magic = WIN32_HEAP_MAGIC_FREE;
+        nxt->in_use = 0;
+        nxt->bin_idx = WIN32_HEAP_BIN_TAIL;
+        if (orig_next) orig_next->prev_phys = nxt;
+        cur->size = (uint64_t)req;
+        if (cur_was_tail) {
+            ctx->heap_tail = nxt;
+        } else {
+            win32_heap_bin_insert(ctx, nxt);
+        }
+    } else if (cur_was_tail) {
+        ctx->heap_tail = NULL;
+    }
+    cur->in_use = 1;
+    cur->magic = WIN32_HEAP_MAGIC_USED;
+    cur->bin_idx = WIN32_HEAP_BIN_TAIL;
+    cur->next_free = NULL;
+    cur->prev_free = NULL;
+    if (zero) memset((void *)(uintptr_t)aligned_va, 0, orig_size);
+    return aligned_va;
+}
+
+static uint64_t win32_slab_alloc_locked(ChimeraVm *vm, Win32RtCtx *ctx, size_t size, size_t align, int zero) {
     if (size == 0) size = 1;
     if (align < 16) align = 16;
     if (align > 4096) align = 4096;
 
     size_t req = (size + 15U) & ~(size_t)15U;
-    Win32HeapHdr *cur = ctx->heap_head;
-    while (cur) {
-        if (!cur->in_use) {
-            uint64_t payload_va = (uint64_t)(uintptr_t)(cur + 1);
-            uint64_t aligned_va = (payload_va + (align - 1U)) & ~(uint64_t)(align - 1U);
-            uint64_t pad = aligned_va - payload_va;
-            if (cur->size >= req + pad) {
-                if (pad == 0) {
-                    size_t rem = (size_t)(cur->size - req);
-                    if (rem > sizeof(Win32HeapHdr) + 32U) {
-                        Win32HeapHdr *nxt = (Win32HeapHdr *)((uint8_t *)(cur + 1) + req);
-                        nxt->size = rem - sizeof(Win32HeapHdr);
-                        nxt->user_off = (uint64_t)((uint8_t *)(nxt + 1) - ctx->heap_slab);
-                        nxt->in_use = 0;
-                        nxt->next = cur->next;
-                        cur->next = nxt;
-                        cur->size = req;
-                    }
-                    cur->in_use = 1;
-                    if (zero) memset((void *)(uintptr_t)aligned_va, 0, size);
-                    return aligned_va;
-                } else if (cur->size >= req + pad && pad >= sizeof(Win32HeapHdr) + 16U) {
-                    Win32HeapHdr *mid = (Win32HeapHdr *)((uint8_t *)(uintptr_t)aligned_va - sizeof(Win32HeapHdr));
-                    size_t total = (size_t)cur->size;
-                    size_t left_sz = (size_t)((uint8_t *)mid - (uint8_t *)(cur + 1));
-                    mid->size = total - left_sz - sizeof(Win32HeapHdr);
-                    mid->user_off = (uint64_t)((uint8_t *)(mid + 1) - ctx->heap_slab);
-                    mid->in_use = 0;
-                    mid->next = cur->next;
-                    cur->size = left_sz;
-                    cur->next = mid;
-                    cur = mid;
-                    continue;
-                }
+    uint8_t start_bin = win32_heap_bin(req);
+
+    /* Fast path: inspect up to 8 candidates per non-empty bin starting at start_bin */
+    for (uint8_t b = start_bin; b < WIN32_HEAP_NUM_BINS; ++b) {
+        Win32HeapHdr *cur = ctx->heap_free_bins[b];
+        int steps = 0;
+        while (cur && steps < 8) {
+            uint64_t aligned_va = 0, pad = 0;
+            if (win32_heap_block_fits(cur, req, align, &aligned_va, &pad)) {
+                win32_heap_bin_remove(ctx, cur);
+                return win32_heap_carve(ctx, cur, aligned_va, pad, req, size, zero);
             }
+            cur = cur->next_free;
+            steps++;
         }
-        cur = cur->next;
     }
 
-    /* Fallback for oversized allocations: standalone registered region */
+    /* Fast path: carve directly from tail wilderness chunk in O(1) */
+    if (ctx->heap_tail) {
+        uint64_t aligned_va = 0, pad = 0;
+        if (win32_heap_block_fits(ctx->heap_tail, req, align, &aligned_va, &pad)) {
+            return win32_heap_carve(ctx, ctx->heap_tail, aligned_va, pad, req, size, zero);
+        }
+    }
+
+    /* Exhaustive free-bin fallback before leaving the 256 MiB slab */
+    for (uint8_t b = start_bin; b < WIN32_HEAP_NUM_BINS; ++b) {
+        Win32HeapHdr *cur = ctx->heap_free_bins[b];
+        int steps = 0;
+        while (cur) {
+            if (steps >= 8) {
+                uint64_t aligned_va = 0, pad = 0;
+                if (win32_heap_block_fits(cur, req, align, &aligned_va, &pad)) {
+                    win32_heap_bin_remove(ctx, cur);
+                    return win32_heap_carve(ctx, cur, aligned_va, pad, req, size, zero);
+                }
+            }
+            cur = cur->next_free;
+            steps++;
+        }
+    }
+
+    /* Fallback for oversized/exhausted allocations: standalone registered region */
     void *raw = NULL;
     if (align > 16U) {
         if (posix_memalign(&raw, align, req) != 0) raw = NULL;
@@ -357,56 +494,96 @@ static uint64_t win32_slab_alloc(ChimeraVm *vm, size_t size, size_t align, int z
     return va;
 }
 
+static uint64_t win32_slab_alloc(ChimeraVm *vm, size_t size, size_t align, int zero) {
+    Win32RtCtx *ctx = win32_ctx(vm);
+    pthread_mutex_lock(&g_win32_heap_mu);
+    uint64_t va = win32_slab_alloc_locked(vm, ctx, size, align, zero);
+    pthread_mutex_unlock(&g_win32_heap_mu);
+    return va;
+}
+
 static Win32HeapHdr *win32_slab_find(Win32RtCtx *ctx, uint64_t va) {
     uint64_t slab_base = (uint64_t)(uintptr_t)ctx->heap_slab;
     if (!ctx->heap_slab || va < slab_base + sizeof(Win32HeapHdr) || va >= slab_base + ctx->heap_slab_size) {
         return NULL;
     }
     Win32HeapHdr *h = ((Win32HeapHdr *)(uintptr_t)va) - 1;
-    if ((uint64_t)(uintptr_t)h < slab_base) return NULL;
+    if ((uint64_t)(uintptr_t)h < slab_base || h->magic != WIN32_HEAP_MAGIC_USED || !h->in_use) return NULL;
     return h;
+}
+
+static int win32_slab_free_locked(ChimeraVm *vm, Win32RtCtx *ctx, uint64_t va) {
+    if (va == 0) return 1;
+    uint64_t slab_base = (uint64_t)(uintptr_t)ctx->heap_slab;
+    if (ctx->heap_slab && va >= slab_base + sizeof(Win32HeapHdr) && va < slab_base + ctx->heap_slab_size) {
+        Win32HeapHdr *h = win32_slab_find(ctx, va);
+        if (!h) return 0;
+        h->in_use = 0;
+        h->magic = WIN32_HEAP_MAGIC_FREE;
+        h->bin_idx = WIN32_HEAP_BIN_TAIL;
+        if (h->prev_phys && !h->prev_phys->in_use) {
+            Win32HeapHdr *left = h->prev_phys;
+            win32_heap_bin_remove(ctx, left);
+            left->size += sizeof(Win32HeapHdr) + h->size;
+            Win32HeapHdr *right = win32_heap_next_phys(ctx, left);
+            if (right) right->prev_phys = left;
+            h = left;
+        }
+        Win32HeapHdr *right = win32_heap_next_phys(ctx, h);
+        if (right && !right->in_use) {
+            if (right == ctx->heap_tail) {
+                h->size += sizeof(Win32HeapHdr) + right->size;
+                ctx->heap_tail = h;
+            } else {
+                win32_heap_bin_remove(ctx, right);
+                h->size += sizeof(Win32HeapHdr) + right->size;
+                Win32HeapHdr *after = win32_heap_next_phys(ctx, h);
+                if (after) after->prev_phys = h;
+            }
+        }
+        if (ctx->heap_tail == NULL && win32_heap_next_phys(ctx, h) == NULL) {
+            ctx->heap_tail = h;
+        }
+        if (h != ctx->heap_tail) {
+            win32_heap_bin_insert(ctx, h);
+        }
+        return 1;
+    }
+
+    /* Check if it was a standalone fallback region */
+    for (uint32_t i = 0; i < vm->host_region_count; i++) {
+        if (vm->host_regions[i].active &&
+            vm->host_regions[i].tag == WIN32_HEAP_TAG &&
+            vm->host_regions[i].base == va) {
+            chimera_rt_unregister_host_region(vm, va);
+            free((void *)(uintptr_t)va);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static int win32_slab_free(ChimeraVm *vm, uint64_t va) {
     if (va == 0) return 1;
     Win32RtCtx *ctx = win32_ctx(vm);
-    Win32HeapHdr *h = win32_slab_find(ctx, va);
-    if (!h) {
-        /* Check if it was a standalone fallback region */
-        for (uint32_t i = 0; i < vm->host_region_count; i++) {
-            if (vm->host_regions[i].active &&
-                vm->host_regions[i].tag == WIN32_HEAP_TAG &&
-                vm->host_regions[i].base == va) {
-                chimera_rt_unregister_host_region(vm, va);
-                free((void *)(uintptr_t)va);
-                return 1;
-            }
-        }
-        return 0;
-    }
-    h->in_use = 0;
-    /* Coalesce adjacent free blocks */
-    Win32HeapHdr *cur = ctx->heap_head;
-    while (cur && cur->next) {
-        uint8_t *end = (uint8_t *)(cur + 1) + cur->size;
-        if (!cur->in_use && !cur->next->in_use && end == (uint8_t *)cur->next) {
-            cur->size += sizeof(Win32HeapHdr) + cur->next->size;
-            cur->next = cur->next->next;
-            continue;
-        }
-        cur = cur->next;
-    }
-    return 1;
+    pthread_mutex_lock(&g_win32_heap_mu);
+    int rc = win32_slab_free_locked(vm, ctx, va);
+    pthread_mutex_unlock(&g_win32_heap_mu);
+    return rc;
 }
 
 static uint64_t win32_slab_realloc(ChimeraVm *vm, uint64_t old_va, size_t new_size, int zero) {
     if (old_va == 0) return win32_slab_alloc(vm, new_size, 16, zero);
     Win32RtCtx *ctx = win32_ctx(vm);
+    pthread_mutex_lock(&g_win32_heap_mu);
     Win32HeapHdr *h = win32_slab_find(ctx, old_va);
     size_t old_sz = 0;
     if (h) {
         old_sz = (size_t)h->size;
-        if (new_size <= old_sz) return old_va;
+        if (new_size <= old_sz) {
+            pthread_mutex_unlock(&g_win32_heap_mu);
+            return old_va;
+        }
     } else {
         for (uint32_t i = 0; i < vm->host_region_count; i++) {
             if (vm->host_regions[i].active &&
@@ -417,13 +594,17 @@ static uint64_t win32_slab_realloc(ChimeraVm *vm, uint64_t old_va, size_t new_si
             }
         }
     }
-    uint64_t nva = win32_slab_alloc(vm, new_size, 16, zero);
-    if (!nva) return 0;
+    uint64_t nva = win32_slab_alloc_locked(vm, ctx, new_size, 16, zero);
+    if (!nva) {
+        pthread_mutex_unlock(&g_win32_heap_mu);
+        return 0;
+    }
     if (old_sz > 0) {
         size_t copy_n = old_sz < new_size ? old_sz : new_size;
         memcpy((void *)(uintptr_t)nva, (const void *)(uintptr_t)old_va, copy_n);
     }
-    win32_slab_free(vm, old_va);
+    win32_slab_free_locked(vm, ctx, old_va);
+    pthread_mutex_unlock(&g_win32_heap_mu);
     return nva;
 }
 
@@ -453,9 +634,7 @@ static uint64_t win32_alloc_file_slot(ChimeraVm *vm, FILE *fp) {
             ctx->files[i].fp = fp;
             ctx->files[i].is_std = 0;
             ctx->files[i].std_fd = -1;
-            uint64_t va = (uint64_t)(uintptr_t)&ctx->files[i];
-            chimera_rt_register_host_region(vm, va, sizeof(Win32FileSlot), CHIMERA_PF_R | CHIMERA_PF_W, WIN32_CRT_TAG);
-            return va;
+            return (uint64_t)(uintptr_t)&ctx->files[i];
         }
     }
     return 0;
@@ -498,7 +677,9 @@ static uint64_t win32_load_module(ChimeraVm *vm, const char *name) {
     if (!is_kernel_dll(name) && !is_crt_dll(name) &&
         !streq_ci(name, "user32.dll") && !streq_ci(name, "gdi32.dll") &&
         !streq_ci(name, "winmm.dll") && !streq_ci(name, "dxgi.dll") &&
-        !streq_ci(name, "d3d11.dll")) {
+        !streq_ci(name, "d3d11.dll") && !streq_ci(name, "sdl2.dll") &&
+        !streq_ci(name, "sdl2_mixer.dll") && !streq_ci(name, "ws2_32.dll") &&
+        !streq_ci(name, "advapi32.dll")) {
         win32_set_last_error(vm, WIN32_ERROR_MOD_NOT_FOUND);
         return 0;
     }
@@ -673,12 +854,26 @@ void chimera_host_init_globals(ChimeraVm *vm) {
     if (!vm) return;
     Win32RtCtx *ctx = win32_ctx(vm);
     memset(ctx, 0, sizeof(*ctx));
+    ctx->magic = WIN32_RT_CTX_MAGIC;
 
     const char *env_root = getenv("CHIMERA_WIN32_ROOT");
+    const char *asset_root = getenv("CANOPUS_ASSET_DIR");
     if (env_root && env_root[0] != '\0') {
         strncpy(ctx->drive_root, env_root, sizeof(ctx->drive_root) - 1);
+    } else if (asset_root && asset_root[0] != '\0') {
+        strncpy(ctx->drive_root, asset_root, sizeof(ctx->drive_root) - 1);
     } else {
         strncpy(ctx->drive_root, "/tmp/canopus-c", sizeof(ctx->drive_root) - 1);
+    }
+    {
+        char real_root[PATH_MAX];
+        if (realpath(ctx->drive_root, real_root) != NULL && strlen(real_root) < sizeof(ctx->drive_root)) {
+            snprintf(ctx->drive_root, sizeof(ctx->drive_root), "%s", real_root);
+        }
+    }
+    size_t dr_len = strlen(ctx->drive_root);
+    while (dr_len > 1 && ctx->drive_root[dr_len - 1] == '/') {
+        ctx->drive_root[--dr_len] = '\0';
     }
 
     uint64_t teb_va = (uint64_t)(uintptr_t)ctx->teb;
@@ -691,6 +886,10 @@ void chimera_host_init_globals(ChimeraVm *vm) {
     write_u64_le(ctx->teb + WIN32_TEB_OFF_SELF, teb_va);
     write_u64_le(ctx->teb + WIN32_TEB_OFF_PID, pid);
     write_u64_le(ctx->teb + WIN32_TEB_OFF_TID, pid + 4ULL);
+    write_u64_le(ctx->teb + 0x58U, (uint64_t)(uintptr_t)ctx->static_tls_ptrs);
+    for (size_t i = 0; i < 64; i++) {
+        ctx->static_tls_ptrs[i] = (uint64_t)(uintptr_t)ctx->static_tls_block;
+    }
     write_u64_le(ctx->teb + WIN32_TEB_OFF_PEB, peb_va);
     write_u32_le(ctx->teb + WIN32_TEB_OFF_LAST_ERROR, WIN32_ERROR_SUCCESS);
 
@@ -706,6 +905,7 @@ void chimera_host_init_globals(ChimeraVm *vm) {
     strncpy(ctx->crt.module_path, "C:\\canopus.exe", sizeof(ctx->crt.module_path) - 1);
     ctx->crt.acmdln_ptr = (uint64_t)(uintptr_t)ctx->crt.cmdline_a;
     ctx->crt.argc_val = 1;
+    ctx->crt.argv_ptr = (uint64_t)(uintptr_t)ctx->crt.argv_ptrs;
     ctx->crt.argv_ptrs[0] = (uint64_t)(uintptr_t)ctx->crt.cmdline_a;
     ctx->crt.argv_ptrs[1] = 0;
     ctx->crt.environ_ptrs[0] = 0;
@@ -720,17 +920,28 @@ void chimera_host_init_globals(ChimeraVm *vm) {
     vm->gs_base = teb_va;
     chimera_rt_register_host_region(vm, teb_va, WIN32_TEB_SIZE, CHIMERA_PF_R | CHIMERA_PF_W, WIN32_TEB_TAG);
     chimera_rt_register_host_region(vm, peb_va, WIN32_PEB_SIZE, CHIMERA_PF_R | CHIMERA_PF_W, WIN32_PEB_TAG);
+    chimera_rt_register_host_region(vm, (uint64_t)(uintptr_t)ctx->static_tls_ptrs, sizeof(ctx->static_tls_ptrs),
+                                    CHIMERA_PF_R | CHIMERA_PF_W, WIN32_TEB_TAG);
+    chimera_rt_register_host_region(vm, (uint64_t)(uintptr_t)ctx->static_tls_block, sizeof(ctx->static_tls_block),
+                                    CHIMERA_PF_R | CHIMERA_PF_W, WIN32_TEB_TAG);
     chimera_rt_register_host_region(vm, (uint64_t)(uintptr_t)&ctx->crt, sizeof(ctx->crt),
+                                    CHIMERA_PF_R | CHIMERA_PF_W, WIN32_CRT_TAG);
+    chimera_rt_register_host_region(vm, (uint64_t)(uintptr_t)&ctx->files[0], sizeof(ctx->files),
                                     CHIMERA_PF_R | CHIMERA_PF_W, WIN32_CRT_TAG);
 
     ctx->heap_slab = (uint8_t *)calloc(1, WIN32_HEAP_SLAB_SIZE);
     if (ctx->heap_slab) {
         ctx->heap_slab_size = WIN32_HEAP_SLAB_SIZE;
-        ctx->heap_head = (Win32HeapHdr *)ctx->heap_slab;
-        ctx->heap_head->size = WIN32_HEAP_SLAB_SIZE - sizeof(Win32HeapHdr);
-        ctx->heap_head->user_off = sizeof(Win32HeapHdr);
-        ctx->heap_head->in_use = 0;
-        ctx->heap_head->next = NULL;
+        memset(ctx->heap_free_bins, 0, sizeof(ctx->heap_free_bins));
+        ctx->heap_tail = (Win32HeapHdr *)ctx->heap_slab;
+        ctx->heap_tail->size = WIN32_HEAP_SLAB_SIZE - sizeof(Win32HeapHdr);
+        ctx->heap_tail->user_off = sizeof(Win32HeapHdr);
+        ctx->heap_tail->prev_phys = NULL;
+        ctx->heap_tail->next_free = NULL;
+        ctx->heap_tail->prev_free = NULL;
+        ctx->heap_tail->magic = WIN32_HEAP_MAGIC_FREE;
+        ctx->heap_tail->in_use = 0;
+        ctx->heap_tail->bin_idx = WIN32_HEAP_BIN_TAIL;
         chimera_rt_register_host_region(vm, (uint64_t)(uintptr_t)ctx->heap_slab,
                                         WIN32_HEAP_SLAB_SIZE, CHIMERA_PF_R | CHIMERA_PF_W, WIN32_HEAP_TAG);
     }
@@ -1407,7 +1618,6 @@ static int dispatch_crt(ChimeraVm *vm, const char *sym, uint64_t rsp, uint64_t p
         return 1;
     }
     if (strcmp(sym, "_errno") == 0) {
-        ctx->crt.errno_val = errno;
         win64_ret_u64(vm, (uint64_t)(uintptr_t)&ctx->crt.errno_val);
         return 1;
     }
@@ -1438,7 +1648,7 @@ static int dispatch_crt(ChimeraVm *vm, const char *sym, uint64_t rsp, uint64_t p
         return 1;
     }
     if (strcmp(sym, "__p___argv") == 0) {
-        win64_ret_u64(vm, (uint64_t)(uintptr_t)ctx->crt.argv_ptrs);
+        win64_ret_u64(vm, (uint64_t)(uintptr_t)&ctx->crt.argv_ptr);
         return 1;
     }
     if (strcmp(sym, "__p__environ") == 0 || strcmp(sym, "__initenv") == 0) {
@@ -1788,7 +1998,85 @@ static int dispatch_crt(ChimeraVm *vm, const char *sym, uint64_t rsp, uint64_t p
     return 0;
 }
 
-int chimera_host_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, uint64_t *next_pc_out) {
+/* Shared helpers exported for chimera_win32_ucrt_ext.c and SDL2 bridge */
+uint64_t chimera_win32_alloc(ChimeraVm *vm, size_t size, size_t align, int zero) {
+    if (!win32_ctx(vm)->initialized) chimera_host_init_globals(vm);
+    return win32_slab_alloc(vm, size, align, zero);
+}
+
+void chimera_win32_free(ChimeraVm *vm, uint64_t va) {
+    if (!win32_ctx(vm)->initialized) return;
+    win32_slab_free(vm, va);
+}
+
+
+/* Reusable Win32 free-list heap entrypoints for host bridges (SDL2 surfaces, SDL_malloc). */
+uint64_t chimera_win32_heap_alloc(ChimeraVm *vm, size_t size) {
+    if (!win32_ctx(vm)->initialized) chimera_host_init_globals(vm);
+    return win32_slab_alloc(vm, size, 16, 1);
+}
+
+uint64_t chimera_win32_heap_realloc(ChimeraVm *vm, uint64_t old_va, size_t new_size) {
+    if (!win32_ctx(vm)->initialized) chimera_host_init_globals(vm);
+    return win32_slab_realloc(vm, old_va, new_size, 0);
+}
+
+void chimera_win32_heap_free(ChimeraVm *vm, uint64_t va) {
+    if (!win32_ctx(vm)->initialized) return;
+    win32_slab_free(vm, va);
+}
+
+int chimera_win32_resolve_path(ChimeraVm *vm, const char *win_path, char *out, size_t out_sz) {
+    Win32RtCtx *ctx = win32_ctx(vm);
+    if (!ctx->initialized) chimera_host_init_globals(vm);
+    return win32_resolve_path(ctx, win_path, out, out_sz);
+}
+
+FILE *chimera_win32_resolve_file(ChimeraVm *vm, uint64_t fp_va) {
+    if (!win32_ctx(vm)->initialized) chimera_host_init_globals(vm);
+    return win32_resolve_file(vm, fp_va);
+}
+
+uint64_t chimera_win32_register_file(ChimeraVm *vm, FILE *fp) {
+    if (!win32_ctx(vm)->initialized) chimera_host_init_globals(vm);
+    return win32_alloc_file_slot(vm, fp);
+}
+
+void chimera_win32_set_last_error(ChimeraVm *vm, uint32_t err) {
+    if (!win32_ctx(vm)->initialized) chimera_host_init_globals(vm);
+    win32_set_last_error(vm, err);
+}
+
+const char *chimera_win32_drive_root(ChimeraVm *vm) {
+    Win32RtCtx *ctx = win32_ctx(vm);
+    if (!ctx->initialized) chimera_host_init_globals(vm);
+    return ctx->drive_root;
+}
+
+uint64_t chimera_win32_get_module_handle(ChimeraVm *vm, const char *name) {
+    if (!win32_ctx(vm)->initialized) chimera_host_init_globals(vm);
+    return win32_get_module_handle(vm, name);
+}
+
+uint64_t chimera_win32_crt_environ_va(ChimeraVm *vm) {
+    Win32RtCtx *ctx = win32_ctx(vm);
+    if (!ctx->initialized) chimera_host_init_globals(vm);
+    return (uint64_t)(uintptr_t)ctx->crt.environ_ptrs;
+}
+
+__attribute__((weak))
+extern int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, uint64_t *next_pc_out);
+
+__attribute__((weak))
+extern int chimera_win32_dispatch_ucrt_ext(ChimeraVm *vm, const char *dll, const char *sym, uint64_t rsp, uint64_t pc);
+
+__attribute__((weak))
+extern int chimera_win32_dispatch_media(ChimeraVm *vm, const char *dll, const char *sym, uint64_t rsp, uint64_t pc);
+
+__attribute__((weak))
+extern int chimera_linux_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, uint64_t *next_pc_out);
+
+int chimera_win32_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, uint64_t *next_pc_out) {
     if (!vm || !stub || !next_pc_out || stub->abi != CHIMERA_ABI_WIN64) {
         return 0;
     }
@@ -1796,15 +2084,31 @@ int chimera_host_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
         chimera_host_init_globals(vm);
     }
 
+    /* Route SDL2.dll and SDL2_mixer.dll directly to native ARM64 SDL2 bridge. */
+    if (streq_ci(stub->library, "sdl2.dll") || streq_ci(stub->library, "sdl2_mixer.dll")) {
+        if (chimera_sdl2_thunk && chimera_sdl2_thunk(vm, stub, pc, next_pc_out)) {
+            return 1;
+        }
+        return 0;
+    }
+
     uint64_t rsp = vm->regs[CHIMERA_REG_RSP][0];
     int handled = 0;
     if (is_kernel_dll(stub->library)) {
         handled = dispatch_kernel32(vm, stub->symbol, rsp, pc);
+        if (!handled && chimera_win32_dispatch_ucrt_ext) {
+            handled = chimera_win32_dispatch_ucrt_ext(vm, stub->library, stub->symbol, rsp, pc);
+        }
     } else if (is_crt_dll(stub->library)) {
         handled = dispatch_crt(vm, stub->symbol, rsp, pc);
+        if (!handled && chimera_win32_dispatch_ucrt_ext) {
+            handled = chimera_win32_dispatch_ucrt_ext(vm, stub->library, stub->symbol, rsp, pc);
+        }
     } else {
-        extern int chimera_win32_dispatch_media(ChimeraVm *vm, const char *dll, const char *sym, uint64_t rsp, uint64_t pc) __attribute__((weak));
-        if (chimera_win32_dispatch_media) {
+        if (chimera_win32_dispatch_ucrt_ext) {
+            handled = chimera_win32_dispatch_ucrt_ext(vm, stub->library, stub->symbol, rsp, pc);
+        }
+        if (!handled && chimera_win32_dispatch_media) {
             handled = chimera_win32_dispatch_media(vm, stub->library, stub->symbol, rsp, pc);
         }
     }
@@ -1824,3 +2128,15 @@ int chimera_host_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
     *next_pc_out = popped_pc;
     return 1;
 }
+
+#ifndef CHIMERA_WIN32_NO_HOST_THUNK
+int chimera_host_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, uint64_t *next_pc_out) {
+    if (!vm || !stub || !next_pc_out) return 0;
+    if (stub->abi == CHIMERA_ABI_WIN64) {
+        return chimera_win32_thunk(vm, stub, pc, next_pc_out);
+    }
+    if (chimera_sdl2_thunk && chimera_sdl2_thunk(vm, stub, pc, next_pc_out)) return 1;
+    if (chimera_linux_thunk && chimera_linux_thunk(vm, stub, pc, next_pc_out)) return 1;
+    return 0;
+}
+#endif

@@ -148,6 +148,225 @@ fn discover_eh_frame_fdes(
 /// Pattern: 3+ consecutive signed 32-bit offsets `off_i` at `table_va` such that
 /// `table_va.wrapping_add_signed(off_i)` lands in an executable segment on a valid
 /// decodable x86-64 instruction within a tight 64 KiB function window.
+/// Discover MSVC x64 image-base-relative RVA switch jump tables inside executable
+/// segments (`.text`) and read-only segments (`.rdata`).
+///
+/// MSVC x64 compiles `switch` statements as:
+///   lea  r_base, [rip + disp]              ; resolves to image_base
+///   ...
+///   mov  r_off32, [r_base + r_idx*4 + table_rva]
+///   add  r_off64, r_base
+///   jmp  r_off64
+///
+/// Decoding the `mov` + `add` + `jmp` sequence directly finds exact `table_rva`
+/// addresses with zero false positives, then reads consecutive 32-bit RVAs
+/// landing within a 64 KiB window around the `jmp` instruction.
+/// Discover function pointers loaded via RIP-relative `lea reg, [rip + disp]`
+/// targeting executable code (e.g. Win64 leaf callbacks without `.pdata` unwind
+/// entries, allocator vtables, `qsort` comparators, and state-machine callbacks).
+fn discover_rip_rel_code_ptrs(image: &LoadedImage, max_targets: usize) -> Vec<u64> {
+    let mut targets = BTreeSet::new();
+    for seg in &image.segments {
+        if (seg.flags & 1) == 0 || seg.data.len() < 7 {
+            continue;
+        }
+        let mut dec = Decoder::with_ip(64, &seg.data, seg.vaddr, DecoderOptions::NONE);
+        while dec.can_decode() {
+            let cur = dec.decode();
+            if cur.mnemonic() == iced_x86::Mnemonic::Lea
+                && cur.op1_kind() == iced_x86::OpKind::Memory
+                && cur.is_ip_rel_memory_operand()
+            {
+                let cand = cur.ip_rel_memory_address();
+                if cand != image.image_base && image.is_executable(cand) {
+                    if let Some(code_slice) = read_exec_slice(image, cand, 15) {
+                        if code_slice[0] != 0xCC {
+                            let mut cdec =
+                                Decoder::with_ip(64, code_slice, cand, DecoderOptions::NONE);
+                            if !cdec.decode().is_invalid() {
+                                targets.insert(cand);
+                                if targets.len() >= max_targets {
+                                    return targets.into_iter().collect();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    targets.into_iter().collect()
+}
+
+/// Discover function entry seeds from the actual Windows PE32+ Exception Directory
+/// (`IMAGE_DIRECTORY_ENTRY_EXCEPTION`, `.pdata` `RUNTIME_FUNCTION` table).
+fn discover_pe_pdata_seeds(
+    image: &LoadedImage,
+    raw_pe: Option<&[u8]>,
+    max_targets: usize,
+) -> Vec<u64> {
+    let Some(raw) = raw_pe else {
+        return Vec::new();
+    };
+    if image.image_base == 0 || raw.len() < 0x100 || &raw[0..2] != b"MZ" {
+        return Vec::new();
+    }
+    let lfanew = u32::from_le_bytes(raw[0x3C..0x40].try_into().unwrap()) as usize;
+    if lfanew + 0xA8 > raw.len() || &raw[lfanew..lfanew + 4] != b"PE\0\0" {
+        return Vec::new();
+    }
+    let opt_off = lfanew + 24;
+    let magic = u16::from_le_bytes(raw[opt_off..opt_off + 2].try_into().unwrap());
+    if magic != 0x20B {
+        return Vec::new();
+    }
+    // PE32+ Optional Header: NumberOfRvaAndSizes at opt_off + 108; DataDirectory at opt_off + 112 (index 3 = Exception).
+    if opt_off + 112 > raw.len() {
+        return Vec::new();
+    }
+    let num_rva_sizes = u32::from_le_bytes(raw[opt_off + 108..opt_off + 112].try_into().unwrap());
+    if num_rva_sizes <= 3 {
+        return Vec::new();
+    }
+    let exc_dir_off = opt_off + 112 + 3 * 8;
+    if exc_dir_off + 8 > raw.len() {
+        return Vec::new();
+    }
+    let exc_rva = u32::from_le_bytes(raw[exc_dir_off..exc_dir_off + 4].try_into().unwrap()) as u64;
+    let exc_size =
+        u32::from_le_bytes(raw[exc_dir_off + 4..exc_dir_off + 8].try_into().unwrap()) as usize;
+    if exc_rva == 0 || exc_size < 12 {
+        return Vec::new();
+    }
+    let exc_va = image.image_base.wrapping_add(exc_rva);
+    let mut out = BTreeSet::new();
+    for seg in &image.segments {
+        if exc_va >= seg.vaddr && exc_va < seg.vaddr + seg.data.len() as u64 {
+            let start = (exc_va - seg.vaddr) as usize;
+            let avail = seg.data.len().saturating_sub(start).min(exc_size);
+            for i in 0..(avail / 12) {
+                if out.len() >= max_targets {
+                    break;
+                }
+                let off = start + i * 12;
+                let begin = u32::from_le_bytes(seg.data[off..off + 4].try_into().unwrap());
+                let end = u32::from_le_bytes(seg.data[off + 4..off + 8].try_into().unwrap());
+                if begin == 0 || end <= begin {
+                    continue;
+                }
+                let va = image.image_base.wrapping_add(u64::from(begin));
+                if image.is_executable(va) {
+                    out.insert(va);
+                }
+            }
+            break;
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn discover_pe_rva_jump_tables(image: &LoadedImage, max_targets: usize) -> (Vec<u64>, usize) {
+    if image.image_base == 0 {
+        return (Vec::new(), 0);
+    }
+    let mut targets = BTreeSet::new();
+    let mut tables_found = 0usize;
+
+    let read_u32_at = |va: u64| -> Option<u32> {
+        for seg in &image.segments {
+            if va >= seg.vaddr && va + 4 <= seg.vaddr + seg.data.len() as u64 {
+                let off = (va - seg.vaddr) as usize;
+                return Some(u32::from_le_bytes(seg.data[off..off + 4].try_into().ok()?));
+            }
+        }
+        None
+    };
+
+    for seg in &image.segments {
+        if (seg.flags & 1) == 0 || seg.data.len() < 12 {
+            continue;
+        }
+        let mut dec = Decoder::with_ip(64, &seg.data, seg.vaddr, DecoderOptions::NONE);
+        let mut prev3 = iced_x86::Instruction::default();
+        let mut prev2 = iced_x86::Instruction::default();
+        let mut prev1 = iced_x86::Instruction::default();
+        while dec.can_decode() {
+            let cur = dec.decode();
+            let is_add_jmp = cur.mnemonic() == iced_x86::Mnemonic::Jmp
+                && cur.op0_kind() == iced_x86::OpKind::Register
+                && prev1.mnemonic() == iced_x86::Mnemonic::Add
+                && prev1.op0_kind() == iced_x86::OpKind::Register
+                && prev1.op1_kind() == iced_x86::OpKind::Register
+                && prev1.op0_register() == cur.op0_register();
+            let mov_table = if is_add_jmp
+                && prev2.mnemonic() == iced_x86::Mnemonic::Mov
+                && prev2.op1_kind() == iced_x86::OpKind::Memory
+                && prev2.memory_index_scale() == 4
+                && prev2.memory_base() == prev1.op1_register()
+            {
+                Some(prev2)
+            } else if is_add_jmp
+                && prev2.mnemonic() == iced_x86::Mnemonic::Lea
+                && prev2.op0_kind() == iced_x86::OpKind::Register
+                && prev2.op0_register() == prev1.op1_register()
+                && prev2.is_ip_rel_memory_operand()
+                && prev2.ip_rel_memory_address() == image.image_base
+                && prev3.mnemonic() == iced_x86::Mnemonic::Mov
+                && prev3.op1_kind() == iced_x86::OpKind::Memory
+                && prev3.memory_index_scale() == 4
+            {
+                Some(prev3)
+            } else {
+                None
+            };
+            if let Some(mov_ins) = mov_table {
+                let table_rva = mov_ins.memory_displacement64();
+                let table_va = image.image_base.wrapping_add(table_rva);
+                let jmp_pc = cur.ip();
+                let mut run = Vec::new();
+                for idx in 0u64..512u64 {
+                    let Some(entry_rva) = read_u32_at(table_va + idx * 4) else {
+                        break;
+                    };
+                    if entry_rva == 0 {
+                        break;
+                    }
+                    let cand = image.image_base.wrapping_add(u64::from(entry_rva));
+                    if !image.is_executable(cand) {
+                        break;
+                    }
+                    let dist = cand.abs_diff(jmp_pc);
+                    if dist > 0x20000 {
+                        break;
+                    }
+                    if let Some(code_slice) = read_exec_slice(image, cand, 15) {
+                        let mut cdec = Decoder::with_ip(64, code_slice, cand, DecoderOptions::NONE);
+                        if cdec.decode().is_invalid() {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                    run.push(cand);
+                }
+                if run.len() >= 2 {
+                    tables_found += 1;
+                    for t in run {
+                        targets.insert(t);
+                        if targets.len() >= max_targets {
+                            return (targets.into_iter().collect(), tables_found);
+                        }
+                    }
+                }
+            }
+            prev3 = prev2;
+            prev2 = prev1;
+            prev1 = cur;
+        }
+    }
+    (targets.into_iter().collect(), tables_found)
+}
+
 fn discover_pic_jump_tables(image: &LoadedImage, max_targets: usize) -> (Vec<u64>, usize) {
     let mut targets = BTreeSet::new();
     let mut tables_found = 0usize;
@@ -297,9 +516,17 @@ pub fn discover_cfg_seeds(
 
     // PIC relative jump tables
     let (pic_targets, tables_found) = discover_pic_jump_tables(image, max_rodata_targets);
-    report.pic_jump_tables_found = tables_found;
-    for t in pic_targets {
+    let (pe_targets, pe_tables_found) = discover_pe_rva_jump_tables(image, max_rodata_targets);
+    let lea_targets = discover_rip_rel_code_ptrs(image, max_rodata_targets);
+    report.pic_jump_tables_found = tables_found + pe_tables_found;
+    for t in pic_targets.into_iter().chain(pe_targets) {
         record(SeedSource::PicJumpTable, t);
+    }
+    for t in lea_targets {
+        record(SeedSource::RodataPointer, t);
+    }
+    for t in discover_pe_pdata_seeds(image, raw_elf, max_rodata_targets) {
+        record(SeedSource::EhFrameFde, t);
     }
 
     // Stripped x86-64 ELF recovery: scan executable segments for RIP-relative

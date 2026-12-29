@@ -851,6 +851,13 @@ pub enum Effect {
         lhs: VValue,
         rhs: VValue,
     },
+    /// Typed reusable packed IEEE-754 float square root (`sqrtps|sqrtpd|vsqrtps|vsqrtpd`), 128 or 256-bit.
+    VFpSqrt {
+        out: VValue,
+        elem_bits: u8,
+        width: u16,
+        src: VValue,
+    },
     /// Typed IEEE-754 fused multiply-add (`fmadd|fmsub|fnmadd|fnmsub`), scalar or 128/256-bit packed.
     VFma {
         out: VValue,

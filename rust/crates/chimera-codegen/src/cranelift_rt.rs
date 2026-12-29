@@ -58,7 +58,7 @@ pub fn emit_runtime_c(program: &Program, reg_map: &HashMap<String, usize>) -> St
 #define CHIMERA_ARENA_BASE       0x0000600000000000ULL
 #define CHIMERA_ARENA_SIZE       (64U * 1024U * 1024U)
 #define CHIMERA_SHADOW_MAX       4096U
-#define CHIMERA_HOST_REGIONS_MAX 1024U
+#define CHIMERA_HOST_REGIONS_MAX 16384U
 #define CHIMERA_WIN32_STUB_BASE  0x0000000070000000ULL
 #define CHIMERA_WIN32_STUB_END   0x0000000070100000ULL
 #define CHIMERA_LINUX_STUB_BASE  0x0000000071000000ULL
@@ -401,6 +401,10 @@ void chimera_rt_unregister_host_region(ChimeraVm *vm, uint64_t base) {
             break;
         }
     }
+    while (count > 0 && !g_chimera_host_regions[count - 1].active) {
+        count--;
+    }
+    __atomic_store_n(&g_chimera_host_region_count, count, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_chimera_mem_lock);
 }
 
@@ -899,6 +903,26 @@ void chimera_rt_vfp_bin(uint8_t *dst, const uint8_t *lhs, const uint8_t *rhs, ui
                 case 4: r = (a < b) ? a : b; break;
                 case 5: r = (a > b) ? a : b; break;
             }
+            memcpy(dst + off, &r, 8);
+        }
+    }
+}
+
+void chimera_rt_vfp_sqrt(uint8_t *dst, const uint8_t *src, uint32_t elem_bits, uint32_t width) {
+    memset(dst, 0, 32);
+    uint32_t nbytes = (width == 256) ? 32U : (width == 128 ? 16U : elem_bits / 8U);
+    if (elem_bits == 32) {
+        for (uint32_t off = 0; off < nbytes; off += 4) {
+            float a;
+            memcpy(&a, src + off, 4);
+            float r = sqrtf(a);
+            memcpy(dst + off, &r, 4);
+        }
+    } else {
+        for (uint32_t off = 0; off < nbytes; off += 8) {
+            double a;
+            memcpy(&a, src + off, 8);
+            double r = sqrt(a);
             memcpy(dst + off, &r, 8);
         }
     }

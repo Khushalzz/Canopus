@@ -788,3 +788,61 @@ fn cranelift_e2e_gen4_p6_shift_lea32_avx2_shld_matches_interpreter() {
     let (native_status, _) = compile_link_and_run_aarch64("gen4_p6_fixes", &lifted.program);
     assert_eq!(native_status, i32::from(oracle.status));
 }
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Linux ELF execution requires qemu-user; mandatory on both Linux CI runners"
+)]
+fn cranelift_e2e_sse2_sqrtpd_matches_interpreter() {
+    // Verify packed SSE2 sqrtpd across both 64-bit lanes [0..64) and [64..128)
+    // for register and memory operands, plus negative/zero edge cases:
+    //   rw[0..16]  = [4.0, 9.0]
+    //   rw[16..32] = [16.0, 25.0]
+    //   rw[32..48] = [-0.0, -4.0]
+    //   sqrtpd xmm0, xmm1       -> [2.0, 3.0] -> rw[64..80]
+    //   sqrtpd xmm2, [rdi+16]   -> [4.0, 5.0] -> rw[80..96]
+    //   sqrtpd xmm3, [rdi+32]   -> [-0.0, NaN] -> rw[96..112]
+    //   Return weighted checksum of both lanes from reg + mem + edge checks:
+    //     lane0(2)*10 + lane1(3) + mem_lane0(4)*10 + mem_lane1(5) + neg_zero_sign(1) + nan_check(1) = 70
+    let mut rw = vec![0u8; 128];
+    for (i, v) in [4.0_f64, 9.0, 16.0, 25.0, -0.0, -4.0].iter().enumerate() {
+        rw[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    let code = vec![
+        0xbf, 0x00, 0x20, 0x40, 0x00, // mov edi, 0x402000
+        0x66, 0x0f, 0x10, 0x0f, // movupd xmm1, [rdi]
+        0x66, 0x0f, 0x51, 0xc1, // sqrtpd xmm0, xmm1
+        0x66, 0x0f, 0x11, 0x47, 0x40, // movupd [rdi+64], xmm0
+        0x66, 0x0f, 0x51, 0x57, 0x10, // sqrtpd xmm2, [rdi+16]
+        0x66, 0x0f, 0x11, 0x57, 0x50, // movupd [rdi+80], xmm2
+        0x66, 0x0f, 0x51, 0x5f, 0x20, // sqrtpd xmm3, [rdi+32]
+        0x66, 0x0f, 0x11, 0x5f, 0x60, // movupd [rdi+96], xmm3
+        0xf2, 0x0f, 0x2c, 0x47, 0x40, // cvttsd2si eax, [rdi+64]  (2)
+        0x6b, 0xc0, 0x0a, // imul eax, eax, 10         (20)
+        0xf2, 0x0f, 0x2c, 0x4f, 0x48, // cvttsd2si ecx, [rdi+72]  (3)
+        0x01, 0xc8, // add eax, ecx              (23)
+        0xf2, 0x0f, 0x2c, 0x57, 0x50, // cvttsd2si edx, [rdi+80]  (4)
+        0x6b, 0xd2, 0x0a, // imul edx, edx, 10         (40)
+        0x01, 0xd0, // add eax, edx              (63)
+        0xf2, 0x0f, 0x2c, 0x77, 0x58, // cvttsd2si esi, [rdi+88]  (5)
+        0x01, 0xf0, // add eax, esi              (68)
+        // Verify rw[96..104] == -0.0 (top bit set, rest zero)
+        0x48, 0x8b, 0x4f, 0x60, // mov rcx, [rdi+96]
+        0x48, 0xc1, 0xe9, 0x3f, // shr rcx, 63
+        0x01, 0xc8, // add eax, ecx              (69)
+        // Verify rw[104..112] is NaN via ucomisd xmm4, [rdi+104] -> PF=1 (jp +2)
+        0x66, 0x0f, 0x2e, 0x67, 0x68, // ucomisd xmm4, [rdi+104]
+        0x7b, 0x02, // jnp +2
+        0xff, 0xc0, // inc eax                   (70)
+        0xc3, // ret
+    ];
+
+    let lifted =
+        lift_image(&synthetic_image(code, rw), &LiftConfig::default()).expect("lift sqrtpd");
+    let oracle = evaluate(&lifted.program, &EvalOptions::default()).expect("interp oracle");
+    assert_eq!(oracle.status, 70);
+
+    let (native_status, _) = compile_link_and_run_aarch64("sse2_sqrtpd", &lifted.program);
+    assert_eq!(native_status, i32::from(oracle.status));
+}

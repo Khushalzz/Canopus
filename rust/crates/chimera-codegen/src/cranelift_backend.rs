@@ -191,6 +191,7 @@ struct RtFuncs {
     vint_bin: FuncId,
     vint_shift: FuncId,
     vfp_bin: FuncId,
+    vfp_sqrt: FuncId,
     vfma: FuncId,
     vshuffle: FuncId,
     vf64_cmp: FuncId,
@@ -274,6 +275,7 @@ fn declare_rt_funcs(module: &mut ObjectModule) -> Result<RtFuncs, String> {
             &[i64t, i64t, i64t, i32t, i32t, i32t],
             None,
         )?,
+        vfp_sqrt: decl("chimera_rt_vfp_sqrt", &[i64t, i64t, i32t, i32t], None)?,
         vfma: decl(
             "chimera_rt_vfma",
             &[i64t, i64t, i64t, i64t, i32t, i32t, i32t],
@@ -938,6 +940,7 @@ struct RtFuncRefs {
     vint_bin: cranelift_codegen::ir::FuncRef,
     vint_shift: cranelift_codegen::ir::FuncRef,
     vfp_bin: cranelift_codegen::ir::FuncRef,
+    vfp_sqrt: cranelift_codegen::ir::FuncRef,
     vfma: cranelift_codegen::ir::FuncRef,
     vshuffle: cranelift_codegen::ir::FuncRef,
     vf64_cmp: cranelift_codegen::ir::FuncRef,
@@ -974,6 +977,7 @@ fn import_rt_refs(
         vint_bin: module.declare_func_in_func(rt.vint_bin, func),
         vint_shift: module.declare_func_in_func(rt.vint_shift, func),
         vfp_bin: module.declare_func_in_func(rt.vfp_bin, func),
+        vfp_sqrt: module.declare_func_in_func(rt.vfp_sqrt, func),
         vfma: module.declare_func_in_func(rt.vfma, func),
         vshuffle: module.declare_func_in_func(rt.vshuffle, func),
         vf64_cmp: module.declare_func_in_func(rt.vf64_cmp, func),
@@ -1028,6 +1032,7 @@ where
     let fn_vint_bin = rt_refs.vint_bin;
     let fn_vint_shift = rt_refs.vint_shift;
     let fn_vfp_bin = rt_refs.vfp_bin;
+    let fn_vfp_sqrt = rt_refs.vfp_sqrt;
     let fn_vfma = rt_refs.vfma;
     let fn_vshuffle = rt_refs.vshuffle;
     let fn_vf64_cmp = rt_refs.vf64_cmp;
@@ -2062,6 +2067,25 @@ where
                     let eb_c = b.ins().iconst(types::I32, i64::from(*elem_bits));
                     let w_c = b.ins().iconst(types::I32, i64::from(*width));
                     b.ins().call(fn_vfp_bin, &[dp, lp, rp, fc, eb_c, w_c]);
+                }
+                Effect::VFpSqrt {
+                    out,
+                    elem_bits,
+                    width,
+                    src,
+                } => {
+                    if !matches!(*elem_bits, 32 | 64) {
+                        return Err(format!("unsupported v_fp_sqrt elem_bits {elem_bits}"));
+                    }
+                    if !matches!(*width, 128 | 256) {
+                        return Err(format!("unsupported v_fp_sqrt width {width}"));
+                    }
+                    let sp = get_vslot_addr(b, &vtemps, src.id)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dp = b.ins().stack_addr(types::I64, slot, 0);
+                    let eb_c = b.ins().iconst(types::I32, i64::from(*elem_bits));
+                    let w_c = b.ins().iconst(types::I32, i64::from(*width));
+                    b.ins().call(fn_vfp_sqrt, &[dp, sp, eb_c, w_c]);
                 }
                 Effect::VF64Bin { out, fop, lhs, rhs } => {
                     let lp = get_vslot_addr(b, &vtemps, lhs.id)?;

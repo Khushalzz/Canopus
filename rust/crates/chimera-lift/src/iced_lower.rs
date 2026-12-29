@@ -1972,6 +1972,29 @@ pub fn try_lower_iced(
         }
     }
 
+    // 9c-sqrt. Packed FP square root (SSE/SSE2/AVX: SQRTPS/SQRTPD/VSQRTPS/VSQRTPD)
+    let fp_sqrt_elem_bits: Option<u8> = match mnem {
+        Mnemonic::Sqrtps | Mnemonic::Vsqrtps => Some(32),
+        Mnemonic::Sqrtpd | Mnemonic::Vsqrtpd => Some(64),
+        _ => None,
+    };
+    if let Some(elem_bits) = fp_sqrt_elem_bits {
+        if insn.op_count() == 2 {
+            if let Some(src) = ctx.read_vec_op(&insn, 1, vec_width) {
+                let out = ctx.vfresh();
+                ctx.effects.push(Effect::VFpSqrt {
+                    out,
+                    elem_bits,
+                    width: vec_width,
+                    src,
+                });
+                if ctx.write_vec_op(&insn, 0, out, vec_width, is_vex).is_some() {
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
+        }
+    }
+
     // 9d. FMA3 (VFMADD/VFMSUB/VFNMADD/VFNMSUB 132/213/231 PS/PD/SS/SD)
     type FmaSpec<'a> = (&'a str, u8, u16, (u32, u32, u32));
     let fma_info: Option<FmaSpec<'_>> = match mnem {

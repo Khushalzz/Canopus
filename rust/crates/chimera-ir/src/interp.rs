@@ -2203,6 +2203,36 @@ fn apply_effect(
             }
             vstore256(out, res, frame);
         }
+        Effect::VFpSqrt {
+            out,
+            elem_bits,
+            width,
+            src,
+        } => {
+            let s = vatom256(src, frame)?;
+            let nbytes = match *width {
+                128 => 16usize,
+                256 => 32usize,
+                _ => return Err(Fault::InvalidIr("invalid vector width".into())),
+            };
+            let mut res = [0u8; 32];
+            match *elem_bits {
+                32 => {
+                    for off in (0..nbytes).step_by(4) {
+                        let a = f32::from_le_bytes(s[off..off + 4].try_into().unwrap());
+                        res[off..off + 4].copy_from_slice(&a.sqrt().to_le_bytes());
+                    }
+                }
+                64 => {
+                    for off in (0..nbytes).step_by(8) {
+                        let a = f64::from_le_bytes(s[off..off + 8].try_into().unwrap());
+                        res[off..off + 8].copy_from_slice(&a.sqrt().to_le_bytes());
+                    }
+                }
+                _ => return Err(Fault::InvalidIr("invalid v_fp_sqrt elem_bits".into())),
+            }
+            vstore256(out, res, frame);
+        }
         Effect::VFma {
             out,
             fma_op,

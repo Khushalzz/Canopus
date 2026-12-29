@@ -35,6 +35,8 @@ iced-x86 = "=1.21.0"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 thiserror = "=2.0.24"
+rustix = { version = "=1.1.7", features = ["param", "process", "time"] }
+cap-std = "=3.4.6"
 goblin = { version = "=0.10.7", default-features = false, features = ["std", "elf32", "elf64", "pe32", "pe64", "mach32", "mach64", "endian_fd", "archive"] }
 wasmparser = "=0.264.0"
 pyo3 = { version = "=0.30.1", features = ["extension-module", "abi3-py310"] }

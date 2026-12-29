@@ -26,11 +26,93 @@ use std::path::Path;
 use std::process::Command;
 use target_lexicon::Triple;
 
-/// Configuration for the native Cranelift AOT AArch64 backend.
+/// Native destination architecture for the Cranelift AOT backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NativeTarget {
+    /// Static Linux AArch64 ELF (`aarch64-unknown-linux-musl`).
+    Aarch64Linux,
+    /// 16 KiB page-aligned Android ARM64 PIE (`aarch64-linux-android`).
+    Aarch64Android,
+    /// Static Linux RV64GC ELF (`riscv64gc-unknown-linux-gnu` / musl).
+    Riscv64Linux,
+}
+
+impl NativeTarget {
+    /// Parse a user-facing target name (GNU, musl, or canonical triple spelling).
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "aarch64-linux-musl"
+            | "aarch64-unknown-linux-musl"
+            | "aarch64-linux-gnu"
+            | "aarch64-unknown-linux-gnu"
+            | "arm64-linux-gnu"
+            | "arm64-linux-musl"
+            | "arm64-unknown-linux-gnu" => Ok(Self::Aarch64Linux),
+            "aarch64-linux-android" => Ok(Self::Aarch64Android),
+            "riscv64-linux-gnu"
+            | "riscv64-unknown-linux-gnu"
+            | "riscv64gc-unknown-linux-gnu"
+            | "riscv64gc-linux-gnu"
+            | "riscv64-linux-musl"
+            | "riscv64-unknown-linux-musl"
+            | "riscv64gc-unknown-linux-musl"
+            | "riscv64gc-linux-musl" => Ok(Self::Riscv64Linux),
+            other => Err(format!(
+                "unsupported native target {other} (supported: aarch64-linux-musl, aarch64-linux-android, riscv64-linux-gnu, riscv64-linux-musl)"
+            )),
+        }
+    }
+
+    /// Canonical Cranelift/target-lexicon triple string.
+    pub fn cranelift_triple(self) -> &'static str {
+        match self {
+            Self::Aarch64Linux => "aarch64-unknown-linux-musl",
+            Self::Aarch64Android => "aarch64-linux-android",
+            Self::Riscv64Linux => "riscv64gc-unknown-linux-musl",
+        }
+    }
+
+    /// Zig `-target` triple for cross-linking.
+    pub fn zig_target(self) -> &'static str {
+        match self {
+            Self::Aarch64Linux | Self::Aarch64Android => "aarch64-linux-musl",
+            Self::Riscv64Linux => "riscv64-linux-musl",
+        }
+    }
+
+    /// ELF `e_machine` value expected in emitted and linked objects.
+    pub fn elf_machine(self) -> u16 {
+        match self {
+            Self::Aarch64Linux | Self::Aarch64Android => 183, // EM_AARCH64
+            Self::Riscv64Linux => 243,                        // EM_RISCV
+        }
+    }
+
+    pub fn is_android(self) -> bool {
+        matches!(self, Self::Aarch64Android)
+    }
+
+    pub fn is_riscv64(self) -> bool {
+        matches!(self, Self::Riscv64Linux)
+    }
+
+    /// Short human-readable architecture label used in CLI diagnostics.
+    pub fn arch_label(self) -> &'static str {
+        match self {
+            Self::Aarch64Linux | Self::Aarch64Android => "aarch64",
+            Self::Riscv64Linux => "riscv64",
+        }
+    }
+}
+
+/// Configuration for the native Cranelift AOT backend.
 #[derive(Debug, Clone)]
 pub struct CraneliftConfig {
-    /// Emit position-independent code targeting `aarch64-linux-android` PIE.
+    /// Legacy alias: emit position-independent code targeting `aarch64-linux-android` PIE.
+    /// When true this overrides `target` with [`NativeTarget::Aarch64Android`].
     pub android: bool,
+    /// Native destination target (default: static Linux AArch64).
+    pub target: NativeTarget,
     /// Cranelift optimization level (`"none"`, `"speed"`, `"speed_and_size"`).
     pub opt_level: &'static str,
     /// Maximum Chimera IR blocks per compiled Cranelift region function.
@@ -42,8 +124,20 @@ impl Default for CraneliftConfig {
     fn default() -> Self {
         Self {
             android: false,
+            target: NativeTarget::Aarch64Linux,
             opt_level: "speed",
             region_budget: 256,
+        }
+    }
+}
+
+impl CraneliftConfig {
+    /// Resolve the effective target, honouring the legacy `android` flag.
+    pub fn resolved_target(&self) -> NativeTarget {
+        if self.android {
+            NativeTarget::Aarch64Android
+        } else {
+            self.target
         }
     }
 }
@@ -284,8 +378,8 @@ fn fop_code(fop: &str) -> Result<i32, String> {
     })
 }
 
-/// Compile a `chimera_ir::Program` into a native AArch64 ELF object via Cranelift.
-pub fn compile_aarch64_object(
+/// Compile a `chimera_ir::Program` into a native ELF object for the configured target via Cranelift.
+pub fn compile_native_object(
     program: &Program,
     cfg: &CraneliftConfig,
 ) -> Result<CraneliftArtifact, String> {
@@ -301,11 +395,8 @@ pub fn compile_aarch64_object(
         reg_map.insert(r.name.clone(), i);
     }
 
-    let triple_str = if cfg.android {
-        "aarch64-linux-android"
-    } else {
-        "aarch64-unknown-linux-musl"
-    };
+    let target = cfg.resolved_target();
+    let triple_str = target.cranelift_triple();
     let triple: Triple = triple_str
         .parse()
         .map_err(|e| format!("invalid target triple {triple_str}: {e}"))?;
@@ -314,16 +405,24 @@ pub fn compile_aarch64_object(
     flag_builder
         .set("opt_level", cfg.opt_level)
         .map_err(|e| format!("opt_level: {e}"))?;
-    // Always emit PIC AArch64 relocations (supported for both static Linux ELF and Android PIE,
+    // Always emit PIC relocations (supported for both static Linux ELF and Android PIE,
     // and avoids cranelift-object's unimplemented non-PIC Aarch64AdrPrelPgHi21 relocation).
     flag_builder
         .set("is_pic", "true")
         .map_err(|e| format!("is_pic: {e}"))?;
-    let isa_builder = cranelift_codegen::isa::lookup(triple)
-        .map_err(|e| format!("AArch64 ISA unavailable in Cranelift: {e}"))?;
+    let mut isa_builder = cranelift_codegen::isa::lookup(triple)
+        .map_err(|e| format!("{} ISA unavailable in Cranelift: {e}", target.arch_label()))?;
+    if target.is_riscv64() {
+        // RV64GC = RV64IMAFD + Zicsr + Zifencei. The V (vector) extension is NOT part of
+        // RV64GC: keep `has_v` explicitly disabled so Cranelift never emits RVV instructions.
+        // Vector semantics in the shared IR are lowered through scalar C runtime helpers.
+        isa_builder
+            .set("has_v", "false")
+            .map_err(|e| format!("has_v: {e}"))?;
+    }
     let isa = isa_builder
         .finish(settings::Flags::new(flag_builder))
-        .map_err(|e| format!("finish AArch64 ISA: {e}"))?;
+        .map_err(|e| format!("finish {} ISA: {e}", target.arch_label()))?;
 
     let obj_builder = ObjectBuilder::new(
         isa,
@@ -789,6 +888,14 @@ pub fn compile_aarch64_object(
         region_count,
         region_hashes,
     })
+}
+
+/// Backwards-compatible entry point compiling for the configured (AArch64 by default) target.
+pub fn compile_aarch64_object(
+    program: &Program,
+    cfg: &CraneliftConfig,
+) -> Result<CraneliftArtifact, String> {
+    compile_native_object(program, cfg)
 }
 
 struct RtFuncRefs {
@@ -2788,13 +2895,22 @@ pub fn link_aarch64_binary(
 }
 
 /// Link a `CraneliftArtifact` with optional native bridge sources, libraries, or `-shared` output.
-pub fn link_aarch64_binary_with_opts(
+///
+/// The destination architecture is derived from the artifact's target triple, so one shared
+/// linker path serves AArch64 Linux, Android ARM64 PIE, and RV64GC Linux outputs.
+pub fn link_native_binary_with_opts(
     artifact: &CraneliftArtifact,
     out_path: &Path,
     compiler: &str,
-    android: bool,
     opts: &LinkOptions,
 ) -> Result<(), String> {
+    let target = if artifact.target_triple.contains("android") {
+        NativeTarget::Aarch64Android
+    } else if artifact.target_triple.contains("riscv64") {
+        NativeTarget::Riscv64Linux
+    } else {
+        NativeTarget::Aarch64Linux
+    };
     let guest_o = out_path.with_extension("cranelift.o");
     let rt_c = out_path.with_extension("chimera_rt.c");
     fs::write(&guest_o, &artifact.object_bytes).map_err(|e| format!("write guest object: {e}"))?;
@@ -2803,7 +2919,7 @@ pub fn link_aarch64_binary_with_opts(
     let is_zig = Path::new(compiler).file_name().is_some_and(|n| n == "zig");
     let mut cmd = Command::new(compiler);
     if is_zig {
-        cmd.args(["cc", "-target", "aarch64-linux-musl", "-O2"]);
+        cmd.args(["cc", "-target", target.zig_target(), "-O2"]);
         if opts.shared_lib {
             cmd.args(["-shared", "-fPIC", "-DCHIMERA_BUILD_SHARED"]);
         } else if opts.extra_libs.is_empty() {
@@ -2811,7 +2927,7 @@ pub fn link_aarch64_binary_with_opts(
         } else {
             cmd.args(["-Wl,--build-id=none"]);
         }
-    } else if android {
+    } else if target.is_android() {
         cmd.args([
             "-O2",
             "-Wl,-z,noexecstack",
@@ -2860,9 +2976,25 @@ pub fn link_aarch64_binary_with_opts(
     let _ = fs::remove_file(&rt_c);
     if !out.status.success() {
         return Err(format!(
-            "Cranelift AArch64 link failed: {}",
+            "Cranelift {} link failed: {}",
+            target.arch_label(),
             String::from_utf8_lossy(&out.stderr)
         ));
     }
     Ok(())
+}
+
+/// Link a `CraneliftArtifact` with optional native bridge sources, libraries, or `-shared` output.
+pub fn link_aarch64_binary_with_opts(
+    artifact: &CraneliftArtifact,
+    out_path: &Path,
+    compiler: &str,
+    android: bool,
+    opts: &LinkOptions,
+) -> Result<(), String> {
+    let mut art = artifact.clone();
+    if android && !art.target_triple.contains("android") {
+        art.target_triple = NativeTarget::Aarch64Android.cranelift_triple().to_string();
+    }
+    link_native_binary_with_opts(&art, out_path, compiler, opts)
 }

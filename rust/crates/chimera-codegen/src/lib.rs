@@ -18,8 +18,9 @@ mod runtime;
 mod startup;
 
 pub use cranelift_backend::{
-    compile_aarch64_object, link_aarch64_binary, link_aarch64_binary_with_opts, CraneliftArtifact,
-    CraneliftConfig, LinkOptions,
+    compile_aarch64_object, compile_native_object, link_aarch64_binary,
+    link_aarch64_binary_with_opts, link_native_binary_with_opts, CraneliftArtifact,
+    CraneliftConfig, LinkOptions, NativeTarget,
 };
 pub use legacy_asm::emit_aarch64;
 pub use region::{partition_program, tarjan_scc, CompilationRegion, RegionPlan};

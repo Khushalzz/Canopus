@@ -617,6 +617,7 @@ fn cranelift_e2e_multi_region_modular_execution_matches_interpreter() {
 
     let cfg = CraneliftConfig {
         android: false,
+        target: chimera_codegen::NativeTarget::Aarch64Linux,
         opt_level: "speed",
         region_budget: 2,
     };
@@ -703,6 +704,7 @@ fn cranelift_scalability_10k_blocks_modular_aot() {
     let t0 = std::time::Instant::now();
     let cfg = CraneliftConfig {
         android: false,
+        target: chimera_codegen::NativeTarget::Aarch64Linux,
         opt_level: "none",
         region_budget: 256,
     };

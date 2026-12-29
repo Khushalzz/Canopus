@@ -33,7 +33,7 @@ pub fn flag_index(name: &str) -> Option<usize> {
 pub fn emit_runtime_c(program: &Program, reg_map: &HashMap<String, usize>) -> String {
     let mut c = String::with_capacity(16384);
     c.push_str(
-        r#"/* Generated Chimera Cranelift AOT Runtime Support (AArch64) */
+        r#"/* Generated Chimera Cranelift AOT Runtime Support (AArch64 / RV64GC) */
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>

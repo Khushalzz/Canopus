@@ -7,8 +7,8 @@
 //! -> native AArch64 ELF64 / Android PIE / shared object.
 
 use chimera_codegen::{
-    compile_aarch64_object, emit_aarch64, link_aarch64_binary_with_opts, CraneliftConfig,
-    LinkOptions,
+    compile_native_object, emit_aarch64, link_native_binary_with_opts, CraneliftConfig,
+    LinkOptions, NativeTarget,
 };
 use chimera_lift::{
     discover_cfg_seeds, lift_image, lift_superset_region, load_binary, load_pe32_plus_from_path,
@@ -182,11 +182,8 @@ fn run() -> Result<(), String> {
         }
     }
 
-    let android = match target.as_str() {
-        "aarch64-linux-musl" => false,
-        "aarch64-linux-android" => true,
-        _ => return Err(format!("unsupported target: {target}")),
-    };
+    let native_target = NativeTarget::parse(&target)?;
+    let android = native_target.is_android();
 
     let raw = fs::read(&input).map_err(|e| format!("failed to read {}: {e}", input.display()))?;
     let is_pe = raw.len() >= 2 && raw[0] == b'M' && raw[1] == b'Z';
@@ -379,6 +376,7 @@ fn run() -> Result<(), String> {
             }
             let cl_cfg = CraneliftConfig {
                 android,
+                target: native_target,
                 opt_level: if do_opt { "speed" } else { "none" },
                 region_budget,
             };
@@ -406,12 +404,12 @@ fn run() -> Result<(), String> {
                     cache_hit = true;
                     art
                 } else {
-                    let art = compile_aarch64_object(&program, &cl_cfg)?;
+                    let art = compile_native_object(&program, &cl_cfg)?;
                     cache::write_verified_cache(cdir, &cache_key, &art);
                     art
                 }
             } else {
-                compile_aarch64_object(&program, &cl_cfg)?
+                compile_native_object(&program, &cl_cfg)?
             };
             region_count = artifact.region_count;
             if let Some(obj_path) = &emit_obj {
@@ -426,15 +424,21 @@ fn run() -> Result<(), String> {
                             .map_err(|e| e.to_string())?
                             .join(out_path)
                     };
-                    link_aarch64_binary_with_opts(
-                        &artifact, &abs_out, compiler, android, &link_opts,
-                    )?;
+                    link_native_binary_with_opts(&artifact, &abs_out, compiler, &link_opts)?;
                 } else {
                     fs::write(out_path, &artifact.object_bytes).map_err(|e| e.to_string())?;
                 }
             }
         }
         Backend::LegacyAsm => {
+            if !matches!(
+                native_target,
+                NativeTarget::Aarch64Linux | NativeTarget::Aarch64Android
+            ) {
+                return Err(format!(
+                    "legacy-asm backend only supports AArch64 targets, not {target}; use --backend cranelift"
+                ));
+            }
             if emit_obj.is_some() {
                 return Err("--emit-obj is only supported with --backend cranelift".into());
             }
@@ -520,6 +524,8 @@ fn run() -> Result<(), String> {
                 "format": format_label,
                 "backend": backend.as_str(),
                 "target": target,
+                "destination_arch": native_target.arch_label(),
+                "target_triple": native_target.cranelift_triple(),
                 "blocks": program.blocks.len(),
                 "regions": region_count,
             "cache_hit": cache_hit,

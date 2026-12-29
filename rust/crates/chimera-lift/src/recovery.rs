@@ -7,7 +7,7 @@
 
 use crate::lifter::{lift_image, LiftConfig, LiftError, LiftResult};
 use crate::loader::LoadedImage;
-use chimera_ir::{Block, Key, Program, Terminator};
+use chimera_ir::{Key, Program, Terminator};
 use goblin::elf::sym::STT_FUNC;
 use goblin::elf::Elf;
 use iced_x86::{Decoder, DecoderOptions};
@@ -452,9 +452,7 @@ pub fn lift_superset_region(
     };
 
     // Keep deterministic block ordering by PC.
-    program
-        .blocks
-        .sort_by(|a: &Block, b: &Block| a.key.pc.cmp(&b.key.pc));
+    program.blocks.sort_by_key(|a| a.key.pc);
     let _ = (Key::from_pc_ctx, Terminator::GuestTrap);
 
     Ok(SupersetLiftResult {

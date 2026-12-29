@@ -462,11 +462,11 @@ fn vfp_sqrt_128_and_256_roundtrip_and_eval() {
         };
         next_id += 1;
         effects.push(Effect::Load {
-            out: loaded.clone(),
+            out: loaded,
             addr: Atom::int(0x10040 + (i as u64) * 8, 64),
         });
         effects.push(Effect::Alu {
-            out: diff.clone(),
+            out: diff,
             alu: "xor".into(),
             lhs: Atom::Value {
                 id: loaded.id,
@@ -476,7 +476,7 @@ fn vfp_sqrt_128_and_256_roundtrip_and_eval() {
             flags: vec![],
         });
         effects.push(Effect::Alu {
-            out: merged.clone(),
+            out: merged,
             alu: "or".into(),
             lhs: acc,
             rhs: Atom::Value {
@@ -512,11 +512,11 @@ fn vfp_sqrt_128_and_256_roundtrip_and_eval() {
         };
         next_id += 1;
         effects.push(Effect::Load {
-            out: loaded.clone(),
+            out: loaded,
             addr: Atom::int(0x10060 + (i as u64) * 4, 64),
         });
         effects.push(Effect::Alu {
-            out: diff.clone(),
+            out: diff,
             alu: "xor".into(),
             lhs: Atom::Value {
                 id: loaded.id,
@@ -526,7 +526,7 @@ fn vfp_sqrt_128_and_256_roundtrip_and_eval() {
             flags: vec![],
         });
         effects.push(Effect::Cast {
-            out: zext.clone(),
+            out: zext,
             src: Atom::Value {
                 id: diff.id,
                 ty: Ty::Bits(32),
@@ -534,7 +534,7 @@ fn vfp_sqrt_128_and_256_roundtrip_and_eval() {
             kind: "zext".into(),
         });
         effects.push(Effect::Alu {
-            out: merged.clone(),
+            out: merged,
             alu: "or".into(),
             lhs: acc,
             rhs: Atom::Value {
@@ -553,7 +553,7 @@ fn vfp_sqrt_128_and_256_roundtrip_and_eval() {
         ty: Ty::Bits(64),
     };
     effects.push(Effect::Alu {
-        out: final_val.clone(),
+        out: final_val,
         alu: "add".into(),
         lhs: acc,
         rhs: Atom::int(42, 64),

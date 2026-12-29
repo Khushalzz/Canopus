@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="46" viewBox="17 1248 240 46" role="img" aria-labelledby="title"><title id="title">v4.2 — Voyager</title><defs><linearGradient id="bg" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#060912"/><stop offset=".46" stop-color="#0e1320"/><stop offset="1" stop-color="#170b10"/></linearGradient><radialGradient id="g21"><stop stop-color="#ffdc83" stop-opacity=".44"/><stop offset=".35" stop-color="#ffdc83" stop-opacity=".17"/><stop offset="1" stop-color="#ffdc83" stop-opacity="0"/></radialGradient></defs><rect x="17" y="1248" width="240" height="46" rx="6" fill="url(#bg)"/><rect x="17.5" y="1248.5" width="239" height="45" rx="5.5" fill="none" stroke="#ffdc83" stroke-opacity=".25"/><path d="M41 1248V1294" stroke="#ffdc83" stroke-opacity=".32"/><g font-family="system-ui, -apple-system, Segoe UI, sans-serif"><circle cx="41" cy="1271" r="15" fill="url(#g21)"/>
+
+<path d="M41 1263 Q42 1270 49 1271 Q42 1272 41 1279 Q40 1272 33 1271 Q40 1270 41 1263Z" fill="#ffdc83"/>
+<circle cx="41" cy="1271" r="2.25" fill="#fffdf8"/>
+<text x="63" y="1266" fill="#ffdc83" font-size="10.5" letter-spacing=".5">v4.2</text>
+<text x="63" y="1282" fill="#f2f5fa" font-size="14.4" font-weight="600">Voyager</text></g></svg>

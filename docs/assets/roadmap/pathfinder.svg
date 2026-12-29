@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="46" viewBox="17 1054 240 46" role="img" aria-labelledby="title"><title id="title">v3.6–3.9 — Pathfinder</title><defs><linearGradient id="bg" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#060912"/><stop offset=".46" stop-color="#0e1320"/><stop offset="1" stop-color="#170b10"/></linearGradient><radialGradient id="g18"><stop stop-color="#fff1bf" stop-opacity=".44"/><stop offset=".35" stop-color="#fff1bf" stop-opacity=".17"/><stop offset="1" stop-color="#fff1bf" stop-opacity="0"/></radialGradient></defs><rect x="17" y="1054" width="240" height="46" rx="6" fill="url(#bg)"/><rect x="17.5" y="1054.5" width="239" height="45" rx="5.5" fill="none" stroke="#fff1bf" stroke-opacity=".25"/><path d="M41 1054V1100" stroke="#fff1bf" stroke-opacity=".32"/><g font-family="system-ui, -apple-system, Segoe UI, sans-serif"><circle cx="41" cy="1077" r="15" fill="url(#g18)"/>
+
+<path d="M41 1069 Q42 1076 49 1077 Q42 1078 41 1085 Q40 1078 33 1077 Q40 1076 41 1069Z" fill="#fff1bf"/>
+<circle cx="41" cy="1077" r="2.25" fill="#fffdf8"/>
+<text x="63" y="1072" fill="#fff1bf" font-size="10.5" letter-spacing=".5">v3.6–3.9</text>
+<text x="63" y="1088" fill="#f2f5fa" font-size="14.4" font-weight="600">Pathfinder</text></g></svg>

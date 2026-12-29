@@ -46,63 +46,54 @@ From the original execution engine to a universal native binary compiler.
 
 **Current public release: v2.5.0 — Beyond Architecture.** The codenames for earlier releases are retrospective labels. Transcendence and Convergence are development milestones, not published releases; future versions describe engineering objectives, not existing capabilities.
 
-<table width="100%">
-<tr>
-<td valign="top" width="72%">
 <h3>Generation I — Foundations</h3>
-<table>
-<thead><tr><th align="left">Version</th><th align="left">Codename</th><th align="left">Engineering milestone</th></tr></thead>
+<table width="100%">
+<thead><tr><th align="left">Release</th><th align="left">Engineering milestone</th></tr></thead>
 <tbody>
-<tr><td>v1.0</td><td><strong>Genesis</strong></td><td>Universal execution interface<br><sub>Historical</sub></td></tr>
-<tr><td>v1.5</td><td><strong>Odyssey</strong></td><td>Cross-platform backend integration<br><sub>Historical</sub></td></tr>
-<tr><td>v1.6</td><td><strong>Constellation</strong></td><td>Expanded architecture and OS compatibility<br><sub>Historical</sub></td></tr>
-<tr><td>v1.7</td><td><strong>Rebirth</strong></td><td>Rust-powered core and binary inspection<br><sub>Historical</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/genesis.svg" width="240" alt="v1.0 — Genesis"></td><td valign="middle">Universal execution interface<br><sub>Historical</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/odyssey.svg" width="240" alt="v1.5 — Odyssey"></td><td valign="middle">Cross-platform backend integration<br><sub>Historical</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/constellation.svg" width="240" alt="v1.6 — Constellation"></td><td valign="middle">Expanded architecture and OS compatibility<br><sub>Historical</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/rebirth.svg" width="240" alt="v1.7 — Rebirth"></td><td valign="middle">Rust-powered core and binary inspection<br><sub>Historical</sub></td></tr>
 </tbody>
 </table>
 <h3>Generation II — Native Recompilation</h3>
-<table>
-<thead><tr><th align="left">Version</th><th align="left">Codename</th><th align="left">Engineering milestone</th></tr></thead>
+<table width="100%">
+<thead><tr><th align="left">Release</th><th align="left">Engineering milestone</th></tr></thead>
 <tbody>
-<tr><td>v2.0</td><td><strong>Prometheus</strong></td><td>First native binary recompilation on Android<br><sub>Demonstrated</sub></td></tr>
-<tr><td>v2.1</td><td><strong>Ignition</strong></td><td>Lua, floating-point and Linux compatibility<br><sub>Demonstrated subset</sub></td></tr>
-<tr><td>v2.5</td><td><strong>Beyond Architecture</strong></td><td>First native Android game<br><sub>Current experimental release</sub></td></tr>
-<tr><td>v2.6</td><td><strong>Transcendence</strong></td><td>Modular Cranelift AOT and multithreading<br><sub><a href="https://github.com/Khushalzz/Canopus/tree/develop/v3-transcendence">Development branch</a></sub></td></tr>
-<tr><td>v2.7</td><td><strong>Convergence</strong></td><td>Dynamic linking, Windows CRT, graphics and audio<br><sub><a href="https://github.com/Khushalzz/Canopus/tree/develop/v4-convergence">Development branch</a></sub></td></tr>
-<tr><td>v2.7.1</td><td><strong>Catalyst</strong></td><td>Remaining runtime and compatibility fixes<br><sub>In development</sub></td></tr>
-<tr><td>v2.8</td><td><strong>Eclipse</strong></td><td>Windows gaming and hardware graphics<br><sub>Planned</sub></td></tr>
-<tr><td>v2.9</td><td><strong>Ascension</strong></td><td>x86-32 support, optimization and stability<br><sub>Planned</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/prometheus.svg" width="240" alt="v2.0 — Prometheus"></td><td valign="middle">First native binary recompilation on Android<br><sub>Demonstrated</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/ignition.svg" width="240" alt="v2.1 — Ignition"></td><td valign="middle">Lua, floating-point and Linux compatibility<br><sub>Demonstrated subset</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/beyond-architecture.svg" width="240" alt="v2.5 — Beyond Architecture"></td><td valign="middle">First native Android game<br><sub>Current experimental release</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/transcendence.svg" width="240" alt="v2.6 — Transcendence"></td><td valign="middle">Modular Cranelift AOT and multithreading<br><sub><a href="https://github.com/Khushalzz/Canopus/tree/develop/v3-transcendence">Development branch</a></sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/convergence.svg" width="240" alt="v2.7 — Convergence"></td><td valign="middle">Dynamic linking, Windows CRT, graphics and audio<br><sub><a href="https://github.com/Khushalzz/Canopus/tree/develop/v4-convergence">Development branch</a></sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/catalyst.svg" width="240" alt="v2.7.1 — Catalyst"></td><td valign="middle">Remaining runtime and compatibility fixes<br><sub>In development</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/eclipse.svg" width="240" alt="v2.8 — Eclipse"></td><td valign="middle">Windows gaming and hardware graphics<br><sub>Planned</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/ascension.svg" width="240" alt="v2.9 — Ascension"></td><td valign="middle">x86-32 support, optimization and stability<br><sub>Planned</sub></td></tr>
 </tbody>
 </table>
 <h3>Generation III — Architectural Mastery</h3>
-<table>
-<thead><tr><th align="left">Version</th><th align="left">Codename</th><th align="left">Engineering milestone</th></tr></thead>
+<table width="100%">
+<thead><tr><th align="left">Release</th><th align="left">Engineering milestone</th></tr></thead>
 <tbody>
-<tr><td>v3.0</td><td><strong>Singularity</strong></td><td>Mature x86-32/64 → ARM64<br><sub>Planned</sub></td></tr>
-<tr><td>v3.1</td><td><strong>Parallax</strong></td><td>ARM64 lifting infrastructure<br><sub>Planned</sub></td></tr>
-<tr><td>v3.2</td><td><strong>Inversion</strong></td><td>Initial ARM64 → x86-64 compilation<br><sub>Planned</sub></td></tr>
-<tr><td>v3.3</td><td><strong>Reflection</strong></td><td>Reverse-direction OS and ABI compatibility<br><sub>Planned</sub></td></tr>
-<tr><td>v3.4</td><td><strong>Symmetry</strong></td><td>Bidirectional compatibility and optimization<br><sub>Planned</sub></td></tr>
-<tr><td>v3.5</td><td><strong>Equinox</strong></td><td>Mature bidirectional x86 ↔ ARM translation<br><sub>Planned</sub></td></tr>
-<tr><td>v3.6–3.9</td><td><strong>Pathfinder</strong></td><td>RISC-V backend development<br><sub>Planned</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/singularity.svg" width="240" alt="v3.0 — Singularity"></td><td valign="middle">Mature x86-32/64 → ARM64<br><sub>Planned</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/parallax.svg" width="240" alt="v3.1 — Parallax"></td><td valign="middle">ARM64 lifting infrastructure<br><sub>Planned</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/inversion.svg" width="240" alt="v3.2 — Inversion"></td><td valign="middle">Initial ARM64 → x86-64 compilation<br><sub>Planned</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/reflection.svg" width="240" alt="v3.3 — Reflection"></td><td valign="middle">Reverse-direction OS and ABI compatibility<br><sub>Planned</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/symmetry.svg" width="240" alt="v3.4 — Symmetry"></td><td valign="middle">Bidirectional compatibility and optimization<br><sub>Planned</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/equinox.svg" width="240" alt="v3.5 — Equinox"></td><td valign="middle">Mature bidirectional x86 ↔ ARM translation<br><sub>Planned</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/pathfinder.svg" width="240" alt="v3.6–3.9 — Pathfinder"></td><td valign="middle">RISC-V backend development<br><sub>Planned</sub></td></tr>
 </tbody>
 </table>
 <h3>Generation IV — Architectural Expansion</h3>
-<table>
-<thead><tr><th align="left">Version</th><th align="left">Codename</th><th align="left">Engineering milestone</th></tr></thead>
+<table width="100%">
+<thead><tr><th align="left">Release</th><th align="left">Engineering milestone</th></tr></thead>
 <tbody>
-<tr><td>v4.0</td><td><strong>Horizon</strong></td><td>x86 → RISC-V native recompilation<br><sub>Planned</sub></td></tr>
-<tr><td>v4.1</td><td><strong>Frontier</strong></td><td>RISC-V runtime compatibility<br><sub>Planned</sub></td></tr>
-<tr><td>v4.2</td><td><strong>Voyager</strong></td><td>RISC-V guest lifting<br><sub>Planned</sub></td></tr>
-<tr><td>v4.3</td><td><strong>Polaris</strong></td><td>ARM ↔ RISC-V translation<br><sub>Planned</sub></td></tr>
-<tr><td>v4.5</td><td><strong>Nexus</strong></td><td>Interconnected translation across all three ISA families<br><sub>Planned</sub></td></tr>
-<tr><td>v4.9</td><td><strong>Infinity</strong></td><td>Generalized architecture and OS extension infrastructure<br><sub>Planned</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/horizon.svg" width="240" alt="v4.0 — Horizon"></td><td valign="middle">x86 → RISC-V native recompilation<br><sub>Planned</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/frontier.svg" width="240" alt="v4.1 — Frontier"></td><td valign="middle">RISC-V runtime compatibility<br><sub>Planned</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/voyager.svg" width="240" alt="v4.2 — Voyager"></td><td valign="middle">RISC-V guest lifting<br><sub>Planned</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/polaris.svg" width="240" alt="v4.3 — Polaris"></td><td valign="middle">ARM ↔ RISC-V translation<br><sub>Planned</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/nexus.svg" width="240" alt="v4.5 — Nexus"></td><td valign="middle">Interconnected translation across all three ISA families<br><sub>Planned</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/infinity.svg" width="240" alt="v4.9 — Infinity"></td><td valign="middle">Generalized architecture and OS extension infrastructure<br><sub>Planned</sub></td></tr>
 </tbody>
-</table>
-</td>
-<td valign="top" width="28%">
-<img src="docs/assets/stellar-roadmap.svg" width="280" alt="Stellar timeline showing all Canopus codenames, from Genesis through Infinity. Current release: Beyond Architecture.">
-</td>
-</tr>
 </table>
 
 The intermediate v2.2–v2.4 integration work is grouped under the v2.5 milestone. The internal V3 and V4 branch names are retained for continuity; their intended release versions are v2.6 and v2.7 respectively.

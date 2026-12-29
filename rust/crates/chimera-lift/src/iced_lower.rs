@@ -1146,6 +1146,80 @@ pub fn try_lower_iced(
             }
         }
     }
+    if insn.has_lock_prefix()
+        && insn.op_kind(0) == OpKind::Memory
+        && matches!(
+            mnem,
+            Mnemonic::Add
+                | Mnemonic::Sub
+                | Mnemonic::And
+                | Mnemonic::Or
+                | Mnemonic::Xor
+                | Mnemonic::Inc
+                | Mnemonic::Dec
+        )
+    {
+        if let Some(w) = LowerCtx::scalar_op_width(&insn, 0) {
+            let rmw_op = match mnem {
+                Mnemonic::Add | Mnemonic::Inc => "add",
+                Mnemonic::Sub | Mnemonic::Dec => "sub",
+                Mnemonic::And => "and",
+                Mnemonic::Or => "or",
+                _ => "xor",
+            };
+            let src_opt = if matches!(mnem, Mnemonic::Inc | Mnemonic::Dec) {
+                Some(Atom::int(1, w))
+            } else {
+                ctx.read_scalar_op(&insn, 1, w)
+            };
+            if let (Some(addr), Some(src)) = (ctx.emit_mem_addr(&insn), src_opt) {
+                let old = ctx.fresh(Ty::Bits(w));
+                ctx.effects.push(Effect::AtomicRmw {
+                    out: old,
+                    rmw_op: rmw_op.into(),
+                    addr,
+                    src: src.clone(),
+                });
+                // Compute architectural flags from (old op src)
+                let res = ctx.fresh(Ty::Bits(w));
+                let zf = ctx.fresh(Ty::Bool);
+                let sf = ctx.fresh(Ty::Bool);
+                let pf = ctx.fresh(Ty::Bool);
+                let mut flags = vec![
+                    ("zero".into(), zf),
+                    ("sign".into(), sf),
+                    ("parity".into(), pf),
+                ];
+                let cf_v = if matches!(mnem, Mnemonic::Add | Mnemonic::Sub) {
+                    let cf = ctx.fresh(Ty::Bool);
+                    let of = ctx.fresh(Ty::Bool);
+                    flags.push((if mnem == Mnemonic::Add { "carry" } else { "borrow" }.into(), cf));
+                    flags.push(("overflow".into(), of));
+                    Some((cf, of))
+                } else {
+                    None
+                };
+                ctx.effects.push(Effect::Alu {
+                    out: res,
+                    alu: rmw_op.into(),
+                    lhs: LowerCtx::atom(old),
+                    rhs: src,
+                    flags,
+                });
+                ctx.write_flag("ZF", Some(LowerCtx::atom(zf)));
+                ctx.write_flag("SF", Some(LowerCtx::atom(sf)));
+                ctx.write_flag("PF", Some(LowerCtx::atom(pf)));
+                if let Some((cf, of)) = cf_v {
+                    ctx.write_flag("CF", Some(LowerCtx::atom(cf)));
+                    ctx.write_flag("OF", Some(LowerCtx::atom(of)));
+                } else if matches!(mnem, Mnemonic::And | Mnemonic::Or | Mnemonic::Xor) {
+                    ctx.write_flag("CF", Some(Atom::bool(false)));
+                    ctx.write_flag("OF", Some(Atom::bool(false)));
+                }
+                return IcedLowerOutcome::Continue { next_pc };
+            }
+        }
+    }
     if mnem == Mnemonic::Xadd && insn.op_count() == 2 {
         if let Some(w) = LowerCtx::scalar_op_width(&insn, 0) {
             if insn.op_kind(0) == OpKind::Memory {

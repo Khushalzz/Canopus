@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <time.h>
 
 #define CHIMERA_REGION_TAG_STDIO  0x1100U
@@ -89,6 +90,90 @@ static ChimeraHeapBlock  g_heap_blocks[CHIMERA_MAX_HEAP_BLOCKS];
 static uint32_t          g_heap_count = 0;
 static uint32_t          g_rand_state = 1U;
 static int               g_globals_inited = 0;
+
+
+/* Real host POSIX multithreading & synchronization tables (Canopus V3 P3) */
+#define CHIMERA_MAX_THREADS 64U
+#define CHIMERA_MAX_SYNC    256U
+#define CHIMERA_THREAD_STACK_SZ (128U * 1024U)
+#define CHIMERA_CALLBACK_RET_PC 0x7FFFFF00ULL
+
+typedef struct {
+    ChimeraVm vm;
+    uint64_t  start_pc;
+    uint64_t  arg;
+    pthread_t host_tid;
+    int       active;
+} ChimeraGuestThread;
+
+typedef struct {
+    uint64_t        guest_va;
+    pthread_mutex_t mtx;
+    int             inited;
+} ChimeraMutexEntry;
+
+typedef struct {
+    uint64_t       guest_va;
+    pthread_cond_t cond;
+    int            inited;
+} ChimeraCondEntry;
+
+static pthread_mutex_t    g_v3_rt_lock = PTHREAD_MUTEX_INITIALIZER;
+static ChimeraGuestThread g_guest_threads[CHIMERA_MAX_THREADS];
+static ChimeraMutexEntry  g_mutex_table[CHIMERA_MAX_SYNC];
+static ChimeraCondEntry   g_cond_table[CHIMERA_MAX_SYNC];
+
+static pthread_mutex_t *chimera_get_or_init_mutex(uint64_t guest_va) {
+    pthread_mutex_lock(&g_v3_rt_lock);
+    for (uint32_t i = 0; i < CHIMERA_MAX_SYNC; i++) {
+        if (g_mutex_table[i].inited && g_mutex_table[i].guest_va == guest_va) {
+            pthread_mutex_t *m = &g_mutex_table[i].mtx;
+            pthread_mutex_unlock(&g_v3_rt_lock);
+            return m;
+        }
+    }
+    for (uint32_t i = 0; i < CHIMERA_MAX_SYNC; i++) {
+        if (!g_mutex_table[i].inited) {
+            g_mutex_table[i].guest_va = guest_va;
+            pthread_mutex_init(&g_mutex_table[i].mtx, NULL);
+            g_mutex_table[i].inited = 1;
+            pthread_mutex_t *m = &g_mutex_table[i].mtx;
+            pthread_mutex_unlock(&g_v3_rt_lock);
+            return m;
+        }
+    }
+    pthread_mutex_unlock(&g_v3_rt_lock);
+    return NULL;
+}
+
+static pthread_cond_t *chimera_get_or_init_cond(uint64_t guest_va) {
+    pthread_mutex_lock(&g_v3_rt_lock);
+    for (uint32_t i = 0; i < CHIMERA_MAX_SYNC; i++) {
+        if (g_cond_table[i].inited && g_cond_table[i].guest_va == guest_va) {
+            pthread_cond_t *c = &g_cond_table[i].cond;
+            pthread_mutex_unlock(&g_v3_rt_lock);
+            return c;
+        }
+    }
+    for (uint32_t i = 0; i < CHIMERA_MAX_SYNC; i++) {
+        if (!g_cond_table[i].inited) {
+            g_cond_table[i].guest_va = guest_va;
+            pthread_cond_init(&g_cond_table[i].cond, NULL);
+            g_cond_table[i].inited = 1;
+            pthread_cond_t *c = &g_cond_table[i].cond;
+            pthread_mutex_unlock(&g_v3_rt_lock);
+            return c;
+        }
+    }
+    pthread_mutex_unlock(&g_v3_rt_lock);
+    return NULL;
+}
+
+static void *chimera_guest_thread_entry(void *opaque) {
+    ChimeraGuestThread *t = (ChimeraGuestThread *)opaque;
+    int64_t ret = chimera_guest_enter(&t->vm, t->start_pc);
+    return (void *)(uintptr_t)(uint64_t)ret;
+}
 
 static void ensure_stdio_table(void) {
     if (!g_globals_inited) {
@@ -1012,17 +1097,144 @@ static int dispatch_libc_or_libm(
     if (strcmp(sym, "floor") == 0) { sysv_set_ret_f64(vm, floor(sysv_get_fp_arg(vm, 0))); return 1; }
     if (strcmp(sym, "ceil") == 0)  { sysv_set_ret_f64(vm, ceil(sysv_get_fp_arg(vm, 0))); return 1; }
 
-    /* Cooperative single-threaded pthread mutexes & errno */
-    if (strcmp(sym, "pthread_mutex_init") == 0 ||
-        strcmp(sym, "pthread_mutex_destroy") == 0 ||
-        strcmp(sym, "pthread_mutex_lock") == 0 ||
-        strcmp(sym, "pthread_mutex_unlock") == 0 ||
-        strcmp(sym, "pthread_mutex_trylock") == 0) {
-        if (a0 == 0) {
-            sysv_set_ret_u64(vm, (uint64_t)EINVAL);
-        } else {
-            sysv_set_ret_u64(vm, 0);
+    /* Real host POSIX multithreading: pthread_create, pthread_join, mutexes, condvars (Canopus V3 P3) */
+    if (strcmp(sym, "pthread_create") == 0) {
+        if (a0 == 0 || a2 == 0) { sysv_set_ret_u64(vm, (uint64_t)EINVAL); return 1; }
+        pthread_mutex_lock(&g_v3_rt_lock);
+        uint32_t slot = CHIMERA_MAX_THREADS;
+        for (uint32_t i = 0; i < CHIMERA_MAX_THREADS; i++) {
+            if (!g_guest_threads[i].active) { slot = i; g_guest_threads[i].active = 1; break; }
         }
+        if (slot >= CHIMERA_MAX_THREADS) {
+            pthread_mutex_unlock(&g_v3_rt_lock);
+            sysv_set_ret_u64(vm, (uint64_t)EAGAIN);
+            return 1;
+        }
+        if (!vm->arena_mem) {
+            vm->arena_mem = (uint8_t *)calloc(1, CHIMERA_ARENA_SIZE);
+        }
+        if (!vm->arena_mem || vm->arena_used + CHIMERA_THREAD_STACK_SZ > CHIMERA_ARENA_SIZE) {
+            g_guest_threads[slot].active = 0;
+            pthread_mutex_unlock(&g_v3_rt_lock);
+            sysv_set_ret_u64(vm, (uint64_t)ENOMEM);
+            return 1;
+        }
+        uint64_t stack_base = CHIMERA_ARENA_BASE + vm->arena_used;
+        vm->arena_used += CHIMERA_THREAD_STACK_SZ;
+        uint64_t stack_top = (stack_base + CHIMERA_THREAD_STACK_SZ - 16ULL) & ~15ULL;
+
+        ChimeraGuestThread *gt = &g_guest_threads[slot];
+        memset(&gt->vm, 0, sizeof(ChimeraVm));
+        gt->vm.mxcsr = 0x1F80U;
+        gt->vm.arena_mem = vm->arena_mem;
+        gt->vm.arena_used = vm->arena_used;
+        gt->vm.stubs = vm->stubs;
+        gt->vm.stub_count = vm->stub_count;
+        gt->vm.bridge_ctx = vm->bridge_ctx;
+        gt->vm.host_stdin_va = vm->host_stdin_va;
+        gt->vm.host_stdout_va = vm->host_stdout_va;
+        gt->vm.host_stderr_va = vm->host_stderr_va;
+        gt->vm.host_region_count = vm->host_region_count;
+        memcpy(gt->vm.host_regions, vm->host_regions, sizeof(vm->host_regions));
+        for (int r = 0; r < 16; r++) { gt->vm.regs[r][0] = 0; gt->vm.regs[r][1] = ~0ULL; }
+        gt->vm.regs[CHIMERA_REG_RDI][0] = a3;
+        gt->vm.regs[CHIMERA_REG_RSP][0] = stack_top - 8ULL;
+        chimera_rt_store(&gt->vm, stack_top - 8ULL, 8, CHIMERA_CALLBACK_RET_PC, pc);
+        gt->vm.shadow_pc[0] = CHIMERA_CALLBACK_RET_PC;
+        gt->vm.shadow_sp[0] = stack_top - 8ULL;
+        gt->vm.shadow_len = 1;
+        gt->start_pc = a2;
+        gt->arg = a3;
+        pthread_mutex_unlock(&g_v3_rt_lock);
+
+        int rc = pthread_create(&gt->host_tid, NULL, chimera_guest_thread_entry, gt);
+        if (rc != 0) {
+            pthread_mutex_lock(&g_v3_rt_lock);
+            gt->active = 0;
+            pthread_mutex_unlock(&g_v3_rt_lock);
+            sysv_set_ret_u64(vm, (uint64_t)rc);
+            return 1;
+        }
+        uint64_t guest_tid = 0x1000ULL + (uint64_t)slot;
+        chimera_rt_store(vm, a0, 8, guest_tid, pc);
+        sysv_set_ret_u64(vm, 0);
+        return 1;
+    }
+    if (strcmp(sym, "pthread_join") == 0) {
+        if (a0 < 0x1000ULL || a0 >= 0x1000ULL + CHIMERA_MAX_THREADS) {
+            sysv_set_ret_u64(vm, (uint64_t)ESRCH);
+            return 1;
+        }
+        uint32_t slot = (uint32_t)(a0 - 0x1000ULL);
+        void *res = NULL;
+        int rc = pthread_join(g_guest_threads[slot].host_tid, &res);
+        if (rc == 0) {
+            if (a1 != 0) {
+                chimera_rt_store(vm, a1, 8, (uint64_t)(uintptr_t)res, pc);
+            }
+            pthread_mutex_lock(&g_v3_rt_lock);
+            g_guest_threads[slot].active = 0;
+            pthread_mutex_unlock(&g_v3_rt_lock);
+        }
+        sysv_set_ret_u64(vm, (uint64_t)rc);
+        return 1;
+    }
+    if (strcmp(sym, "pthread_mutex_init") == 0) {
+        if (a0 == 0) { sysv_set_ret_u64(vm, (uint64_t)EINVAL); return 1; }
+        pthread_mutex_t *m = chimera_get_or_init_mutex(a0);
+        sysv_set_ret_u64(vm, m ? 0ULL : (uint64_t)ENOMEM);
+        return 1;
+    }
+    if (strcmp(sym, "pthread_mutex_lock") == 0) {
+        if (a0 == 0) { sysv_set_ret_u64(vm, (uint64_t)EINVAL); return 1; }
+        pthread_mutex_t *m = chimera_get_or_init_mutex(a0);
+        sysv_set_ret_u64(vm, m ? (uint64_t)pthread_mutex_lock(m) : (uint64_t)EINVAL);
+        return 1;
+    }
+    if (strcmp(sym, "pthread_mutex_trylock") == 0) {
+        if (a0 == 0) { sysv_set_ret_u64(vm, (uint64_t)EINVAL); return 1; }
+        pthread_mutex_t *m = chimera_get_or_init_mutex(a0);
+        sysv_set_ret_u64(vm, m ? (uint64_t)pthread_mutex_trylock(m) : (uint64_t)EINVAL);
+        return 1;
+    }
+    if (strcmp(sym, "pthread_mutex_unlock") == 0) {
+        if (a0 == 0) { sysv_set_ret_u64(vm, (uint64_t)EINVAL); return 1; }
+        pthread_mutex_t *m = chimera_get_or_init_mutex(a0);
+        sysv_set_ret_u64(vm, m ? (uint64_t)pthread_mutex_unlock(m) : (uint64_t)EINVAL);
+        return 1;
+    }
+    if (strcmp(sym, "pthread_mutex_destroy") == 0) {
+        sysv_set_ret_u64(vm, a0 == 0 ? (uint64_t)EINVAL : 0ULL);
+        return 1;
+    }
+    if (strcmp(sym, "pthread_cond_init") == 0) {
+        if (a0 == 0) { sysv_set_ret_u64(vm, (uint64_t)EINVAL); return 1; }
+        pthread_cond_t *c = chimera_get_or_init_cond(a0);
+        sysv_set_ret_u64(vm, c ? 0ULL : (uint64_t)ENOMEM);
+        return 1;
+    }
+    if (strcmp(sym, "pthread_cond_wait") == 0) {
+        pthread_cond_t *c = chimera_get_or_init_cond(a0);
+        pthread_mutex_t *m = chimera_get_or_init_mutex(a1);
+        sysv_set_ret_u64(vm, (c && m) ? (uint64_t)pthread_cond_wait(c, m) : (uint64_t)EINVAL);
+        return 1;
+    }
+    if (strcmp(sym, "pthread_cond_signal") == 0) {
+        pthread_cond_t *c = chimera_get_or_init_cond(a0);
+        sysv_set_ret_u64(vm, c ? (uint64_t)pthread_cond_signal(c) : (uint64_t)EINVAL);
+        return 1;
+    }
+    if (strcmp(sym, "pthread_cond_broadcast") == 0) {
+        pthread_cond_t *c = chimera_get_or_init_cond(a0);
+        sysv_set_ret_u64(vm, c ? (uint64_t)pthread_cond_broadcast(c) : (uint64_t)EINVAL);
+        return 1;
+    }
+    if (strcmp(sym, "pthread_cond_destroy") == 0) {
+        sysv_set_ret_u64(vm, a0 == 0 ? (uint64_t)EINVAL : 0ULL);
+        return 1;
+    }
+    if (strcmp(sym, "pthread_self") == 0) {
+        sysv_set_ret_u64(vm, (uint64_t)(uintptr_t)pthread_self());
         return 1;
     }
     if (strcmp(sym, "__errno_location") == 0) {

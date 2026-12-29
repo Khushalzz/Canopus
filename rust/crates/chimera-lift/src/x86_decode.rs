@@ -354,6 +354,13 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
         return None;
     }
     let mut pos = 0usize;
+    if bytes[0] == 0xF0 {
+        return Some(DecodedInsn {
+            pc,
+            len: 1,
+            op: Op::Unknown(bytes[..1].to_vec()),
+        });
+    }
     let mut sse_prefix = 0u8;
     if matches!(bytes[pos], 0xF2 | 0x66) {
         sse_prefix = bytes[pos];

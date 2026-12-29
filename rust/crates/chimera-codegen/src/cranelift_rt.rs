@@ -585,24 +585,80 @@ void chimera_rt_xgetbv(uint32_t xcr, uint32_t *out2, uint64_t pc) {
 }
 
 uint64_t chimera_rt_atomic_rmw(ChimeraVm *vm, uint64_t addr, uint64_t src, uint64_t size, uint64_t op_id, uint64_t pc) {
+    uint8_t *ptr = chimera_map_checked(vm, addr, size, 1, pc);
+    if (size == 8 && ((uintptr_t)ptr & 7U) == 0) {
+        uint64_t *p = (uint64_t *)ptr;
+        switch (op_id) {
+            case 0: return __atomic_exchange_n(p, src, __ATOMIC_SEQ_CST);
+            case 1: return __atomic_fetch_add(p, src, __ATOMIC_SEQ_CST);
+            case 2: return __atomic_fetch_sub(p, src, __ATOMIC_SEQ_CST);
+            case 3: return __atomic_fetch_and(p, src, __ATOMIC_SEQ_CST);
+            case 4: return __atomic_fetch_or(p, src, __ATOMIC_SEQ_CST);
+            case 5: return __atomic_fetch_xor(p, src, __ATOMIC_SEQ_CST);
+            default: return __atomic_load_n(p, __ATOMIC_SEQ_CST);
+        }
+    } else if (size == 4 && ((uintptr_t)ptr & 3U) == 0) {
+        uint32_t *p = (uint32_t *)ptr;
+        uint32_t s32 = (uint32_t)src;
+        switch (op_id) {
+            case 0: return (uint64_t)__atomic_exchange_n(p, s32, __ATOMIC_SEQ_CST);
+            case 1: return (uint64_t)__atomic_fetch_add(p, s32, __ATOMIC_SEQ_CST);
+            case 2: return (uint64_t)__atomic_fetch_sub(p, s32, __ATOMIC_SEQ_CST);
+            case 3: return (uint64_t)__atomic_fetch_and(p, s32, __ATOMIC_SEQ_CST);
+            case 4: return (uint64_t)__atomic_fetch_or(p, s32, __ATOMIC_SEQ_CST);
+            case 5: return (uint64_t)__atomic_fetch_xor(p, s32, __ATOMIC_SEQ_CST);
+            default: return (uint64_t)__atomic_load_n(p, __ATOMIC_SEQ_CST);
+        }
+    } else if (size == 1) {
+        uint8_t *p = ptr;
+        uint8_t s8 = (uint8_t)src;
+        switch (op_id) {
+            case 0: return (uint64_t)__atomic_exchange_n(p, s8, __ATOMIC_SEQ_CST);
+            case 1: return (uint64_t)__atomic_fetch_add(p, s8, __ATOMIC_SEQ_CST);
+            case 2: return (uint64_t)__atomic_fetch_sub(p, s8, __ATOMIC_SEQ_CST);
+            case 3: return (uint64_t)__atomic_fetch_and(p, s8, __ATOMIC_SEQ_CST);
+            case 4: return (uint64_t)__atomic_fetch_or(p, s8, __ATOMIC_SEQ_CST);
+            case 5: return (uint64_t)__atomic_fetch_xor(p, s8, __ATOMIC_SEQ_CST);
+            default: return (uint64_t)__atomic_load_n(p, __ATOMIC_SEQ_CST);
+        }
+    }
     uint64_t old = chimera_rt_load(vm, addr, size, pc);
     uint64_t nw = old;
     switch (op_id) {
-        case 0: nw = src; break;         /* xchg */
-        case 1: nw = old + src; break;   /* add */
-        case 2: nw = old - src; break;   /* sub */
-        case 3: nw = old & src; break;   /* and */
-        case 4: nw = old | src; break;   /* or */
-        case 5: nw = old ^ src; break;   /* xor */
+        case 0: nw = src; break;
+        case 1: nw = old + src; break;
+        case 2: nw = old - src; break;
+        case 3: nw = old & src; break;
+        case 4: nw = old | src; break;
+        case 5: nw = old ^ src; break;
     }
     chimera_rt_store(vm, addr, size, nw, pc);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return old;
 }
 
 uint64_t chimera_rt_cmpxchg(ChimeraVm *vm, uint64_t addr, uint64_t expected, uint64_t desired, uint64_t size, uint64_t pc, uint64_t *exch_out) {
+    uint8_t *ptr = chimera_map_checked(vm, addr, size, 1, pc);
+    if (size == 8 && ((uintptr_t)ptr & 7U) == 0) {
+        uint64_t exp = expected;
+        int ok = __atomic_compare_exchange_n((uint64_t *)ptr, &exp, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        *exch_out = ok ? 1ULL : 0ULL;
+        return exp;
+    } else if (size == 4 && ((uintptr_t)ptr & 3U) == 0) {
+        uint32_t exp = (uint32_t)expected;
+        int ok = __atomic_compare_exchange_n((uint32_t *)ptr, &exp, (uint32_t)desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        *exch_out = ok ? 1ULL : 0ULL;
+        return (uint64_t)exp;
+    } else if (size == 1) {
+        uint8_t exp = (uint8_t)expected;
+        int ok = __atomic_compare_exchange_n(ptr, &exp, (uint8_t)desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        *exch_out = ok ? 1ULL : 0ULL;
+        return (uint64_t)exp;
+    }
     uint64_t cur = chimera_rt_load(vm, addr, size, pc);
     if (cur == expected) {
         chimera_rt_store(vm, addr, size, desired, pc);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         *exch_out = 1;
     } else {
         *exch_out = 0;

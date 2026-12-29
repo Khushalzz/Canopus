@@ -99,6 +99,7 @@ static void ensure_stdio_table(void) {
         g_files[0] = stdin;
         g_files[1] = stdout;
         g_files[2] = stderr;
+        setvbuf(stdout, NULL, _IONBF, 0);
         g_errno_slot = 0;
         memset(&g_tm_slot, 0, sizeof(g_tm_slot));
         memset(g_asctime_buf, 0, sizeof(g_asctime_buf));
@@ -192,6 +193,12 @@ static inline void sysv_set_ret_f64(ChimeraVm *vm, double val) {
 
 static FILE *resolve_file_handle(uint64_t handle, uint32_t *idx_out) {
     ensure_stdio_table();
+    for (uint32_t i = 0; i < 3U; i++) {
+        if (handle == (uint64_t)(uintptr_t)&g_stdio_slots[i]) {
+            if (idx_out) *idx_out = i;
+            return g_files[i];
+        }
+    }
     if (handle < CHIMERA_FILE_HANDLE_BASE) {
         return NULL;
     }
@@ -804,6 +811,47 @@ static int dispatch_libc_or_libm(
     if (strcmp(sym, "putchar") == 0) {
         ensure_stdio_table();
         int r = fputc((int)(unsigned char)a0, g_files[1]);
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)r);
+        return 1;
+    }
+    if (strcmp(sym, "putc") == 0 || strcmp(sym, "fputc") == 0 || strcmp(sym, "_IO_putc") == 0) {
+        FILE *fp = resolve_file_handle(a1, NULL);
+        if (!fp) { g_errno_slot = EBADF; sysv_set_ret_u64(vm, (uint64_t)(int64_t)EOF); return 1; }
+        int r = fputc((int)(unsigned char)a0, fp);
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)r);
+        return 1;
+    }
+    if (strcmp(sym, "fputs") == 0) {
+        FILE *fp = resolve_file_handle(a1, NULL);
+        if (!fp) { g_errno_slot = EBADF; sysv_set_ret_u64(vm, (uint64_t)(int64_t)EOF); return 1; }
+        size_t len = guest_strlen(vm, a0, CHIMERA_MAX_CSTR_LEN, pc);
+        if (len > 0) {
+            uint8_t *src = chimera_rt_host_ptr(vm, a0, len, 0, pc);
+            if (fwrite(src, 1, len, fp) != len) {
+                sysv_set_ret_u64(vm, (uint64_t)(int64_t)EOF);
+                return 1;
+            }
+        }
+        sysv_set_ret_u64(vm, 0);
+        return 1;
+    }
+    if (strcmp(sym, "getchar") == 0) {
+        ensure_stdio_table();
+        int r = fgetc(g_files[0]);
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)r);
+        return 1;
+    }
+    if (strcmp(sym, "getc") == 0 || strcmp(sym, "fgetc") == 0 || strcmp(sym, "_IO_getc") == 0) {
+        FILE *fp = resolve_file_handle(a0, NULL);
+        if (!fp) { g_errno_slot = EBADF; sysv_set_ret_u64(vm, (uint64_t)(int64_t)EOF); return 1; }
+        int r = fgetc(fp);
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)r);
+        return 1;
+    }
+    if (strcmp(sym, "ungetc") == 0) {
+        FILE *fp = resolve_file_handle(a1, NULL);
+        if (!fp) { g_errno_slot = EBADF; sysv_set_ret_u64(vm, (uint64_t)(int64_t)EOF); return 1; }
+        int r = ungetc((int)a0, fp);
         sysv_set_ret_u64(vm, (uint64_t)(int64_t)r);
         return 1;
     }

@@ -778,6 +778,243 @@ void chimera_rt_vshuffle(uint8_t *dst, const uint8_t *lhs, const uint8_t *rhs, u
                 memcpy(dst + half * 16, src, 16);
             }
         }
+    } else if (kind == 5) { /* packuswb: i16 -> sat u8 */
+        for (uint32_t l128 = 0; l128 < nbytes; l128 += 16) {
+            for (int i = 0; i < 8; i++) {
+                int16_t a, b;
+                memcpy(&a, lhs + l128 + i * 2, 2);
+                memcpy(&b, rhs + l128 + i * 2, 2);
+                dst[l128 + i] = a < 0 ? 0 : (a > 255 ? 255 : (uint8_t)a);
+                dst[l128 + 8 + i] = b < 0 ? 0 : (b > 255 ? 255 : (uint8_t)b);
+            }
+        }
+    } else if (kind == 6) { /* packsswb: i16 -> sat i8 */
+        for (uint32_t l128 = 0; l128 < nbytes; l128 += 16) {
+            for (int i = 0; i < 8; i++) {
+                int16_t a, b;
+                memcpy(&a, lhs + l128 + i * 2, 2);
+                memcpy(&b, rhs + l128 + i * 2, 2);
+                int8_t sa = a < -128 ? -128 : (a > 127 ? 127 : (int8_t)a);
+                int8_t sb = b < -128 ? -128 : (b > 127 ? 127 : (int8_t)b);
+                dst[l128 + i] = (uint8_t)sa;
+                dst[l128 + 8 + i] = (uint8_t)sb;
+            }
+        }
+    } else if (kind == 7) { /* packssdw: i32 -> sat i16 */
+        for (uint32_t l128 = 0; l128 < nbytes; l128 += 16) {
+            for (int i = 0; i < 4; i++) {
+                int32_t a, b;
+                memcpy(&a, lhs + l128 + i * 4, 4);
+                memcpy(&b, rhs + l128 + i * 4, 4);
+                int16_t sa = a < -32768 ? -32768 : (a > 32767 ? 32767 : (int16_t)a);
+                int16_t sb = b < -32768 ? -32768 : (b > 32767 ? 32767 : (int16_t)b);
+                memcpy(dst + l128 + i * 2, &sa, 2);
+                memcpy(dst + l128 + 8 + i * 2, &sb, 2);
+            }
+        }
+    } else if (kind == 8) { /* packusdw: i32 -> sat u16 */
+        for (uint32_t l128 = 0; l128 < nbytes; l128 += 16) {
+            for (int i = 0; i < 4; i++) {
+                int32_t a, b;
+                memcpy(&a, lhs + l128 + i * 4, 4);
+                memcpy(&b, rhs + l128 + i * 4, 4);
+                uint16_t sa = a < 0 ? 0 : (a > 65535 ? 65535 : (uint16_t)a);
+                uint16_t sb = b < 0 ? 0 : (b > 65535 ? 65535 : (uint16_t)b);
+                memcpy(dst + l128 + i * 2, &sa, 2);
+                memcpy(dst + l128 + 8 + i * 2, &sb, 2);
+            }
+        }
+    } else if (kind >= 9 && kind <= 16) { /* punpck{l,h}{bw,wd,dq,qdq} */
+        uint32_t esz = 1U << ((kind - 9U) & 3U);
+        uint32_t base_off = (kind >= 13) ? 8U : 0U;
+        uint32_t pairs = 8U / esz;
+        for (uint32_t l128 = 0; l128 < nbytes; l128 += 16) {
+            for (uint32_t i = 0; i < pairs; i++) {
+                memcpy(dst + l128 + (2U * i) * esz, lhs + l128 + base_off + i * esz, esz);
+                memcpy(dst + l128 + (2U * i + 1U) * esz, rhs + l128 + base_off + i * esz, esz);
+            }
+        }
+    } else if (kind == 17) { /* shufps */
+        for (uint32_t l128 = 0; l128 < nbytes; l128 += 16) {
+            memcpy(dst + l128 + 0,  lhs + l128 + ((imm8 >> 0) & 3U) * 4, 4);
+            memcpy(dst + l128 + 4,  lhs + l128 + ((imm8 >> 2) & 3U) * 4, 4);
+            memcpy(dst + l128 + 8,  rhs + l128 + ((imm8 >> 4) & 3U) * 4, 4);
+            memcpy(dst + l128 + 12, rhs + l128 + ((imm8 >> 6) & 3U) * 4, 4);
+        }
+    } else if (kind == 18) { /* shufpd */
+        for (uint32_t l128 = 0; l128 < nbytes; l128 += 16) {
+            uint32_t sh = (l128 == 0) ? 0U : 2U;
+            memcpy(dst + l128 + 0, lhs + l128 + ((imm8 >> sh) & 1U) * 8, 8);
+            memcpy(dst + l128 + 8, rhs + l128 + ((imm8 >> (sh + 1U)) & 1U) * 8, 8);
+        }
+    } else if (kind == 19) { /* pshuflw */
+        for (uint32_t l128 = 0; l128 < nbytes; l128 += 16) {
+            for (uint32_t i = 0; i < 4; i++)
+                memcpy(dst + l128 + i * 2, lhs + l128 + ((imm8 >> (i * 2)) & 3U) * 2, 2);
+            memcpy(dst + l128 + 8, lhs + l128 + 8, 8);
+        }
+    } else if (kind == 20) { /* pshufhw */
+        for (uint32_t l128 = 0; l128 < nbytes; l128 += 16) {
+            memcpy(dst + l128, lhs + l128, 8);
+            for (uint32_t i = 0; i < 4; i++)
+                memcpy(dst + l128 + 8 + i * 2, lhs + l128 + 8 + ((imm8 >> (i * 2)) & 3U) * 2, 2);
+        }
+    } else if (kind == 21) { /* palignr */
+        for (uint32_t l128 = 0; l128 < nbytes; l128 += 16) {
+            uint8_t cat[32];
+            memcpy(cat, rhs + l128, 16);
+            memcpy(cat + 16, lhs + l128, 16);
+            for (uint32_t i = 0; i < 16; i++) {
+                uint32_t idx = i + imm8;
+                dst[l128 + i] = idx < 32 ? cat[idx] : 0;
+            }
+        }
+    } else if (kind == 22) { /* movlhps */
+        memcpy(dst, lhs, 8);
+        memcpy(dst + 8, rhs, 8);
+    } else if (kind == 23) { /* movhlps */
+        memcpy(dst, rhs + 8, 8);
+        memcpy(dst + 8, lhs + 8, 8);
+    } else if (kind == 24) { /* movddup */
+        for (uint32_t l128 = 0; l128 < nbytes; l128 += 16) {
+            memcpy(dst + l128, lhs + l128, 8);
+            memcpy(dst + l128 + 8, lhs + l128, 8);
+        }
+    } else if (kind == 25) { /* movsldup */
+        for (uint32_t l128 = 0; l128 < nbytes; l128 += 16) {
+            memcpy(dst + l128 + 0, lhs + l128 + 0, 4);
+            memcpy(dst + l128 + 4, lhs + l128 + 0, 4);
+            memcpy(dst + l128 + 8, lhs + l128 + 8, 4);
+            memcpy(dst + l128 + 12, lhs + l128 + 8, 4);
+        }
+    } else if (kind == 26) { /* movshdup */
+        for (uint32_t l128 = 0; l128 < nbytes; l128 += 16) {
+            memcpy(dst + l128 + 0, lhs + l128 + 4, 4);
+            memcpy(dst + l128 + 4, lhs + l128 + 4, 4);
+            memcpy(dst + l128 + 8, lhs + l128 + 12, 4);
+            memcpy(dst + l128 + 12, lhs + l128 + 12, 4);
+        }
+    } else if (kind == 27) { /* psrldq */
+        uint32_t sh = imm8 > 16 ? 16 : imm8;
+        for (uint32_t l128 = 0; l128 < nbytes; l128 += 16)
+            for (uint32_t i = 0; i + sh < 16; i++) dst[l128 + i] = lhs[l128 + i + sh];
+    } else if (kind == 28) { /* pslldq */
+        uint32_t sh = imm8 > 16 ? 16 : imm8;
+        for (uint32_t l128 = 0; l128 < nbytes; l128 += 16)
+            for (uint32_t i = sh; i < 16; i++) dst[l128 + i] = lhs[l128 + i - sh];
+    } else if (kind == 29) { /* pmuludq */
+        for (uint32_t off = 0; off < nbytes; off += 8) {
+            uint32_t a, b; memcpy(&a, lhs + off, 4); memcpy(&b, rhs + off, 4);
+            uint64_t r = (uint64_t)a * (uint64_t)b;
+            memcpy(dst + off, &r, 8);
+        }
+    } else if (kind == 30) { /* pmuldq */
+        for (uint32_t off = 0; off < nbytes; off += 8) {
+            int32_t a, b; memcpy(&a, lhs + off, 4); memcpy(&b, rhs + off, 4);
+            int64_t r = (int64_t)a * (int64_t)b;
+            memcpy(dst + off, &r, 8);
+        }
+    } else if (kind == 31) { /* pmulhw */
+        for (uint32_t off = 0; off < nbytes; off += 2) {
+            int16_t a, b; memcpy(&a, lhs + off, 2); memcpy(&b, rhs + off, 2);
+            int16_t r = (int16_t)(((int32_t)a * (int32_t)b) >> 16);
+            memcpy(dst + off, &r, 2);
+        }
+    } else if (kind == 32) { /* pmulhuw */
+        for (uint32_t off = 0; off < nbytes; off += 2) {
+            uint16_t a, b; memcpy(&a, lhs + off, 2); memcpy(&b, rhs + off, 2);
+            uint16_t r = (uint16_t)(((uint32_t)a * (uint32_t)b) >> 16);
+            memcpy(dst + off, &r, 2);
+        }
+    } else if (kind == 33) { /* pmaddwd */
+        for (uint32_t off = 0; off < nbytes; off += 4) {
+            int16_t a0, a1, b0, b1;
+            memcpy(&a0, lhs + off, 2); memcpy(&a1, lhs + off + 2, 2);
+            memcpy(&b0, rhs + off, 2); memcpy(&b1, rhs + off + 2, 2);
+            int32_t r = (int32_t)a0 * (int32_t)b0 + (int32_t)a1 * (int32_t)b1;
+            memcpy(dst + off, &r, 4);
+        }
+    } else if (kind == 34) { /* cvtdq2pd */
+        uint32_t cnt = (width == 256) ? 4U : 2U;
+        for (uint32_t i = 0; i < cnt; i++) {
+            int32_t a; memcpy(&a, lhs + i * 4, 4);
+            double d = (double)a; memcpy(dst + i * 8, &d, 8);
+        }
+    } else if (kind == 35) { /* cvtdq2ps */
+        for (uint32_t i = 0; i < nbytes / 4; i++) {
+            int32_t a; memcpy(&a, lhs + i * 4, 4);
+            float f = (float)a; memcpy(dst + i * 4, &f, 4);
+        }
+    } else if (kind == 36 || kind == 37) { /* cvtpd2dq / cvttpd2dq */
+        uint32_t cnt = (width == 256) ? 4U : 2U;
+        for (uint32_t i = 0; i < cnt; i++) {
+            double d; memcpy(&d, lhs + i * 8, 8);
+            int32_t r = (kind == 36) ? (int32_t)lrint(d) : (int32_t)d;
+            memcpy(dst + i * 4, &r, 4);
+        }
+    } else if (kind == 38 || kind == 39) { /* cvtps2dq / cvttps2dq */
+        for (uint32_t i = 0; i < nbytes / 4; i++) {
+            float f; memcpy(&f, lhs + i * 4, 4);
+            int32_t r = (kind == 38) ? (int32_t)lrintf(f) : (int32_t)f;
+            memcpy(dst + i * 4, &r, 4);
+        }
+    } else if (kind == 40) { /* cvtps2pd */
+        uint32_t cnt = (width == 256) ? 4U : 2U;
+        for (uint32_t i = 0; i < cnt; i++) {
+            float f; memcpy(&f, lhs + i * 4, 4);
+            double d = (double)f; memcpy(dst + i * 8, &d, 8);
+        }
+    } else if (kind == 41) { /* cvtpd2ps */
+        uint32_t cnt = (width == 256) ? 4U : 2U;
+        for (uint32_t i = 0; i < cnt; i++) {
+            double d; memcpy(&d, lhs + i * 8, 8);
+            float f = (float)d; memcpy(dst + i * 4, &f, 4);
+        }
+    } else if (kind == 42 || kind == 44) { /* haddpd / hsubpd */
+        for (uint32_t l128 = 0; l128 < nbytes; l128 += 16) {
+            double a0, a1, b0, b1;
+            memcpy(&a0, lhs + l128, 8); memcpy(&a1, lhs + l128 + 8, 8);
+            memcpy(&b0, rhs + l128, 8); memcpy(&b1, rhs + l128 + 8, 8);
+            double r0 = (kind == 42) ? (a0 + a1) : (a0 - a1);
+            double r1 = (kind == 42) ? (b0 + b1) : (b0 - b1);
+            memcpy(dst + l128, &r0, 8); memcpy(dst + l128 + 8, &r1, 8);
+        }
+    } else if (kind == 43 || kind == 45) { /* haddps / hsubps */
+        for (uint32_t l128 = 0; l128 < nbytes; l128 += 16) {
+            float a[4], b[4], r[4];
+            memcpy(a, lhs + l128, 16); memcpy(b, rhs + l128, 16);
+            r[0] = (kind == 43) ? (a[0] + a[1]) : (a[0] - a[1]);
+            r[1] = (kind == 43) ? (a[2] + a[3]) : (a[2] - a[3]);
+            r[2] = (kind == 43) ? (b[0] + b[1]) : (b[0] - b[1]);
+            r[3] = (kind == 43) ? (b[2] + b[3]) : (b[2] - b[3]);
+            memcpy(dst + l128, r, 16);
+        }
+    } else if (kind >= 46 && kind <= 53) { /* saturated packed add/sub */
+        if (kind == 46 || kind == 50) { /* i8 */
+            for (uint32_t i = 0; i < nbytes; i++) {
+                int v = (kind == 46) ? ((int)(int8_t)lhs[i] + (int)(int8_t)rhs[i]) : ((int)(int8_t)lhs[i] - (int)(int8_t)rhs[i]);
+                dst[i] = (uint8_t)(int8_t)(v < -128 ? -128 : (v > 127 ? 127 : v));
+            }
+        } else if (kind == 48 || kind == 52) { /* u8 */
+            for (uint32_t i = 0; i < nbytes; i++) {
+                int v = (kind == 48) ? ((int)lhs[i] + (int)rhs[i]) : ((int)lhs[i] - (int)rhs[i]);
+                dst[i] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+            }
+        } else if (kind == 47 || kind == 51) { /* i16 */
+            for (uint32_t off = 0; off < nbytes; off += 2) {
+                int16_t a, b; memcpy(&a, lhs + off, 2); memcpy(&b, rhs + off, 2);
+                int32_t v = (kind == 47) ? ((int32_t)a + (int32_t)b) : ((int32_t)a - (int32_t)b);
+                int16_t r = (int16_t)(v < -32768 ? -32768 : (v > 32767 ? 32767 : v));
+                memcpy(dst + off, &r, 2);
+            }
+        } else { /* u16 */
+            for (uint32_t off = 0; off < nbytes; off += 2) {
+                uint16_t a, b; memcpy(&a, lhs + off, 2); memcpy(&b, rhs + off, 2);
+                int32_t v = (kind == 49) ? ((int32_t)a + (int32_t)b) : ((int32_t)a - (int32_t)b);
+                uint16_t r = (uint16_t)(v < 0 ? 0 : (v > 65535 ? 65535 : v));
+                memcpy(dst + off, &r, 2);
+            }
+        }
     }
 }
 

@@ -1,7 +1,11 @@
 {
   "schema": "canopus-supernova-progress-ledger-1.0",
   "updated_at": "2026-12-29",
-  "protected_refs_untouched": ["main", "develop/v2.8-eclipse", "release tags"],
+  "protected_refs_untouched": [
+    "main",
+    "develop/v2.8-eclipse",
+    "release tags"
+  ],
   "milestones": [
     {
       "id": "M0-GEN4-P6",
@@ -33,5 +37,22 @@
       "status": "completed",
       "summary": "Added Win32Metadata-aligned COM vtable & Win64->AAPCS64/RV64 ABI bridge generator (gen_com_vtables.py -> com_vtable.rs) and SPECTRA runtime Vulkan 1.1/1.3 (DXVK Native 1.10.3 / DXVK 2.x / VKD3D-Proton) & FAudio capability router."
     }
-  ]
+  ],
+  "milestone_2": {
+    "status": "completed",
+    "base_commit": "634b912",
+    "branches": [
+      "supernova/m2-aegis-runtime",
+      "supernova/m2-prometheus-active",
+      "supernova/m2-atlas-dynelf",
+      "supernova/integration"
+    ],
+    "highlights": [
+      "AEGIS wired into Cranelift native runtime: per-4 KiB page prot (mmap/mprotect/munmap), futex wait/wake, Linux clone/pthreads with isolated per-thread fs_base TLS, and GNU ld -lm/-lpthread link-order fix",
+      "PROMETHEUS pcode_lower activated as real fallback in iced_lower backed by pinned Ghidra 11.0.3 SLEIGH rule table (MOVBE/BEXTR/BZHI), IntLess borrow flag bug fixed, SoftFloat extF80 reference vectors added, native 80-bit x87 verified bit-exact on AArch64 and RV64GC",
+      "ATLAS dynamic ELF loader extended with PT_TLS Variant-II layout, R_X86_64_TPOFF64/DTPMOD64/DTPOFF64 relocations, and initial_fs_base wiring; recursive 2-level DT_NEEDED DSO + TLS + .init_array + indirect callback verified bit-exact on AArch64 and RV64GC",
+      "Six-direction cross-ISA matrix (x86_64 <-> aarch64 <-> riscv64) 6/6 verified"
+    ],
+    "receipt": "docs/supernova/M2_VERIFICATION_RECEIPT.json"
+  }
 }

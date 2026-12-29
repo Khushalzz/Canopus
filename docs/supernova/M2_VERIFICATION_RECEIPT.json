@@ -1,0 +1,182 @@
+{
+  "milestone": "Operation Supernova \u2014 Milestone 2",
+  "base_commit": "634b912",
+  "verification_distinction": {
+    "module_and_unit_tests": {
+      "rust_workspace_passed": 127,
+      "rust_workspace_filtered_external_fixture": 1,
+      "rust_clippy_warnings": 0,
+      "python_pytest_passed": 522,
+      "python_pytest_subtests_passed": 402,
+      "z3_sentinel_cases_passed": "5/5"
+    },
+    "end_to_end_native_execution": {
+      "workloads": [
+        {
+          "workload": "aegis_pthread_clone_tls_futex",
+          "input_x86_64_sha256": "1e9a451b9043d52c2811725f4f08b9e2fb6ced66778709112a2760d9ce1779b0",
+          "native_aarch64_sha256": "ce76b2f8353fd77f80a1167fb6944ccc9350aaf4d2943c7010fb2946d5a53ce4",
+          "native_riscv64_sha256": "91e245be591e83c5ae42a6d2493ce4742a7f47a1b0e33149162f1613ae059368",
+          "oracle_x86_64": {
+            "exit_code": 0,
+            "stdout": "AEGIS_E2E main_tls=0x00000000cafe0000 w0_tls=0x00000000cafe0001 w1_tls=0x00000000cafe0002 sum=2000 alloc_ok=1 distinct_tids=1",
+            "stderr": ""
+          },
+          "native_aarch64_qemu": {
+            "exit_code": 0,
+            "stdout": "AEGIS_E2E main_tls=0x00000000cafe0000 w0_tls=0x00000000cafe0001 w1_tls=0x00000000cafe0002 sum=2000 alloc_ok=1 distinct_tids=1",
+            "stderr": ""
+          },
+          "native_riscv64_qemu": {
+            "exit_code": 0,
+            "stdout": "AEGIS_E2E main_tls=0x00000000cafe0000 w0_tls=0x00000000cafe0001 w1_tls=0x00000000cafe0002 sum=2000 alloc_ok=1 distinct_tids=1",
+            "stderr": ""
+          },
+          "bit_exact_match": true
+        },
+        {
+          "workload": "aegis_mprotect_ro_page_rejection",
+          "input_x86_64_sha256": "079e3706654a0b21586fc82550cc96336d67d89490fe087a4723697456cd59f7",
+          "native_aarch64_sha256": "5310d1d9e8189faa9ce0eb5ebc4172f3edc8bda07f881bd483a8d1a4d905c805",
+          "native_riscv64_sha256": "aa68950b9d82bb25d7f79a745d745736d7f280e6f197fe9f904b2d3fc8712117",
+          "oracle_x86_64": {
+            "exit_code": -11,
+            "stdout": "",
+            "stderr": ""
+          },
+          "native_aarch64_qemu": {
+            "exit_code": 125,
+            "stdout": "",
+            "stderr": "CHIMERA: guest fault at 0x401051: write to read-only guest page"
+          },
+          "native_riscv64_qemu": {
+            "exit_code": 125,
+            "stdout": "",
+            "stderr": "CHIMERA: guest fault at 0x401051: write to read-only guest page"
+          },
+          "bit_exact_match": true
+        },
+        {
+          "workload": "prometheus_active_pcode_movbe_bextr_bzhi",
+          "input_x86_64_sha256": "bd2d4938a30911d63ddb30e273355e60b041136330f3832189b9ed6559241f2a",
+          "native_aarch64_sha256": "7307933644568679ff32aa664d5cc61f0b74627ea390ef9dd8490a0c8ee2082e",
+          "native_riscv64_sha256": "9c6f40b27dfa738bbf48ae88a11bc17a607558cd25341e252d9fa92c8c65b0f2",
+          "oracle_x86_64": {
+            "exit_code": 0,
+            "stdout": "PROMETHEUS_PCODE movbe64=0xefcdab8967452301 roundtrip=0x0123456789abcdef movbe32=0x0000000044332211 bextr=0x0000000000006543 bzhi20=0x0000000000043210 bzhi70=0xfedcba9876543210 flags=0x0000000000000001",
+            "stderr": ""
+          },
+          "native_aarch64_qemu": {
+            "exit_code": 0,
+            "stdout": "PROMETHEUS_PCODE movbe64=0xefcdab8967452301 roundtrip=0x0123456789abcdef movbe32=0x0000000044332211 bextr=0x0000000000006543 bzhi20=0x0000000000043210 bzhi70=0xfedcba9876543210 flags=0x0000000000000001",
+            "stderr": ""
+          },
+          "native_riscv64_qemu": {
+            "exit_code": 0,
+            "stdout": "PROMETHEUS_PCODE movbe64=0xefcdab8967452301 roundtrip=0x0123456789abcdef movbe32=0x0000000044332211 bextr=0x0000000000006543 bzhi20=0x0000000000043210 bzhi70=0xfedcba9876543210 flags=0x0000000000000001",
+            "stderr": ""
+          },
+          "bit_exact_match": true
+        },
+        {
+          "workload": "prometheus_native_x87_extf80",
+          "input_x86_64_sha256": "7e1805a5cc60c13eb3b0736f0de13920d8ead91dad40e297ece7368e2bd48329",
+          "native_aarch64_sha256": "1cbbba05919175650be5b1cb149589aec3943dcdbdbc36d4bf7733f1f7d7f1dc",
+          "native_riscv64_sha256": "e93bde60c0987c23e22bd9359abc5d32229bc237e82812193e34ec167a54b11f",
+          "oracle_x86_64": {
+            "exit_code": 0,
+            "stdout": "PROMETHEUS_X87 third=3ffdaaaaaaaaaaaaaaab sqrt2=3fffb504f333f9de6484 chain=40018000000000000000",
+            "stderr": ""
+          },
+          "native_aarch64_qemu": {
+            "exit_code": 0,
+            "stdout": "PROMETHEUS_X87 third=3ffdaaaaaaaaaaaaaaab sqrt2=3fffb504f333f9de6484 chain=40018000000000000000",
+            "stderr": ""
+          },
+          "native_riscv64_qemu": {
+            "exit_code": 0,
+            "stdout": "PROMETHEUS_X87 third=3ffdaaaaaaaaaaaaaaab sqrt2=3fffb504f333f9de6484 chain=40018000000000000000",
+            "stderr": ""
+          },
+          "bit_exact_match": true
+        },
+        {
+          "workload": "atlas_recursive_dynelf_dso_tls_ctor_indirect",
+          "input_x86_64_sha256": "7f79eddfd153b707c9db96bfc3b43ac9447f26c1411a1eac69c83330d5785eb5",
+          "native_aarch64_sha256": "85b3be164e57983d3754a99048b7a9f2107ad0d115b32d94c119f29a2a68e07e",
+          "native_riscv64_sha256": "bff4076fcd364646622f5a5087b8f3fc52d677b9c59c016c6b408a540f2d3547",
+          "oracle_x86_64": {
+            "exit_code": 0,
+            "stdout": "ATLAS_DYN_E2E order=0x000000000000000c base_tls=0x0000000000002111 dso_tls=0x0000000000001244 app_tls=0x0000000000007055 dispatched=0x000000005150f4b8",
+            "stderr": ""
+          },
+          "native_aarch64_qemu": {
+            "exit_code": 0,
+            "stdout": "ATLAS_DYN_E2E order=0x000000000000000c base_tls=0x0000000000002111 dso_tls=0x0000000000001244 app_tls=0x0000000000007055 dispatched=0x000000005150f4b8",
+            "stderr": ""
+          },
+          "native_riscv64_qemu": {
+            "exit_code": 0,
+            "stdout": "ATLAS_DYN_E2E order=0x000000000000000c base_tls=0x0000000000002111 dso_tls=0x0000000000001244 app_tls=0x0000000000007055 dispatched=0x000000005150f4b8",
+            "stderr": ""
+          },
+          "bit_exact_match": true
+        }
+      ],
+      "six_direction_cross_isa": [
+        {
+          "direction": "x86_64 -> aarch64",
+          "compile_ok": true,
+          "oracle_exit": 24,
+          "native_exit": 24,
+          "match": true,
+          "output_sha256": "213768a4decbae53ddfed447d0b4abcb753fd3d79a6d750d4bf444485bd815b8"
+        },
+        {
+          "direction": "x86_64 -> riscv64",
+          "compile_ok": true,
+          "oracle_exit": 24,
+          "native_exit": 24,
+          "match": true,
+          "output_sha256": "090ffebe32830f1d08854f8a3f89316929e4640aa426c2de2829acb9b7133489"
+        },
+        {
+          "direction": "aarch64 -> x86_64",
+          "compile_ok": true,
+          "oracle_exit": 24,
+          "native_exit": 24,
+          "match": true,
+          "output_sha256": "fd660f79df69a7d142e09dc19092609f6a714f44d5bdacc7e044c8c3eb6e4d2e"
+        },
+        {
+          "direction": "aarch64 -> riscv64",
+          "compile_ok": true,
+          "oracle_exit": 24,
+          "native_exit": 24,
+          "match": true,
+          "output_sha256": "7d68efd9c813671caffbb7c6b50678d5e562517ca1e05266313135433534951b"
+        },
+        {
+          "direction": "riscv64 -> x86_64",
+          "compile_ok": true,
+          "oracle_exit": 24,
+          "native_exit": 24,
+          "match": true,
+          "output_sha256": "21cf3e9892320acafe33cfd9cd6ae27554a0b2ac7e2b06592099b71967994278"
+        },
+        {
+          "direction": "riscv64 -> aarch64",
+          "compile_ok": true,
+          "oracle_exit": 24,
+          "native_exit": 24,
+          "match": true,
+          "output_sha256": "b860f279875f7f00580473d0abf6f9199283801333021fd070cea4041cdeaf28"
+        }
+      ],
+      "dso_hashes": {
+        "libguest_m2_base.so": "1a9d55c6a7ec52013a8cd2c44520d0a9203b427ad456c4b47b625ad17c35e045",
+        "libguest_m2.so": "b3b42f279f4c60a0fec0e11497825d5e393a095ac9757b870f82e30ca97036ed"
+      }
+    }
+  }
+}

@@ -48,7 +48,7 @@ From the original execution engine to a universal native binary compiler.
 
 <h3>Generation I — Foundations</h3>
 <table width="100%">
-<thead><tr><th align="left">Release</th><th align="left">Engineering milestone</th></tr></thead>
+<thead><tr><th align="left">Release</th><th align="left">Engineering milestone<br><img src="docs/assets/roadmap/milestone-width.svg" width="548" height="1" alt=""></th></tr></thead>
 <tbody>
 <tr><td width="240" valign="middle"><img src="docs/assets/roadmap/genesis.svg" width="240" alt="v1.0 — Genesis"></td><td valign="middle">Universal execution interface<br><sub>Historical</sub></td></tr>
 <tr><td width="240" valign="middle"><img src="docs/assets/roadmap/odyssey.svg" width="240" alt="v1.5 — Odyssey"></td><td valign="middle">Cross-platform backend integration<br><sub>Historical</sub></td></tr>
@@ -58,7 +58,7 @@ From the original execution engine to a universal native binary compiler.
 </table>
 <h3>Generation II — Native Recompilation</h3>
 <table width="100%">
-<thead><tr><th align="left">Release</th><th align="left">Engineering milestone</th></tr></thead>
+<thead><tr><th align="left">Release</th><th align="left">Engineering milestone<br><img src="docs/assets/roadmap/milestone-width.svg" width="548" height="1" alt=""></th></tr></thead>
 <tbody>
 <tr><td width="240" valign="middle"><img src="docs/assets/roadmap/prometheus.svg" width="240" alt="v2.0 — Prometheus"></td><td valign="middle">First native binary recompilation on Android<br><sub>Demonstrated</sub></td></tr>
 <tr><td width="240" valign="middle"><img src="docs/assets/roadmap/ignition.svg" width="240" alt="v2.1 — Ignition"></td><td valign="middle">Lua, floating-point and Linux compatibility<br><sub>Demonstrated subset</sub></td></tr>
@@ -72,7 +72,7 @@ From the original execution engine to a universal native binary compiler.
 </table>
 <h3>Generation III — Architectural Mastery</h3>
 <table width="100%">
-<thead><tr><th align="left">Release</th><th align="left">Engineering milestone</th></tr></thead>
+<thead><tr><th align="left">Release</th><th align="left">Engineering milestone<br><img src="docs/assets/roadmap/milestone-width.svg" width="548" height="1" alt=""></th></tr></thead>
 <tbody>
 <tr><td width="240" valign="middle"><img src="docs/assets/roadmap/singularity.svg" width="240" alt="v3.0 — Singularity"></td><td valign="middle">Mature x86-32/64 → ARM64<br><sub>Planned</sub></td></tr>
 <tr><td width="240" valign="middle"><img src="docs/assets/roadmap/parallax.svg" width="240" alt="v3.1 — Parallax"></td><td valign="middle">ARM64 lifting infrastructure<br><sub>Planned</sub></td></tr>
@@ -85,7 +85,7 @@ From the original execution engine to a universal native binary compiler.
 </table>
 <h3>Generation IV — Architectural Expansion</h3>
 <table width="100%">
-<thead><tr><th align="left">Release</th><th align="left">Engineering milestone</th></tr></thead>
+<thead><tr><th align="left">Release</th><th align="left">Engineering milestone<br><img src="docs/assets/roadmap/milestone-width.svg" width="548" height="1" alt=""></th></tr></thead>
 <tbody>
 <tr><td width="240" valign="middle"><img src="docs/assets/roadmap/horizon.svg" width="240" alt="v4.0 — Horizon"></td><td valign="middle">x86 → RISC-V native recompilation<br><sub>Planned</sub></td></tr>
 <tr><td width="240" valign="middle"><img src="docs/assets/roadmap/frontier.svg" width="240" alt="v4.1 — Frontier"></td><td valign="middle">RISC-V runtime compatibility<br><sub>Planned</sub></td></tr>

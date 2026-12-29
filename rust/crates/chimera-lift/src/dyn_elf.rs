@@ -1966,6 +1966,7 @@ pub fn resolve_dyn_closure(
         segments: merged_segments,
         imports: Vec::new(),
         stub_map: stub_map.clone(),
+        phdr: None,
     };
     let plt_stub_map = resolve_plt_stub_map(&image);
 

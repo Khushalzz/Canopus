@@ -465,6 +465,7 @@ fn plt_thunk_recognizer_handles_standard_bnd_and_endbr64() {
         ],
         imports: Vec::new(),
         stub_map,
+        phdr: None,
     };
 
     let map = resolve_plt_stub_map(&img);

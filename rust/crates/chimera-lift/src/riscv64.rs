@@ -7,7 +7,7 @@
 use crate::guest_common::Gb;
 use crate::lifter::{IndirectDispatchTable, LiftConfig, LiftError, LiftResult};
 use crate::loader::LoadedImage;
-use chimera_ir::{Atom, Block, Effect, Key, Program, RegDecl, Stack, Terminator};
+use chimera_ir::{Atom, Block, Effect, Key, ProcessEntry, Program, RegDecl, Stack, Terminator};
 use std::collections::{BTreeSet, VecDeque};
 
 pub const RNAMES: [&str; 32] = [
@@ -1087,7 +1087,8 @@ pub fn lift_riscv64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
         vector_registers: Vec::new(),
         initial_vectors: Vec::new(),
         linux_runtime: cfg.linux_runtime,
-        process_entry: None,
+        // Linux guests start with a real argc/argv/envp/auxv process stack.
+        process_entry: image.phdr.map(|p| ProcessEntry { phdr: Some(p) }),
         permitted_dirs: vec![],
         external_stubs: vec![],
         guest_imports: vec![],

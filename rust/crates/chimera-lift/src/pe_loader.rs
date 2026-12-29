@@ -928,6 +928,7 @@ pub fn load_pe32_plus_with_options(
         segments: combined_segments,
         imports: main_mod.imports,
         stub_map: state.stub_map,
+        phdr: None,
     };
 
     Ok(PeLoadedImage {

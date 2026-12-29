@@ -513,6 +513,7 @@ mod tests {
             }],
             imports: Default::default(),
             stub_map: Default::default(),
+            phdr: None,
         };
         let sup = lift_superset_region(&image, &LiftConfig::default(), 0x401000, code.len(), 256)
             .expect("superset lift");
@@ -563,6 +564,7 @@ mod tests {
             ],
             imports: Default::default(),
             stub_map: Default::default(),
+            phdr: None,
         };
         let report = discover_cfg_seeds(&image, None, 256);
         assert_eq!(report.pic_jump_tables_found, 1);

@@ -1244,7 +1244,14 @@ fn lift_x86_64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, Lift
             .map(|i| (format!("xmm{i}"), Some(vec![0u8; 16])))
             .collect(),
         linux_runtime: cfg.linux_runtime,
-        process_entry: None,
+        // Linux x86-64 guests start with a real argc/argv/envp/auxv process
+        // stack; PE32+ guests keep the Win32 synthetic-stack path instead.
+        process_entry: match image.format {
+            crate::loader::BinaryFormat::Elf64X86_64 => {
+                Some(chimera_ir::ProcessEntry { phdr: image.phdr })
+            }
+            _ => None,
+        },
         permitted_dirs: vec![],
         external_stubs: vec![],
         guest_imports: vec![],

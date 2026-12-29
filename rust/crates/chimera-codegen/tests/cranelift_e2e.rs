@@ -34,6 +34,7 @@ fn synthetic_image(code: Vec<u8>, rw_data: Vec<u8>) -> LoadedImage {
         ],
         imports: Default::default(),
         stub_map: Default::default(),
+        phdr: None,
     }
 }
 

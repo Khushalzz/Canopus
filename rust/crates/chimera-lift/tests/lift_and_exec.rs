@@ -19,6 +19,7 @@ fn synthetic_image(entry: u64, code: Vec<u8>) -> LoadedImage {
         }],
         imports: Vec::new(),
         stub_map: BTreeMap::new(),
+        phdr: None,
     }
 }
 
@@ -160,6 +161,7 @@ fn lifts_scalar_sse2_f64_pipeline_end_to_end() {
         }],
         imports: vec![],
         stub_map: Default::default(),
+        phdr: None,
     };
     let lifted = lift_image(&img, &LiftConfig::default()).expect("lift f64");
     let (opt, _stats) = chimera_opt::optimize_program(&lifted.program);
@@ -192,6 +194,7 @@ fn lifts_dynamic_calls_and_resolves_lua_pe_imports_when_present() {
         }],
         imports: vec![],
         stub_map: Default::default(),
+        phdr: None,
     };
     let cfg = LiftConfig {
         dynamic_calls: true,

@@ -24,7 +24,7 @@ pub use cpuid::{eval_cpuid, eval_xgetbv, VIRTUAL_XCR0};
 pub use f80::{F80Cmp, F80};
 pub use interp::{evaluate, EvalOptions, EvalResult};
 pub use ir::{
-    Atom, Block, ConstValue, Effect, ExternalStub, GuestGlobalImport, Key, Program, RegDecl,
-    Segment, Stack, StubAbi, Terminator, Ty, VRegDecl, Value,
+    Atom, Block, ConstValue, Effect, ExternalStub, GuestGlobalImport, Key, ProcessEntry, Program,
+    RegDecl, Segment, Stack, StubAbi, Terminator, Ty, VRegDecl, Value,
 };
 pub use state::{ArchState, Fault, Flag, Flags, GuestMemory, MemoryPerms, RegSlot, WritePolicy};

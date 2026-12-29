@@ -39,6 +39,9 @@ pub struct LoadedImage {
     pub segments: Vec<Segment>,
     pub imports: Vec<BoundImport>,
     pub stub_map: BTreeMap<u64, (String, String)>,
+    /// Guest program-header table `(address, entry_size, count)` when the
+    /// ELF header table is covered by a loaded segment (Linux process entry).
+    pub phdr: Option<(u64, u64, u64)>,
 }
 
 impl LoadedImage {
@@ -110,6 +113,32 @@ pub fn load_binary(bytes: &[u8]) -> Result<LoadedImage, LoadError> {
                     flags: (ph.p_flags & 7) as u8,
                 });
             }
+            // Resolve the program-header table's virtual address when the ELF
+            // header table bytes live inside a loaded segment (normal static
+            // layout). This feeds AT_PHDR/AT_PHENT/AT_PHNUM for guest startup.
+            let phdr = if elf.header.e_phoff == 0 || elf.header.e_phnum == 0 {
+                None
+            } else {
+                let phoff = elf.header.e_phoff;
+                let table_end =
+                    phoff.saturating_add(elf.header.e_phnum as u64 * elf.header.e_phentsize as u64);
+                elf.program_headers
+                    .iter()
+                    .filter(|p| {
+                        p.p_type == goblin::elf::program_header::PT_LOAD
+                            && p.p_filesz > 0
+                            && phoff >= p.p_offset
+                            && table_end <= p.p_offset + p.p_filesz
+                    })
+                    .map(|p| {
+                        (
+                            p.p_vaddr + (phoff - p.p_offset),
+                            elf.header.e_phentsize as u64,
+                            elf.header.e_phnum as u64,
+                        )
+                    })
+                    .next()
+            };
             Ok(LoadedImage {
                 format,
                 entry_pc: elf.entry,
@@ -117,6 +146,7 @@ pub fn load_binary(bytes: &[u8]) -> Result<LoadedImage, LoadError> {
                 segments,
                 imports: Vec::new(),
                 stub_map: BTreeMap::new(),
+                phdr,
             })
         }
     } else if bytes.starts_with(b"MZ") {
@@ -204,7 +234,8 @@ pub fn load_binary(bytes: &[u8]) -> Result<LoadedImage, LoadError> {
                 image_base,
                 segments,
                 imports,
-                stub_map,
+                stub_map: BTreeMap::new(),
+                phdr: None,
             })
         }
     } else {

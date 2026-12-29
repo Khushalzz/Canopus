@@ -1826,6 +1826,20 @@ void chimera_win32_free(ChimeraVm *vm, uint64_t va) {
     win32_slab_free(vm, va);
 }
 
+
+/* Reusable Win32 free-list heap entrypoints for host bridges (SDL2 surfaces, SDL_malloc). */
+uint64_t chimera_win32_heap_alloc(ChimeraVm *vm, size_t size) {
+    return win32_slab_alloc(vm, size, 16, 1);
+}
+
+uint64_t chimera_win32_heap_realloc(ChimeraVm *vm, uint64_t old_va, size_t new_size) {
+    return win32_slab_realloc(vm, old_va, new_size, 0);
+}
+
+void chimera_win32_heap_free(ChimeraVm *vm, uint64_t va) {
+    win32_slab_free(vm, va);
+}
+
 int chimera_win32_resolve_path(ChimeraVm *vm, const char *win_path, char *out, size_t out_sz) {
     Win32RtCtx *ctx = win32_ctx(vm);
     if (!ctx->initialized) chimera_host_init_globals(vm);

@@ -197,52 +197,63 @@ fn discover_rip_rel_code_ptrs(image: &LoadedImage, max_targets: usize) -> Vec<u6
     targets.into_iter().collect()
 }
 
-/// Discover function entry seeds from Windows PE32+ `.pdata` (`RUNTIME_FUNCTION`) records.
-///
-/// Every non-leaf function in an x64 PE32+ image is required by the Microsoft x64 ABI
-/// to have a 12-byte `(BeginAddress, EndAddress, UnwindInfoAddress)` RVA record in `.pdata`.
-fn discover_pe_pdata_seeds(image: &LoadedImage, max_targets: usize) -> Vec<u64> {
-    if image.image_base == 0 {
+/// Discover function entry seeds from the actual Windows PE32+ Exception Directory
+/// (`IMAGE_DIRECTORY_ENTRY_EXCEPTION`, `.pdata` `RUNTIME_FUNCTION` table).
+fn discover_pe_pdata_seeds(image: &LoadedImage, raw_pe: Option<&[u8]>, max_targets: usize) -> Vec<u64> {
+    let Some(raw) = raw_pe else {
+        return Vec::new();
+    };
+    if image.image_base == 0 || raw.len() < 0x100 || &raw[0..2] != b"MZ" {
         return Vec::new();
     }
+    let lfanew = u32::from_le_bytes(raw[0x3C..0x40].try_into().unwrap()) as usize;
+    if lfanew + 0xA8 > raw.len() || &raw[lfanew..lfanew + 4] != b"PE\0\0" {
+        return Vec::new();
+    }
+    let opt_off = lfanew + 24;
+    let magic = u16::from_le_bytes(raw[opt_off..opt_off + 2].try_into().unwrap());
+    if magic != 0x20B {
+        return Vec::new();
+    }
+    // PE32+ Optional Header: NumberOfRvaAndSizes at opt_off + 108; DataDirectory at opt_off + 112 (index 3 = Exception).
+    if opt_off + 112 > raw.len() {
+        return Vec::new();
+    }
+    let num_rva_sizes = u32::from_le_bytes(raw[opt_off + 108..opt_off + 112].try_into().unwrap());
+    if num_rva_sizes <= 3 {
+        return Vec::new();
+    }
+    let exc_dir_off = opt_off + 112 + 3 * 8;
+    if exc_dir_off + 8 > raw.len() {
+        return Vec::new();
+    }
+    let exc_rva = u32::from_le_bytes(raw[exc_dir_off..exc_dir_off + 4].try_into().unwrap()) as u64;
+    let exc_size = u32::from_le_bytes(raw[exc_dir_off + 4..exc_dir_off + 8].try_into().unwrap()) as usize;
+    if exc_rva == 0 || exc_size < 12 {
+        return Vec::new();
+    }
+    let exc_va = image.image_base.wrapping_add(exc_rva);
     let mut out = BTreeSet::new();
     for seg in &image.segments {
-        if (seg.flags & 1) != 0 || seg.data.len() < 12 {
-            continue;
-        }
-        let total = seg.data.len() / 12;
-        let check = total.min(8);
-        let mut valid_head = 0usize;
-        for i in 0..check {
-            let off = i * 12;
-            let begin = u32::from_le_bytes(seg.data[off..off + 4].try_into().unwrap());
-            let end = u32::from_le_bytes(seg.data[off + 4..off + 8].try_into().unwrap());
-            let unwind = u32::from_le_bytes(seg.data[off + 8..off + 12].try_into().unwrap());
-            if begin > 0
-                && end > begin
-                && unwind > 0
-                && image.is_executable(image.image_base.wrapping_add(u64::from(begin)))
-            {
-                valid_head += 1;
+        if exc_va >= seg.vaddr && exc_va < seg.vaddr + seg.data.len() as u64 {
+            let start = (exc_va - seg.vaddr) as usize;
+            let avail = seg.data.len().saturating_sub(start).min(exc_size);
+            for i in 0..(avail / 12) {
+                if out.len() >= max_targets {
+                    break;
+                }
+                let off = start + i * 12;
+                let begin = u32::from_le_bytes(seg.data[off..off + 4].try_into().unwrap());
+                let end = u32::from_le_bytes(seg.data[off + 4..off + 8].try_into().unwrap());
+                if begin == 0 || end <= begin {
+                    continue;
+                }
+                let va = image.image_base.wrapping_add(u64::from(begin));
+                if image.is_executable(va) {
+                    out.insert(va);
+                }
             }
-        }
-        if valid_head < check.min(4) {
-            continue;
-        }
-        for i in 0..total {
-            if out.len() >= max_targets {
-                break;
-            }
-            let off = i * 12;
-            let begin = u32::from_le_bytes(seg.data[off..off + 4].try_into().unwrap());
-            let end = u32::from_le_bytes(seg.data[off + 4..off + 8].try_into().unwrap());
-            if begin == 0 || end <= begin {
-                continue;
-            }
-            let va = image.image_base.wrapping_add(u64::from(begin));
-            if image.is_executable(va) {
-                out.insert(va);
-            }
+            break;
         }
     }
     out.into_iter().collect()
@@ -507,7 +518,7 @@ pub fn discover_cfg_seeds(
     for t in lea_targets {
         record(SeedSource::RodataPointer, t);
     }
-    for t in discover_pe_pdata_seeds(image, max_rodata_targets) {
+    for t in discover_pe_pdata_seeds(image, raw_elf, max_rodata_targets) {
         record(SeedSource::EhFrameFde, t);
     }
 

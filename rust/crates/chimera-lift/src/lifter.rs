@@ -1023,10 +1023,16 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                     // Handle `rep stos{b,d,q}` as a clean self-looping block (check full `bytes` window
                     // because `x86_decode` may return only a 1-byte Unknown slice on `0xF3` prefix).
                     let _ = raw;
-                    if let Some((stride, len)) = match bytes {
-                        [0xF3, 0x48, 0xAB, ..] => Some((8u64, 3u64)),
-                        [0xF3, 0xAB, ..] => Some((4u64, 2u64)),
-                        [0xF3, 0xAA, ..] => Some((1u64, 2u64)),
+                    // Handle `rep stos{b,w,d,q}` and `rep movs{b,w,d,q}` as pure IR self-looping blocks.
+                    if let Some((is_movs, stride, len)) = match bytes {
+                        [0xF3, 0x48, 0xAB, ..] => Some((false, 8u64, 3u64)),
+                        [0xF3, 0xAB, ..] => Some((false, 4u64, 2u64)),
+                        [0xF3, 0x66, 0xAB, ..] => Some((false, 2u64, 3u64)),
+                        [0xF3, 0xAA, ..] => Some((false, 1u64, 2u64)),
+                        [0xF3, 0x48, 0xA5, ..] => Some((true, 8u64, 3u64)),
+                        [0xF3, 0xA5, ..] => Some((true, 4u64, 2u64)),
+                        [0xF3, 0x66, 0xA5, ..] => Some((true, 2u64, 3u64)),
+                        [0xF3, 0xA4, ..] => Some((true, 1u64, 2u64)),
                         _ => None,
                     } {
                         if !bb.effects.is_empty() {
@@ -1064,7 +1070,26 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                         let mut lbb = BlockBuilder::new();
                         let lrcx = lbb.read_reg(Reg64::Rcx, 64);
                         let lrdi = lbb.read_reg(Reg64::Rdi, 64);
-                        let lval = lbb.read_reg(Reg64::Rax, (stride * 8) as u8);
+                        let lval = if is_movs {
+                            let lrsi = lbb.read_reg(Reg64::Rsi, 64);
+                            let loaded = lbb.fresh(Ty::Bits((stride * 8) as u8));
+                            lbb.effects.push(Effect::Load {
+                                out: loaded,
+                                addr: lrsi.clone(),
+                            });
+                            let nrsi = lbb.fresh(Ty::Bits(64));
+                            lbb.effects.push(Effect::Alu {
+                                out: nrsi,
+                                alu: "add".into(),
+                                lhs: lrsi,
+                                rhs: Atom::int(stride, 64),
+                                flags: vec![],
+                            });
+                            lbb.write_reg(Reg64::Rsi, BlockBuilder::atom(nrsi), 64);
+                            BlockBuilder::atom(loaded)
+                        } else {
+                            lbb.read_reg(Reg64::Rax, (stride * 8) as u8)
+                        };
                         lbb.effects.push(Effect::Store {
                             addr: lrdi.clone(),
                             src: lval,

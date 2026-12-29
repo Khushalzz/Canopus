@@ -36,6 +36,9 @@
 #define SDL_HEADLESS_MAX_TEXTURES 16384
 #define SDL_HEADLESS_MAX_RWOPS 256
 
+extern uint64_t chimera_win32_heap_alloc(ChimeraVm *vm, size_t size) __attribute__((weak));
+extern uint64_t chimera_win32_heap_realloc(ChimeraVm *vm, uint64_t old_va, size_t new_size) __attribute__((weak));
+extern void chimera_win32_heap_free(ChimeraVm *vm, uint64_t va) __attribute__((weak));
 extern int chimera_win32_resolve_path(ChimeraVm *vm, const char *win_path, char *out, size_t out_sz) __attribute__((weak));
 #define SDL_HEADLESS_KEYSTATE_LEN 512
 
@@ -47,6 +50,8 @@ typedef struct {
     int has_colorkey;
     uint32_t colorkey;
     uint64_t guest_va;
+    uint64_t pix_va;
+    uint64_t fmt_va;
 } HeadlessSurface;
 
 typedef struct {
@@ -339,8 +344,9 @@ static uint64_t create_surface(ChimeraVm *vm, int w, int h, const uint32_t *px, 
             }
             /* Allocate a guest-visible SDL_Surface struct (96 bytes):
              * offset 8: format ptr, offset 16: w, offset 20: h, offset 24: pitch, offset 32: pixels */
-            s->guest_va = chimera_rt_alloc_arena(vm, 96, 16);
-            uint64_t fmt_va = chimera_rt_alloc_arena(vm, 64, 16);
+            if (s->guest_va == 0ULL) s->guest_va = chimera_rt_alloc_arena(vm, 96, 16);
+            if (s->fmt_va == 0ULL) s->fmt_va = chimera_rt_alloc_arena(vm, 64, 16);
+            uint64_t fmt_va = s->fmt_va;
             uint8_t *fp = chimera_rt_host_ptr(vm, fmt_va, 64, 1, pc);
             if (fp) {
                 memset(fp, 0, 64);
@@ -353,7 +359,11 @@ static uint64_t create_surface(ChimeraVm *vm, int w, int h, const uint32_t *px, 
                 fp[40] = 16; fp[41] = 8; fp[42] = 0; fp[43] = 24;
             }
             size_t pix_bytes = (size_t)s->w * (size_t)s->h * 4U;
-            uint64_t pix_va = chimera_rt_alloc_arena(vm, pix_bytes ? pix_bytes : 16U, 16);
+            size_t alloc_bytes = pix_bytes ? pix_bytes : 16U;
+            uint64_t pix_va = chimera_win32_heap_alloc
+                ? chimera_win32_heap_alloc(vm, alloc_bytes)
+                : chimera_rt_alloc_arena(vm, (uint64_t)alloc_bytes, 16);
+            s->pix_va = pix_va;
             if (pix_va && s->pixels && pix_bytes > 0) {
                 uint8_t *dst_pix = chimera_rt_host_ptr(vm, pix_va, pix_bytes, 1, pc);
                 if (dst_pix) memcpy(dst_pix, s->pixels, pix_bytes);
@@ -646,7 +656,7 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
                         t->pixels[k] = px;
                     }
                 }
-                t->guest_va = chimera_rt_alloc_arena(vm, 32, 16);
+                if (t->guest_va == 0ULL) t->guest_va = chimera_rt_alloc_arena(vm, 32, 16);
                 tex_va = t->guest_va;
                 break;
             }
@@ -654,7 +664,7 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
         sdl_ret(vm, tex_va);
     } else if (strcmp(sym, "SDL_FreeSurface") == 0) {
         HeadlessSurface *s = find_surface(a0);
-        if (s) { free(s->pixels); s->pixels = NULL; s->in_use = 0; }
+        if (s) { free(s->pixels); s->pixels = NULL; if (s->pix_va && chimera_win32_heap_free) chimera_win32_heap_free(vm, s->pix_va); s->pix_va = 0; s->in_use = 0; }
         sdl_ret(vm, 0ULL);
     } else if (strcmp(sym, "SDL_DestroyTexture") == 0) {
         HeadlessTexture *t = find_texture(a0);
@@ -780,7 +790,7 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
                 g_sdl.textures[i].w = tw;
                 g_sdl.textures[i].h = th;
                 g_sdl.textures[i].pixels = (uint32_t *)calloc((size_t)tw * (size_t)th, sizeof(uint32_t));
-                g_sdl.textures[i].guest_va = chimera_rt_alloc_arena(vm, 32, 16);
+                if (g_sdl.textures[i].guest_va == 0ULL) g_sdl.textures[i].guest_va = chimera_rt_alloc_arena(vm, 32, 16);
                 tex_va = g_sdl.textures[i].guest_va;
                 break;
             }

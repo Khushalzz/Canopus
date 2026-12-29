@@ -617,4 +617,41 @@ mod tests {
         let q = a / b;
         assert_eq!(q, F80::new(0x8000, 0x2170_0b1c_3f0d_ab83));
     }
+
+    #[test]
+    fn softfloat_extf80_reference_vectors() {
+        // 64-bit significand precision beyond IEEE-754 binary64 (1.0 + 2^-63)
+        let one = F80::new(0x3FFF, 1u64 << 63);
+        let ulp63 = F80::new(0x3FFF - 63, 1u64 << 63);
+        let sum = one + ulp63;
+        assert_eq!(sum, F80::new(0x3FFF, (1u64 << 63) | 1u64));
+
+        // 1.0 / 3.0 exact IEEE-754 extF80 round-to-nearest-even
+        let three = F80::from_i64(3);
+        let third = one / three;
+        assert_eq!(third, F80::new(0x3FFD, 0xAAAA_AAAA_AAAA_AAAB));
+
+        // sqrt(2.0) exact IEEE-754 extF80 round-to-nearest-even
+        let two = F80::from_i64(2);
+        let root2 = two.sqrt();
+        assert_eq!(root2, F80::new(0x3FFF, 0xB504_F333_F9DE_6484));
+
+        // Smallest positive subnormal arithmetic
+        let min_sub = F80::new(0x0000, 1u64);
+        assert_eq!(min_sub + min_sub, F80::new(0x0000, 2u64));
+        assert_eq!(min_sub * two, F80::new(0x0000, 2u64));
+
+        // Signed zero & infinity identities
+        let neg_zero = F80::zero(1);
+        let pos_zero = F80::zero(0);
+        assert_eq!((neg_zero + neg_zero).se, 0x8000);
+        assert_eq!((pos_zero + neg_zero).se, 0x0000);
+        assert_eq!(neg_zero.sqrt().se, 0x8000);
+        assert_eq!((one / neg_zero), F80::inf(1));
+        assert_eq!((one / pos_zero), F80::inf(0));
+
+        // Overflow to +Inf
+        let max_finite = F80::new(0x7FFE, u64::MAX);
+        assert_eq!(max_finite * two, F80::inf(0));
+    }
 }

@@ -3522,6 +3522,25 @@ pub fn try_lower_iced(
         _ => {}
     }
 
+    // PROMETHEUS active SLEIGH / P-code fallback (preserves all verified handwritten fast paths above).
+    let pre_len = ctx.effects.len();
+    let pre_vid = *ctx.next_vid;
+    let has_mem = (0..insn.op_count()).any(|i| insn.op_kind(i) == OpKind::Memory);
+    let mem_addr = if has_mem {
+        ctx.emit_mem_addr(&insn)
+    } else {
+        None
+    };
+    if let Some((pcode_effects, next_vid)) =
+        crate::pcode_lower::try_lower_iced_fallback(&insn, *ctx.next_vid, mem_addr)
+    {
+        ctx.effects.extend(pcode_effects);
+        *ctx.next_vid = next_vid;
+        return IcedLowerOutcome::Continue { next_pc };
+    }
+    ctx.effects.truncate(pre_len);
+    *ctx.next_vid = pre_vid;
+
     IcedLowerOutcome::Unsupported {
         len: insn.len(),
         text: desc,

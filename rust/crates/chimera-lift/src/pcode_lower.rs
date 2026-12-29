@@ -183,6 +183,11 @@ impl PcodeLowerer {
         }
     }
 
+    /// Pre-bind a unique varnode to an already-lowered `Atom` (e.g. a computed memory address).
+    pub fn bind_unique(&mut self, id: u64, atom: Atom) {
+        self.uniques.insert(id, atom);
+    }
+
     pub fn next_value_id(&self) -> u16 {
         self.next_id
     }
@@ -543,7 +548,7 @@ impl PcodeLowerer {
                 let lhs = self.coerce_bits(lhs, bits);
                 let rhs = self.coerce_bits(rhs, bits);
                 let flag_name = if op.opcode == PcodeOpcode::IntLess {
-                    "carry"
+                    "borrow"
                 } else {
                     "overflow"
                 };
@@ -891,4 +896,516 @@ fn canonical_flag_name(name: &str) -> &str {
         "aux" | "af" => "AF",
         _ => name,
     }
+}
+
+/// Build Ghidra P-code ops for byte-swapping a 2-, 4-, or 8-byte unique value.
+fn emit_pcode_bswap(
+    src_uid: u64,
+    dst_uid: u64,
+    size: u8,
+    ops: &mut Vec<PcodeOp>,
+    next_uid: &mut u64,
+) {
+    let mut parts = Vec::with_capacity(size as usize);
+    for i in 0..(size as u64) {
+        let b_uid = *next_uid;
+        *next_uid += 1;
+        ops.push(PcodeOp::new(
+            PcodeOpcode::Subpiece,
+            Some(Varnode::unique(b_uid, 1)),
+            vec![Varnode::unique(src_uid, size), Varnode::constant(i, 4)],
+        ));
+        let z_uid = *next_uid;
+        *next_uid += 1;
+        ops.push(PcodeOp::new(
+            PcodeOpcode::IntZext,
+            Some(Varnode::unique(z_uid, size)),
+            vec![Varnode::unique(b_uid, 1)],
+        ));
+        let shift_bits = ((size as u64) - 1 - i) * 8;
+        let shifted_uid = if shift_bits == 0 {
+            z_uid
+        } else {
+            let s_uid = *next_uid;
+            *next_uid += 1;
+            ops.push(PcodeOp::new(
+                PcodeOpcode::IntLeft,
+                Some(Varnode::unique(s_uid, size)),
+                vec![
+                    Varnode::unique(z_uid, size),
+                    Varnode::constant(shift_bits, size),
+                ],
+            ));
+            s_uid
+        };
+        parts.push(shifted_uid);
+    }
+    let mut acc = parts[0];
+    for (idx, &part) in parts.iter().enumerate().skip(1) {
+        let out_uid = if idx + 1 == parts.len() {
+            dst_uid
+        } else {
+            let u = *next_uid;
+            *next_uid += 1;
+            u
+        };
+        ops.push(PcodeOp::new(
+            PcodeOpcode::IntOr,
+            Some(Varnode::unique(out_uid, size)),
+            vec![Varnode::unique(acc, size), Varnode::unique(part, size)],
+        ));
+        acc = out_uid;
+    }
+}
+
+/// Active PROMETHEUS fallback invoked by `iced_lower` when no handwritten fast path matches.
+///
+/// Consults the pinned offline Ghidra SLEIGH rule table (`PcodeRuleTable::global()`) before
+/// lowering real Ghidra P-code ops through `PcodeLowerer` with `CallOtherPolicy::Error`
+/// (fail-closed on any unmodeled instruction or `CALLOTHER`).
+pub fn try_lower_iced_fallback(
+    insn: &iced_x86::Instruction,
+    start_vid: u16,
+    mem_addr: Option<Atom>,
+) -> Option<(Vec<Effect>, u16)> {
+    use crate::pcode_rules::{gpr_info, PcodeRuleTable};
+    use iced_x86::{Mnemonic, OpKind};
+
+    // Must be backed by the pinned offline Ghidra SLEIGH rule table.
+    let _rule = PcodeRuleTable::global().lookup_iced(insn)?;
+
+    let mut lowerer = PcodeLowerer::new(start_vid, CallOtherPolicy::Error);
+    let mut ops: Vec<PcodeOp> = Vec::new();
+    let mut next_uid: u64 = 0x1000;
+    const ADDR_UID: u64 = 0x0FF0;
+    if let Some(addr_atom) = mem_addr {
+        lowerer.bind_unique(ADDR_UID, addr_atom);
+    }
+
+    match insn.mnemonic() {
+        Mnemonic::Movbe if insn.op_count() == 2 => {
+            if insn.op0_kind() == OpKind::Register && insn.op1_kind() == OpKind::Memory {
+                let (dst_name, dst_bits, dst_lsb) = gpr_info(insn.op0_register())?;
+                if !matches!(dst_bits, 16 | 32 | 64) || dst_lsb != 0 || mem_addr.is_none() {
+                    return None;
+                }
+                let sz = dst_bits / 8;
+                let raw_uid = next_uid;
+                next_uid += 1;
+                let swap_uid = next_uid;
+                next_uid += 1;
+                ops.push(PcodeOp::new(
+                    PcodeOpcode::Load,
+                    Some(Varnode::unique(raw_uid, sz)),
+                    vec![Varnode::constant(0, 4), Varnode::unique(ADDR_UID, 8)],
+                ));
+                emit_pcode_bswap(raw_uid, swap_uid, sz, &mut ops, &mut next_uid);
+                ops.push(PcodeOp::new(
+                    PcodeOpcode::Copy,
+                    Some(Varnode::register(dst_name, sz)),
+                    vec![Varnode::unique(swap_uid, sz)],
+                ));
+            } else if insn.op0_kind() == OpKind::Memory && insn.op1_kind() == OpKind::Register {
+                let (src_name, src_bits, src_lsb) = gpr_info(insn.op1_register())?;
+                if !matches!(src_bits, 16 | 32 | 64) || src_lsb != 0 || mem_addr.is_none() {
+                    return None;
+                }
+                let sz = src_bits / 8;
+                let raw_uid = next_uid;
+                next_uid += 1;
+                let swap_uid = next_uid;
+                next_uid += 1;
+                ops.push(PcodeOp::new(
+                    PcodeOpcode::Copy,
+                    Some(Varnode::unique(raw_uid, sz)),
+                    vec![Varnode::register(src_name, sz)],
+                ));
+                emit_pcode_bswap(raw_uid, swap_uid, sz, &mut ops, &mut next_uid);
+                ops.push(PcodeOp::new(
+                    PcodeOpcode::Store,
+                    None,
+                    vec![
+                        Varnode::constant(0, 4),
+                        Varnode::unique(ADDR_UID, 8),
+                        Varnode::unique(swap_uid, sz),
+                    ],
+                ));
+            } else {
+                return None;
+            }
+        }
+        Mnemonic::Bextr
+            if insn.op_count() == 3
+                && insn.op0_kind() == OpKind::Register
+                && insn.op2_kind() == OpKind::Register =>
+        {
+            let (dst_name, bits, dst_lsb) = gpr_info(insn.op0_register())?;
+            let (ctrl_name, ctrl_bits, ctrl_lsb) = gpr_info(insn.op2_register())?;
+            if !matches!(bits, 32 | 64) || dst_lsb != 0 || ctrl_bits != bits || ctrl_lsb != 0 {
+                return None;
+            }
+            let sz = bits / 8;
+            let src_uid = next_uid;
+            next_uid += 1;
+            match insn.op1_kind() {
+                OpKind::Register => {
+                    let (src_name, src_bits, src_lsb) = gpr_info(insn.op1_register())?;
+                    if src_bits != bits || src_lsb != 0 {
+                        return None;
+                    }
+                    ops.push(PcodeOp::new(
+                        PcodeOpcode::Copy,
+                        Some(Varnode::unique(src_uid, sz)),
+                        vec![Varnode::register(src_name, sz)],
+                    ));
+                }
+                OpKind::Memory => {
+                    mem_addr?;
+                    ops.push(PcodeOp::new(
+                        PcodeOpcode::Load,
+                        Some(Varnode::unique(src_uid, sz)),
+                        vec![Varnode::constant(0, 4), Varnode::unique(ADDR_UID, 8)],
+                    ));
+                }
+                _ => return None,
+            }
+            let ctrl_uid = next_uid;
+            next_uid += 1;
+            let start_uid = next_uid;
+            next_uid += 1;
+            let len_raw = next_uid;
+            next_uid += 1;
+            let len_uid = next_uid;
+            next_uid += 1;
+            let start_lt_b = next_uid;
+            next_uid += 1;
+            let start_lt_z = next_uid;
+            next_uid += 1;
+            let start_mask = next_uid;
+            next_uid += 1;
+            let start_sh = next_uid;
+            next_uid += 1;
+            let shifted = next_uid;
+            next_uid += 1;
+            let shifted_masked = next_uid;
+            next_uid += 1;
+            let len_lt_b = next_uid;
+            next_uid += 1;
+            let len_lt_z = next_uid;
+            next_uid += 1;
+            let len_lt_mask = next_uid;
+            next_uid += 1;
+            let len_ge_mask = next_uid;
+            next_uid += 1;
+            let len_sh = next_uid;
+            next_uid += 1;
+            let one_sh = next_uid;
+            next_uid += 1;
+            let m1 = next_uid;
+            next_uid += 1;
+            let m1_part = next_uid;
+            next_uid += 1;
+            let final_mask = next_uid;
+            next_uid += 1;
+            let res_uid = next_uid;
+
+            let w_const = bits as u64;
+            let w_mask = (bits as u64) - 1;
+            ops.extend([
+                PcodeOp::new(
+                    PcodeOpcode::Copy,
+                    Some(Varnode::unique(ctrl_uid, sz)),
+                    vec![Varnode::register(ctrl_name, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntAnd,
+                    Some(Varnode::unique(start_uid, sz)),
+                    vec![Varnode::unique(ctrl_uid, sz), Varnode::constant(0xff, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntRight,
+                    Some(Varnode::unique(len_raw, sz)),
+                    vec![Varnode::unique(ctrl_uid, sz), Varnode::constant(8, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntAnd,
+                    Some(Varnode::unique(len_uid, sz)),
+                    vec![Varnode::unique(len_raw, sz), Varnode::constant(0xff, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntLess,
+                    Some(Varnode::unique(start_lt_b, 1)),
+                    vec![
+                        Varnode::unique(start_uid, sz),
+                        Varnode::constant(w_const, sz),
+                    ],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntZext,
+                    Some(Varnode::unique(start_lt_z, sz)),
+                    vec![Varnode::unique(start_lt_b, 1)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::Int2Comp,
+                    Some(Varnode::unique(start_mask, sz)),
+                    vec![Varnode::unique(start_lt_z, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntAnd,
+                    Some(Varnode::unique(start_sh, sz)),
+                    vec![
+                        Varnode::unique(start_uid, sz),
+                        Varnode::constant(w_mask, sz),
+                    ],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntRight,
+                    Some(Varnode::unique(shifted, sz)),
+                    vec![Varnode::unique(src_uid, sz), Varnode::unique(start_sh, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntAnd,
+                    Some(Varnode::unique(shifted_masked, sz)),
+                    vec![
+                        Varnode::unique(shifted, sz),
+                        Varnode::unique(start_mask, sz),
+                    ],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntLess,
+                    Some(Varnode::unique(len_lt_b, 1)),
+                    vec![Varnode::unique(len_uid, sz), Varnode::constant(w_const, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntZext,
+                    Some(Varnode::unique(len_lt_z, sz)),
+                    vec![Varnode::unique(len_lt_b, 1)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::Int2Comp,
+                    Some(Varnode::unique(len_lt_mask, sz)),
+                    vec![Varnode::unique(len_lt_z, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntNegate,
+                    Some(Varnode::unique(len_ge_mask, sz)),
+                    vec![Varnode::unique(len_lt_mask, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntAnd,
+                    Some(Varnode::unique(len_sh, sz)),
+                    vec![Varnode::unique(len_uid, sz), Varnode::constant(w_mask, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntLeft,
+                    Some(Varnode::unique(one_sh, sz)),
+                    vec![Varnode::constant(1, sz), Varnode::unique(len_sh, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntSub,
+                    Some(Varnode::unique(m1, sz)),
+                    vec![Varnode::unique(one_sh, sz), Varnode::constant(1, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntAnd,
+                    Some(Varnode::unique(m1_part, sz)),
+                    vec![Varnode::unique(m1, sz), Varnode::unique(len_lt_mask, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntOr,
+                    Some(Varnode::unique(final_mask, sz)),
+                    vec![
+                        Varnode::unique(m1_part, sz),
+                        Varnode::unique(len_ge_mask, sz),
+                    ],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntAnd,
+                    Some(Varnode::unique(res_uid, sz)),
+                    vec![
+                        Varnode::unique(shifted_masked, sz),
+                        Varnode::unique(final_mask, sz),
+                    ],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::Copy,
+                    Some(Varnode::register(dst_name, sz)),
+                    vec![Varnode::unique(res_uid, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntEqual,
+                    Some(Varnode::flag("ZF")),
+                    vec![Varnode::unique(res_uid, sz), Varnode::constant(0, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::Copy,
+                    Some(Varnode::flag("CF")),
+                    vec![Varnode::constant(0, 1)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::Copy,
+                    Some(Varnode::flag("OF")),
+                    vec![Varnode::constant(0, 1)],
+                ),
+            ]);
+        }
+        Mnemonic::Bzhi
+            if insn.op_count() == 3
+                && insn.op0_kind() == OpKind::Register
+                && insn.op2_kind() == OpKind::Register =>
+        {
+            let (dst_name, bits, dst_lsb) = gpr_info(insn.op0_register())?;
+            let (idx_name, idx_bits, idx_lsb) = gpr_info(insn.op2_register())?;
+            if !matches!(bits, 32 | 64) || dst_lsb != 0 || idx_bits != bits || idx_lsb != 0 {
+                return None;
+            }
+            let sz = bits / 8;
+            let src_uid = next_uid;
+            next_uid += 1;
+            match insn.op1_kind() {
+                OpKind::Register => {
+                    let (src_name, src_bits, src_lsb) = gpr_info(insn.op1_register())?;
+                    if src_bits != bits || src_lsb != 0 {
+                        return None;
+                    }
+                    ops.push(PcodeOp::new(
+                        PcodeOpcode::Copy,
+                        Some(Varnode::unique(src_uid, sz)),
+                        vec![Varnode::register(src_name, sz)],
+                    ));
+                }
+                OpKind::Memory => {
+                    mem_addr?;
+                    ops.push(PcodeOp::new(
+                        PcodeOpcode::Load,
+                        Some(Varnode::unique(src_uid, sz)),
+                        vec![Varnode::constant(0, 4), Varnode::unique(ADDR_UID, 8)],
+                    ));
+                }
+                _ => return None,
+            }
+            let idx_raw = next_uid;
+            next_uid += 1;
+            let idx_uid = next_uid;
+            next_uid += 1;
+            let lt_b = next_uid;
+            next_uid += 1;
+            let lt_z = next_uid;
+            next_uid += 1;
+            let lt_mask = next_uid;
+            next_uid += 1;
+            let ge_mask = next_uid;
+            next_uid += 1;
+            let idx_sh = next_uid;
+            next_uid += 1;
+            let one_sh = next_uid;
+            next_uid += 1;
+            let m1 = next_uid;
+            next_uid += 1;
+            let m1_part = next_uid;
+            next_uid += 1;
+            let final_mask = next_uid;
+            next_uid += 1;
+            let res_uid = next_uid;
+
+            let w_const = bits as u64;
+            let w_mask = (bits as u64) - 1;
+            ops.extend([
+                PcodeOp::new(
+                    PcodeOpcode::Copy,
+                    Some(Varnode::unique(idx_raw, sz)),
+                    vec![Varnode::register(idx_name, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntAnd,
+                    Some(Varnode::unique(idx_uid, sz)),
+                    vec![Varnode::unique(idx_raw, sz), Varnode::constant(0xff, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntLess,
+                    Some(Varnode::unique(lt_b, 1)),
+                    vec![Varnode::unique(idx_uid, sz), Varnode::constant(w_const, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntZext,
+                    Some(Varnode::unique(lt_z, sz)),
+                    vec![Varnode::unique(lt_b, 1)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::Int2Comp,
+                    Some(Varnode::unique(lt_mask, sz)),
+                    vec![Varnode::unique(lt_z, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntNegate,
+                    Some(Varnode::unique(ge_mask, sz)),
+                    vec![Varnode::unique(lt_mask, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntAnd,
+                    Some(Varnode::unique(idx_sh, sz)),
+                    vec![Varnode::unique(idx_uid, sz), Varnode::constant(w_mask, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntLeft,
+                    Some(Varnode::unique(one_sh, sz)),
+                    vec![Varnode::constant(1, sz), Varnode::unique(idx_sh, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntSub,
+                    Some(Varnode::unique(m1, sz)),
+                    vec![Varnode::unique(one_sh, sz), Varnode::constant(1, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntAnd,
+                    Some(Varnode::unique(m1_part, sz)),
+                    vec![Varnode::unique(m1, sz), Varnode::unique(lt_mask, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntOr,
+                    Some(Varnode::unique(final_mask, sz)),
+                    vec![Varnode::unique(m1_part, sz), Varnode::unique(ge_mask, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntAnd,
+                    Some(Varnode::unique(res_uid, sz)),
+                    vec![
+                        Varnode::unique(src_uid, sz),
+                        Varnode::unique(final_mask, sz),
+                    ],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::Copy,
+                    Some(Varnode::register(dst_name, sz)),
+                    vec![Varnode::unique(res_uid, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::BoolNegate,
+                    Some(Varnode::flag("CF")),
+                    vec![Varnode::unique(lt_b, 1)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntEqual,
+                    Some(Varnode::flag("ZF")),
+                    vec![Varnode::unique(res_uid, sz), Varnode::constant(0, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::IntSLess,
+                    Some(Varnode::flag("SF")),
+                    vec![Varnode::unique(res_uid, sz), Varnode::constant(0, sz)],
+                ),
+                PcodeOp::new(
+                    PcodeOpcode::Copy,
+                    Some(Varnode::flag("OF")),
+                    vec![Varnode::constant(0, 1)],
+                ),
+            ]);
+        }
+        _ => return None,
+    }
+
+    lowerer.lower_ops(&ops).ok()?;
+    let next_vid = lowerer.next_value_id();
+    let effects = lowerer.effects;
+    Some((effects, next_vid))
 }

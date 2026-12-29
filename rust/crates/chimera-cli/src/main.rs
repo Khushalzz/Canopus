@@ -66,6 +66,7 @@ fn run() -> Result<(), String> {
     let mut region_budget: usize = 256;
     let mut max_blocks: usize = 131_072;
     let mut lib_paths: Vec<PathBuf> = Vec::new();
+    let mut host_bridge_libs: Vec<String> = Vec::new();
     let mut dll_dirs: Vec<PathBuf> = Vec::new();
     let mut extra_seeds: Vec<u64> = Vec::new();
     let mut link_opts = LinkOptions::default();
@@ -115,6 +116,9 @@ fn run() -> Result<(), String> {
                     .ok_or("missing --max-blocks value")?
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --max-blocks: {e}"))?;
+            }
+            "--host-bridge-lib" => {
+                host_bridge_libs.push(args.next().ok_or("--host-bridge-lib requires a soname")?)
             }
             "--lib-path" => lib_paths.push(PathBuf::from(
                 args.next().ok_or("missing --lib-path value")?,
@@ -275,6 +279,7 @@ fn run() -> Result<(), String> {
     } else if dynamic_elf {
         let mut dcfg = DynLoadConfig::default();
         dcfg.search_paths.extend(lib_paths.iter().cloned());
+        dcfg.bridged_libs.extend(host_bridge_libs.iter().cloned());
         let resolved = resolve_dyn_closure(&raw, Some(&input), &dcfg)
             .map_err(|e| format!("dyn_elf error: {e}"))?;
         let mut seeds: BTreeSet<u64> = BTreeSet::new();
@@ -308,6 +313,16 @@ fn run() -> Result<(), String> {
                 .join("../../../runtime/linux/chimera_linux_dyn.c");
             if repo_linux_rt.exists() {
                 link_opts.extra_c_files.push(repo_linux_rt);
+            }
+            if !host_bridge_libs.is_empty() {
+                let repo_typed_ffi = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../../runtime/linux/chimera_typed_ffi.c");
+                if repo_typed_ffi.exists() {
+                    link_opts.extra_c_files.push(repo_typed_ffi);
+                }
+                if !link_opts.extra_libs.iter().any(|l| l == "dl") {
+                    link_opts.extra_libs.push("dl".to_string());
+                }
             }
         }
         (

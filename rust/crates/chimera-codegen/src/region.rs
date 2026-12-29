@@ -147,39 +147,29 @@ pub fn tarjan_scc(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
     sccs
 }
 
-fn hash_region(blocks: &[Block], indices: &[usize]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mix = |h: &mut u64, v: u64| {
-        *h ^= v;
-        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    for &idx in indices {
-        let blk = &blocks[idx];
-        mix(&mut h, blk.key.pc);
-        mix(&mut h, blk.key.context.len() as u64);
-        for &c in &blk.key.context {
-            mix(&mut h, c);
+struct FnvFmtWriter(u64);
+
+impl std::fmt::Write for FnvFmtWriter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let mut h = self.0;
+        for &b in s.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        mix(&mut h, blk.effects.len() as u64);
-        let term_tag = match &blk.terminator {
-            Terminator::Goto { .. } => 1,
-            Terminator::Branch { .. } => 2,
-            Terminator::Call { .. } => 3,
-            Terminator::DynamicCall { .. } => 4,
-            Terminator::Ret { .. } => 5,
-            Terminator::DynamicRet { .. } => 6,
-            Terminator::IndirectCall { .. } => 7,
-            Terminator::IndirectJump { .. } => 8,
-            Terminator::Syscall { .. } => 9,
-            Terminator::Exit { .. } => 10,
-            Terminator::GuestTrap => 11,
-            Terminator::UnimplementedTrap { .. } => 12,
-            Terminator::LinkCall { .. } => 13,
-            Terminator::LinkRet { .. } => 14,
-        };
-        mix(&mut h, term_tag);
+        self.0 = h;
+        Ok(())
     }
-    h
+}
+
+/// Deterministic full-content hash of all blocks in a region (keys, effects, operands,
+/// and terminators) via zero-allocation streaming FNV-1a over canonical Debug representation.
+fn hash_region(blocks: &[Block], indices: &[usize]) -> u64 {
+    use std::fmt::Write as _;
+    let mut w = FnvFmtWriter(0xcbf2_9ce4_8422_2325);
+    for &idx in indices {
+        let _ = write!(&mut w, "{:?}\0", &blocks[idx]);
+    }
+    w.0
 }
 
 /// Partition `program` into bounded compilation regions using Tarjan's SCC

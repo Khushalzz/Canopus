@@ -22,8 +22,10 @@ use cranelift_module::{DataDescription, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::time::Instant;
 use target_lexicon::Triple;
 
 /// Native destination architecture for the Cranelift AOT backend.
@@ -117,6 +119,113 @@ impl NativeTarget {
     }
 }
 
+/// VELOCITY IR schema identity folded into per-region object cache keys.
+pub const VELOCITY_IR_SCHEMA_VERSION: &str = "chimera-ir-v2.5";
+/// VELOCITY runtime ABI identity folded into per-region object cache keys.
+pub const VELOCITY_RUNTIME_ABI_VERSION: &str = "canopus-rt-abi-v3.1";
+
+/// Stage-level timing, cache, and memory telemetry collected during VELOCITY compilation.
+#[derive(Debug, Clone, Default)]
+pub struct VelocityTelemetry {
+    /// Time spent in Tarjan-SCC region partitioning (ms).
+    pub partition_ms: u64,
+    /// Time spent compiling/loading Cranelift native objects (ms).
+    pub compile_ms: u64,
+    /// Total Chimera IR basic blocks compiled.
+    pub total_blocks: usize,
+    /// Number of Tarjan-SCC compilation regions.
+    pub region_count: usize,
+    /// Regions satisfied from the deterministic disk-spilled object cache.
+    pub cache_hits: usize,
+    /// Regions freshly lowered and compiled into native object files.
+    pub cache_misses: usize,
+    /// Total bytes across disk-spilled per-region `.o` files.
+    pub spilled_object_bytes: u64,
+    /// Process peak RSS (`VmHWM` from `/proc/self/status`) in KiB, or 0 if unavailable.
+    pub peak_rss_kib: u64,
+    /// Current cgroup memory usage in bytes, or 0 if unavailable.
+    pub cgroup_memory_bytes: u64,
+}
+
+/// Read process peak RSS (`VmHWM` in KiB) from `/proc/self/status`.
+pub fn read_peak_rss_kib() -> u64 {
+    let Ok(text) = fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            if let Some(num) = rest.split_whitespace().next() {
+                if let Ok(v) = num.parse::<u64>() {
+                    return v;
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Read cgroup current memory usage in bytes (cgroup v2 or v1 fallback).
+pub fn read_cgroup_memory_bytes() -> u64 {
+    for path in [
+        "/sys/fs/cgroup/memory.current",
+        "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+    ] {
+        if let Ok(text) = fs::read_to_string(path) {
+            if let Ok(v) = text.trim().parse::<u64>() {
+                return v;
+            }
+        }
+    }
+    0
+}
+
+/// Deterministic per-region object cache key folding target triple, opt level,
+/// IR schema version, runtime ABI version, region ID, and canonical region content hash.
+pub fn velocity_region_cache_key(
+    target_triple: &str,
+    opt_level: &str,
+    region_id: usize,
+    content_hash: u64,
+) -> String {
+    let fnv_mix = |seed: u64, parts: &[&[u8]]| -> u64 {
+        let mut h = seed;
+        for part in parts {
+            for &b in *part {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    };
+    let id_bytes = (region_id as u64).to_le_bytes();
+    let hash_bytes = content_hash.to_le_bytes();
+    let h1 = fnv_mix(
+        0xcbf2_9ce4_8422_2325,
+        &[
+            target_triple.as_bytes(),
+            opt_level.as_bytes(),
+            VELOCITY_IR_SCHEMA_VERSION.as_bytes(),
+            VELOCITY_RUNTIME_ABI_VERSION.as_bytes(),
+            &id_bytes,
+            &hash_bytes,
+        ],
+    );
+    let h2 = fnv_mix(
+        0x8422_2325_cbf2_9ce4,
+        &[
+            &hash_bytes,
+            &id_bytes,
+            VELOCITY_RUNTIME_ABI_VERSION.as_bytes(),
+            VELOCITY_IR_SCHEMA_VERSION.as_bytes(),
+            opt_level.as_bytes(),
+            target_triple.as_bytes(),
+        ],
+    );
+    format!("vreg_{region_id:05}_{h1:016x}_{h2:016x}")
+}
+
 /// Configuration for the native Cranelift AOT backend.
 #[derive(Debug, Clone)]
 pub struct CraneliftConfig {
@@ -130,6 +239,11 @@ pub struct CraneliftConfig {
     /// Maximum Chimera IR blocks per compiled Cranelift region function.
     /// Default: `256` (scalable Tarjan-SCC modular AOT). Set `0` for legacy single-function mode.
     pub region_budget: usize,
+    /// Optional directory for VELOCITY disk-spilled per-region `.o` caching and selective invalidation.
+    /// When `Some(dir)` and `region_count > 1`, each Tarjan-SCC region is compiled into its own
+    /// bounded `ObjectModule`, spilled immediately to `<dir>/velocity_regions/<key>.o`, and reused
+    /// across incremental rebuilds.
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl Default for CraneliftConfig {
@@ -139,6 +253,7 @@ impl Default for CraneliftConfig {
             target: NativeTarget::Aarch64Linux,
             opt_level: "speed",
             region_budget: 256,
+            cache_dir: None,
         }
     }
 }
@@ -169,6 +284,10 @@ pub struct CraneliftArtifact {
     pub region_count: usize,
     /// Deterministic FNV-1a content hashes for each compiled region.
     pub region_hashes: Vec<u64>,
+    /// Additional disk-spilled per-region `.o` files produced by VELOCITY region caching.
+    pub extra_object_paths: Vec<PathBuf>,
+    /// Stage-level timing, cache, and memory telemetry.
+    pub telemetry: VelocityTelemetry,
 }
 
 struct RtFuncs {
@@ -444,7 +563,7 @@ pub fn compile_native_object(
         .map_err(|e| format!("finish {} ISA: {e}", target.arch_label()))?;
 
     let obj_builder = ObjectBuilder::new(
-        isa,
+        Arc::clone(&isa),
         "chimera_guest",
         cranelift_module::default_libcall_names(),
     )
@@ -454,9 +573,16 @@ pub fn compile_native_object(
     let rt = declare_rt_funcs(&mut module)?;
 
     let all_known_keys: HashSet<Key> = program.blocks.iter().map(|b| b.key.clone()).collect();
+    let t_part = Instant::now();
     let plan = partition_program(program, cfg.region_budget);
+    let partition_ms = t_part.elapsed().as_millis() as u64;
     let region_hashes: Vec<u64> = plan.regions.iter().map(|r| r.content_hash).collect();
     let region_count = plan.regions.len().max(1);
+    let t_compile = Instant::now();
+    let mut extra_object_paths: Vec<PathBuf> = Vec::new();
+    let mut cache_hits: usize = 0;
+    let mut cache_misses: usize = 0;
+    let mut spilled_object_bytes: u64 = 0;
 
     // Collect trap diagnostic strings as rodata symbols.
     let mut trap_msgs: Vec<(String, cranelift_module::DataId)> = Vec::new();
@@ -638,10 +764,24 @@ pub fn compile_native_object(
         let mut region_func_ids: Vec<FuncId> = Vec::with_capacity(plan.regions.len());
         let mut pc_to_region_fn: Vec<(u64, FuncId)> = Vec::with_capacity(program.blocks.len());
 
+        let spill_dir = if let Some(cdir) = &cfg.cache_dir {
+            let rdir = cdir.join("velocity_regions");
+            fs::create_dir_all(&rdir)
+                .map_err(|e| format!("create velocity_regions dir {}: {e}", rdir.display()))?;
+            Some(rdir)
+        } else {
+            None
+        };
+        let region_linkage = if spill_dir.is_some() {
+            Linkage::Import
+        } else {
+            Linkage::Local
+        };
+
         for region in &plan.regions {
             let sym = format!("chimera_region_{}", region.id);
             let fid = module
-                .declare_function(&sym, Linkage::Local, &region_sig)
+                .declare_function(&sym, region_linkage, &region_sig)
                 .map_err(|e| format!("declare {sym}: {e}"))?;
             region_func_ids.push(fid);
             for &pc in &region.entry_pcs {
@@ -651,74 +791,207 @@ pub fn compile_native_object(
         pc_to_region_fn.sort_by_key(|(pc, _)| *pc);
         pc_to_region_fn.dedup_by_key(|(pc, _)| *pc);
 
-        // Compile each region independently and immediately clear Cranelift context.
-        for (region, &fid) in plan.regions.iter().zip(region_func_ids.iter()) {
-            ctx.func.signature = region_sig.clone();
-            let mut local_block_map: BTreeMap<Key, ClBlock> = BTreeMap::new();
-            let mut local_pc_list: Vec<(u64, ClBlock)> = Vec::new();
-            {
-                let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
-                let entry_cl = b.create_block();
-                b.append_block_params_for_function_params(entry_cl);
-
-                let mut region_blocks: Vec<&chimera_ir::Block> =
-                    Vec::with_capacity(region.block_indices.len());
-                for &idx in &region.block_indices {
-                    let ir_blk = &program.blocks[idx];
-                    let clb = b.create_block();
-                    if local_block_map.insert(ir_blk.key.clone(), clb).is_some() {
-                        return Err(format!("duplicate IR block key {:?}", ir_blk.key));
-                    }
-                    if ir_blk.key.context.is_empty() {
-                        local_pc_list.push((ir_blk.key.pc, clb));
-                    }
-                    region_blocks.push(ir_blk);
-                }
-                local_pc_list.sort_by_key(|(pc, _)| *pc);
-                local_pc_list.dedup_by_key(|(pc, _)| *pc);
-
-                let rt_refs = import_rt_refs(&mut module, &rt, b.func);
-                let scratch_slot = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    32,
-                    4,
-                ));
-
-                b.switch_to_block(entry_cl);
-                let vm_ptr = b.block_params(entry_cl)[0];
-                let entry_pc = b.block_params(entry_cl)[1];
-                let out_next_pc_ptr = b.block_params(entry_cl)[2];
-
-                emit_pc_bsearch(
-                    &mut b,
-                    entry_pc,
-                    &local_pc_list,
-                    entry_pc,
-                    rt_refs.fault,
-                    Some(out_next_pc_ptr),
+        if let Some(rdir) = spill_dir {
+            // VELOCITY bounded-memory disk-spilled per-region compilation with selective invalidation:
+            // Each Tarjan-SCC region compiles inside a short-lived ObjectModule that is emitted to
+            // `<cache_dir>/velocity_regions/<key>.o` and immediately dropped, bounding Cranelift RAM
+            // to O(region_budget) regardless of total program basic-block count.
+            let pid = std::process::id();
+            for region in &plan.regions {
+                let key = velocity_region_cache_key(
+                    triple_str,
+                    cfg.opt_level,
+                    region.id,
+                    region.content_hash,
                 );
+                let obj_path = rdir.join(format!("{key}.o"));
+                if let Ok(meta) = fs::metadata(&obj_path) {
+                    if meta.is_file() && meta.len() > 64 {
+                        cache_hits += 1;
+                        spilled_object_bytes += meta.len();
+                        extra_object_paths.push(obj_path);
+                        continue;
+                    }
+                }
+                cache_misses += 1;
+                let sym = format!("chimera_region_{}", region.id);
+                let robj_builder = ObjectBuilder::new(
+                    Arc::clone(&isa),
+                    sym.clone(),
+                    cranelift_module::default_libcall_names(),
+                )
+                .map_err(|e| format!("ObjectBuilder {sym}: {e}"))?;
+                let mut rmod = ObjectModule::new(robj_builder);
+                let r_rt = declare_rt_funcs(&mut rmod)?;
+                let rfid = rmod
+                    .declare_function(&sym, Linkage::Export, &region_sig)
+                    .map_err(|e| format!("declare export {sym}: {e}"))?;
+                let mut r_msg_idx = 0usize;
+                let mut r_alloc_msg = |m: &mut ObjectModule,
+                                       text: &str|
+                 -> Result<cranelift_module::DataId, String> {
+                    let msym = format!(".Lchimera_r{}_msg_{}", region.id, r_msg_idx);
+                    r_msg_idx += 1;
+                    let did = m
+                        .declare_data(&msym, Linkage::Local, false, false)
+                        .map_err(|e| format!("declare msg: {e}"))?;
+                    let mut dd = DataDescription::new();
+                    let mut bytes = text.as_bytes().to_vec();
+                    bytes.push(0);
+                    dd.define(bytes.into_boxed_slice());
+                    m.define_data(did, &dd)
+                        .map_err(|e| format!("define msg: {e}"))?;
+                    Ok(did)
+                };
+                let mut rctx = rmod.make_context();
+                rctx.func.signature = region_sig.clone();
+                let mut local_block_map: BTreeMap<Key, ClBlock> = BTreeMap::new();
+                let mut local_pc_list: Vec<(u64, ClBlock)> = Vec::new();
+                {
+                    let mut b = FunctionBuilder::new(&mut rctx.func, &mut fb_ctx);
+                    let entry_cl = b.create_block();
+                    b.append_block_params_for_function_params(entry_cl);
 
-                lower_blocks_into_func(
-                    &mut b,
-                    &mut module,
-                    &mut alloc_msg,
-                    &region_blocks,
-                    &local_block_map,
-                    &all_known_keys,
-                    &reg_map,
-                    vm_ptr,
-                    scratch_slot,
-                    &rt_refs,
-                    LoweringMode::Modular { out_next_pc_ptr },
-                )?;
+                    let mut region_blocks: Vec<&chimera_ir::Block> =
+                        Vec::with_capacity(region.block_indices.len());
+                    for &idx in &region.block_indices {
+                        let ir_blk = &program.blocks[idx];
+                        let clb = b.create_block();
+                        if local_block_map.insert(ir_blk.key.clone(), clb).is_some() {
+                            return Err(format!("duplicate IR block key {:?}", ir_blk.key));
+                        }
+                        if ir_blk.key.context.is_empty() {
+                            local_pc_list.push((ir_blk.key.pc, clb));
+                        }
+                        region_blocks.push(ir_blk);
+                    }
+                    local_pc_list.sort_by_key(|(pc, _)| *pc);
+                    local_pc_list.dedup_by_key(|(pc, _)| *pc);
 
-                b.seal_all_blocks();
-                b.finalize();
+                    let rt_refs = import_rt_refs(&mut rmod, &r_rt, b.func);
+                    let scratch_slot = b.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        32,
+                        4,
+                    ));
+
+                    b.switch_to_block(entry_cl);
+                    let vm_ptr = b.block_params(entry_cl)[0];
+                    let entry_pc = b.block_params(entry_cl)[1];
+                    let out_next_pc_ptr = b.block_params(entry_cl)[2];
+
+                    emit_pc_bsearch(
+                        &mut b,
+                        entry_pc,
+                        &local_pc_list,
+                        entry_pc,
+                        rt_refs.fault,
+                        Some(out_next_pc_ptr),
+                    );
+
+                    lower_blocks_into_func(
+                        &mut b,
+                        &mut rmod,
+                        &mut r_alloc_msg,
+                        &region_blocks,
+                        &local_block_map,
+                        &all_known_keys,
+                        &reg_map,
+                        vm_ptr,
+                        scratch_slot,
+                        &rt_refs,
+                        LoweringMode::Modular { out_next_pc_ptr },
+                    )?;
+
+                    b.seal_all_blocks();
+                    b.finalize();
+                }
+                rmod.define_function(rfid, &mut rctx)
+                    .map_err(|e| format!("Cranelift define_function region_{}: {e}", region.id))?;
+                rmod.clear_context(&mut rctx);
+                let rbytes = rmod
+                    .finish()
+                    .emit()
+                    .map_err(|e| format!("Cranelift emit region_{}: {e}", region.id))?;
+                spilled_object_bytes += rbytes.len() as u64;
+                let tmp_path = rdir.join(format!("{key}.{pid}.tmp"));
+                fs::write(&tmp_path, &rbytes)
+                    .map_err(|e| format!("write region obj {}: {e}", tmp_path.display()))?;
+                fs::rename(&tmp_path, &obj_path)
+                    .map_err(|e| format!("commit region obj {}: {e}", obj_path.display()))?;
+                extra_object_paths.push(obj_path);
             }
-            module
-                .define_function(fid, &mut ctx)
-                .map_err(|e| format!("Cranelift define_function region_{}: {e}", region.id))?;
-            module.clear_context(&mut ctx);
+        } else {
+            // In-memory multi-region path: compile each region independently and clear context.
+            for (region, &fid) in plan.regions.iter().zip(region_func_ids.iter()) {
+                cache_misses += 1;
+                ctx.func.signature = region_sig.clone();
+                let mut local_block_map: BTreeMap<Key, ClBlock> = BTreeMap::new();
+                let mut local_pc_list: Vec<(u64, ClBlock)> = Vec::new();
+                {
+                    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+                    let entry_cl = b.create_block();
+                    b.append_block_params_for_function_params(entry_cl);
+
+                    let mut region_blocks: Vec<&chimera_ir::Block> =
+                        Vec::with_capacity(region.block_indices.len());
+                    for &idx in &region.block_indices {
+                        let ir_blk = &program.blocks[idx];
+                        let clb = b.create_block();
+                        if local_block_map.insert(ir_blk.key.clone(), clb).is_some() {
+                            return Err(format!("duplicate IR block key {:?}", ir_blk.key));
+                        }
+                        if ir_blk.key.context.is_empty() {
+                            local_pc_list.push((ir_blk.key.pc, clb));
+                        }
+                        region_blocks.push(ir_blk);
+                    }
+                    local_pc_list.sort_by_key(|(pc, _)| *pc);
+                    local_pc_list.dedup_by_key(|(pc, _)| *pc);
+
+                    let rt_refs = import_rt_refs(&mut module, &rt, b.func);
+                    let scratch_slot = b.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        32,
+                        4,
+                    ));
+
+                    b.switch_to_block(entry_cl);
+                    let vm_ptr = b.block_params(entry_cl)[0];
+                    let entry_pc = b.block_params(entry_cl)[1];
+                    let out_next_pc_ptr = b.block_params(entry_cl)[2];
+
+                    emit_pc_bsearch(
+                        &mut b,
+                        entry_pc,
+                        &local_pc_list,
+                        entry_pc,
+                        rt_refs.fault,
+                        Some(out_next_pc_ptr),
+                    );
+
+                    lower_blocks_into_func(
+                        &mut b,
+                        &mut module,
+                        &mut alloc_msg,
+                        &region_blocks,
+                        &local_block_map,
+                        &all_known_keys,
+                        &reg_map,
+                        vm_ptr,
+                        scratch_slot,
+                        &rt_refs,
+                        LoweringMode::Modular { out_next_pc_ptr },
+                    )?;
+
+                    b.seal_all_blocks();
+                    b.finalize();
+                }
+                module
+                    .define_function(fid, &mut ctx)
+                    .map_err(|e| format!("Cranelift define_function region_{}: {e}", region.id))?;
+                module.clear_context(&mut ctx);
+            }
         }
 
         // Emit flat sorted `.data.rel.ro` dispatch table: M entries of (u64 pc, fn_ptr region_fn).
@@ -903,6 +1176,22 @@ pub fn compile_native_object(
         .emit()
         .map_err(|e| format!("Cranelift object emit failed: {e}"))?;
 
+    let compile_ms = t_compile.elapsed().as_millis() as u64;
+    if plan.regions.len() <= 1 {
+        cache_misses = 1;
+    }
+    let telemetry = VelocityTelemetry {
+        partition_ms,
+        compile_ms,
+        total_blocks: program.blocks.len(),
+        region_count,
+        cache_hits,
+        cache_misses,
+        spilled_object_bytes,
+        peak_rss_kib: read_peak_rss_kib(),
+        cgroup_memory_bytes: read_cgroup_memory_bytes(),
+    };
+
     let runtime_c = emit_runtime_c(program, &reg_map);
     Ok(CraneliftArtifact {
         object_bytes,
@@ -911,6 +1200,8 @@ pub fn compile_native_object(
         block_count: program.blocks.len(),
         region_count,
         region_hashes,
+        extra_object_paths,
+        telemetry,
     })
 }
 
@@ -3069,7 +3360,18 @@ pub fn link_native_binary_with_opts(
     for cfile in &opts.extra_c_files {
         cmd.arg(cfile);
     }
-    cmd.arg(&guest_o);
+    let objs_rsp = out_path.with_extension("objs.rsp");
+    if artifact.extra_object_paths.is_empty() {
+        cmd.arg(&guest_o);
+    } else {
+        let mut rsp = String::new();
+        rsp.push_str(&format!("{}\n", guest_o.display()));
+        for p in &artifact.extra_object_paths {
+            rsp.push_str(&format!("{}\n", p.display()));
+        }
+        fs::write(&objs_rsp, rsp).map_err(|e| format!("write objs.rsp: {e}"))?;
+        cmd.arg(format!("@{}", objs_rsp.display()));
+    }
     for ld in &opts.lib_dirs {
         cmd.arg("-L").arg(ld);
     }
@@ -3088,6 +3390,7 @@ pub fn link_native_binary_with_opts(
         .map_err(|e| format!("invoke linker {compiler}: {e}"))?;
     let _ = fs::remove_file(&guest_o);
     let _ = fs::remove_file(&rt_c);
+    let _ = fs::remove_file(&objs_rsp);
     if !out.status.success() {
         return Err(format!(
             "Cranelift {} link failed: {}",

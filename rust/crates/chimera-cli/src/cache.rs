@@ -282,6 +282,19 @@ pub fn read_verified_cache(cache_dir: &Path, key: &str) -> Option<CraneliftArtif
         return None;
     }
 
+    let extra_object_paths: Vec<PathBuf> = meta
+        .get("extra_object_paths")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| p.as_str().map(PathBuf::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    if extra_object_paths.iter().any(|p| !p.is_file()) {
+        return None;
+    }
+
     Some(CraneliftArtifact {
         object_bytes: obj_bytes,
         runtime_c: rt_str,
@@ -289,6 +302,8 @@ pub fn read_verified_cache(cache_dir: &Path, key: &str) -> Option<CraneliftArtif
         block_count,
         region_count,
         region_hashes,
+        extra_object_paths,
+        telemetry: chimera_codegen::VelocityTelemetry::default(),
     })
 }
 
@@ -314,6 +329,11 @@ pub fn write_verified_cache(cache_dir: &Path, key: &str, art: &CraneliftArtifact
         "obj_sha256": Sha256::digest_hex(&art.object_bytes),
         "rt_sha256": Sha256::digest_hex(art.runtime_c.as_bytes()),
         "region_hashes": art.region_hashes,
+        "extra_object_paths": art
+            .extra_object_paths
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect::<Vec<String>>(),
     });
     let Ok(meta_json) = serde_json::to_vec_pretty(&meta) else {
         return;
@@ -432,6 +452,8 @@ mod tests {
             block_count: 12,
             region_count: 2,
             region_hashes: vec![0x1111, 0x2222],
+            extra_object_paths: Vec::new(),
+            telemetry: chimera_codegen::VelocityTelemetry::default(),
         };
         let key = "deadbeef01";
         write_verified_cache(&dir, key, &art);

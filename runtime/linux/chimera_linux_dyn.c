@@ -2114,6 +2114,8 @@ static int dispatch_libc_or_libm(
     return 0;
 }
 
+__attribute__((weak)) int chimera_typed_ffi_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, uint64_t *next_pc_out) { (void)vm; (void)stub; (void)pc; (void)next_pc_out; return 0; }
+
 int chimera_host_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, uint64_t *next_pc_out) {
     if (!vm || !stub || !stub->symbol || !next_pc_out) {
         return 0;
@@ -2127,6 +2129,9 @@ int chimera_host_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
     }
     if (strncmp(lib, "libvulkan", 9) == 0) {
         return chimera_vulkan_thunk(vm, stub, pc, next_pc_out);
+    }
+    if (chimera_typed_ffi_thunk(vm, stub, pc, next_pc_out)) {
+        return 1;
     }
 
     ensure_stdio_table();

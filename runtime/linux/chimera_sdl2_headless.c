@@ -33,7 +33,7 @@
 #define SDL_HEADLESS_MAX_W 1280
 #define SDL_HEADLESS_MAX_H 720
 #define SDL_HEADLESS_MAX_SURFACES 4096
-#define SDL_HEADLESS_MAX_TEXTURES 16384
+#define SDL_HEADLESS_MAX_TEXTURES 32768
 #define SDL_HEADLESS_MAX_RWOPS 256
 
 extern uint64_t chimera_win32_heap_alloc(ChimeraVm *vm, size_t size) __attribute__((weak));
@@ -60,6 +60,7 @@ typedef struct {
     int h;
     uint32_t *pixels;
     uint64_t guest_va;
+    int blend_mode;
 } HeadlessTexture;
 
 typedef struct {
@@ -92,6 +93,8 @@ typedef struct {
     uint64_t window_va;
     uint64_t renderer_va;
     uint64_t keystate_va;
+    uint64_t render_target_va;
+    int audio_is_win64;
     uint64_t err_va;
     uint8_t keystate[SDL_HEADLESS_KEYSTATE_LEN];
 
@@ -281,40 +284,60 @@ static HeadlessRwOps *find_rwops(uint64_t va) {
 }
 
 static void fb_fill_rect(int x, int y, int w, int h, uint32_t rgba) {
-    if (!g_sdl.fb) return;
-    int max_w = g_sdl.logical_w > 0 ? g_sdl.logical_w : g_sdl.width;
-    int max_h = g_sdl.logical_h > 0 ? g_sdl.logical_h : g_sdl.height;
-    if (max_w > SDL_HEADLESS_MAX_W) max_w = SDL_HEADLESS_MAX_W;
-    if (max_h > SDL_HEADLESS_MAX_H) max_h = SDL_HEADLESS_MAX_H;
+    if (!g_sdl.fb || w <= 0 || h <= 0) return;
+    HeadlessTexture *rt = g_sdl.render_target_va ? find_texture(g_sdl.render_target_va) : NULL;
+    uint32_t *dst_buf = (rt && rt->pixels) ? rt->pixels : g_sdl.fb;
+    int stride = (rt && rt->pixels) ? rt->w : SDL_HEADLESS_MAX_W;
+    int max_w = (rt && rt->pixels) ? rt->w : (g_sdl.logical_w > 0 ? g_sdl.logical_w : g_sdl.width);
+    int max_h = (rt && rt->pixels) ? rt->h : (g_sdl.logical_h > 0 ? g_sdl.logical_h : g_sdl.height);
+    if (!rt) {
+        if (max_w > SDL_HEADLESS_MAX_W) max_w = SDL_HEADLESS_MAX_W;
+        if (max_h > SDL_HEADLESS_MAX_H) max_h = SDL_HEADLESS_MAX_H;
+    }
     int x0 = x < 0 ? 0 : x;
     int y0 = y < 0 ? 0 : y;
     int x1 = x + w > max_w ? max_w : x + w;
     int y1 = y + h > max_h ? max_h : y + h;
     for (int py = y0; py < y1; py++) {
-        uint32_t *row = g_sdl.fb + (size_t)py * (size_t)SDL_HEADLESS_MAX_W;
+        uint32_t *row = dst_buf + (size_t)py * (size_t)stride;
         for (int px = x0; px < x1; px++) {
             row[px] = rgba;
         }
     }
 }
 
-static void fb_blit_texture(const HeadlessTexture *tex, int dx, int dy, int dw, int dh) {
+static void fb_blit_texture_rect(const HeadlessTexture *tex, int sx0, int sy0, int sw, int sh,
+                                 int dx, int dy, int dw, int dh) {
     if (!g_sdl.fb || !tex || !tex->pixels || tex->w <= 0 || tex->h <= 0 || dw <= 0 || dh <= 0) return;
-    int max_w = g_sdl.logical_w > 0 ? g_sdl.logical_w : g_sdl.width;
-    int max_h = g_sdl.logical_h > 0 ? g_sdl.logical_h : g_sdl.height;
-    if (max_w > SDL_HEADLESS_MAX_W) max_w = SDL_HEADLESS_MAX_W;
-    if (max_h > SDL_HEADLESS_MAX_H) max_h = SDL_HEADLESS_MAX_H;
+    if (sw <= 0) { sx0 = 0; sw = tex->w; }
+    if (sh <= 0) { sy0 = 0; sh = tex->h; }
+    HeadlessTexture *rt = g_sdl.render_target_va ? find_texture(g_sdl.render_target_va) : NULL;
+    uint32_t *dst_buf = (rt && rt->pixels) ? rt->pixels : g_sdl.fb;
+    int stride = (rt && rt->pixels) ? rt->w : SDL_HEADLESS_MAX_W;
+    int max_w = (rt && rt->pixels) ? rt->w : (g_sdl.logical_w > 0 ? g_sdl.logical_w : g_sdl.width);
+    int max_h = (rt && rt->pixels) ? rt->h : (g_sdl.logical_h > 0 ? g_sdl.logical_h : g_sdl.height);
+    if (!rt) {
+        if (max_w > SDL_HEADLESS_MAX_W) max_w = SDL_HEADLESS_MAX_W;
+        if (max_h > SDL_HEADLESS_MAX_H) max_h = SDL_HEADLESS_MAX_H;
+    }
+    int use_alpha = (tex->blend_mode != 0);
     for (int y = 0; y < dh; y++) {
         int py = dy + y;
         if (py < 0 || py >= max_h) continue;
-        int sy = (y * tex->h) / dh;
+        int sy = sy0 + (int)(((int64_t)y * sh) / dh);
+        if (sy < 0) sy = 0;
+        if (sy >= tex->h) sy = tex->h - 1;
+        uint32_t *drow = dst_buf + (size_t)py * (size_t)stride;
+        const uint32_t *srow = tex->pixels + (size_t)sy * (size_t)tex->w;
         for (int x = 0; x < dw; x++) {
             int px = dx + x;
             if (px < 0 || px >= max_w) continue;
-            int sx = (x * tex->w) / dw;
-            uint32_t spx = tex->pixels[(size_t)sy * (size_t)tex->w + (size_t)sx];
-            if ((spx >> 24) != 0U) {
-                g_sdl.fb[(size_t)py * (size_t)SDL_HEADLESS_MAX_W + (size_t)px] = spx;
+            int sx = sx0 + (int)(((int64_t)x * sw) / dw);
+            if (sx < 0) sx = 0;
+            if (sx >= tex->w) sx = tex->w - 1;
+            uint32_t spx = srow[sx];
+            if (!use_alpha || (spx >> 24) != 0U) {
+                drow[px] = spx | 0xFF000000U;
             }
         }
     }
@@ -474,7 +497,17 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
         sdl_ret(vm, 0ULL);
     } else if (strcmp(sym, "SDL_RenderCopy") == 0 || strcmp(sym, "SDL_RenderCopyEx") == 0) {
         HeadlessTexture *tex = find_texture(a1);
-        int dx = 0, dy = 0, dw = g_sdl.logical_w, dh = g_sdl.logical_h;
+        int sx = 0, sy = 0, sw = 0, sh = 0;
+        if (a2 != 0ULL) {
+            sx = (int)(int32_t)chimera_rt_load(vm, a2 + 0, 4, pc);
+            sy = (int)(int32_t)chimera_rt_load(vm, a2 + 4, 4, pc);
+            sw = (int)(int32_t)chimera_rt_load(vm, a2 + 8, 4, pc);
+            sh = (int)(int32_t)chimera_rt_load(vm, a2 + 12, 4, pc);
+        }
+        HeadlessTexture *rt = g_sdl.render_target_va ? find_texture(g_sdl.render_target_va) : NULL;
+        int dx = 0, dy = 0;
+        int dw = rt ? rt->w : (g_sdl.logical_w > 0 ? g_sdl.logical_w : g_sdl.width);
+        int dh = rt ? rt->h : (g_sdl.logical_h > 0 ? g_sdl.logical_h : g_sdl.height);
         if (a3 != 0ULL) {
             dx = (int)(int32_t)chimera_rt_load(vm, a3 + 0, 4, pc);
             dy = (int)(int32_t)chimera_rt_load(vm, a3 + 4, 4, pc);
@@ -482,7 +515,7 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
             dh = (int)(int32_t)chimera_rt_load(vm, a3 + 12, 4, pc);
         }
         if (tex) {
-            fb_blit_texture(tex, dx, dy, dw, dh);
+            fb_blit_texture_rect(tex, sx, sy, sw, sh, dx, dy, dw, dh);
         } else {
             fb_fill_rect(dx, dy, dw, dh, 0xFFCCDDEEU);
         }
@@ -490,7 +523,7 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
         sdl_ret(vm, 0ULL);
     } else if (strcmp(sym, "SDL_RenderPresent") == 0) {
         g_sdl.frame_count++;
-        if (getenv("CANOPUS_SDL_PROGRESS")) fprintf(stderr, "[progress] frame=%u draw_ops=%u\n", g_sdl.frame_count, g_sdl.draw_ops_total);
+        if (getenv("CANOPUS_SDL_PROGRESS")) fprintf(stderr, "[progress] frame=%u draw_ops=%u nonblack=%u\n", g_sdl.frame_count, g_sdl.draw_ops_total, g_sdl.nonblack_pixels_last);
         int w = g_sdl.logical_w > 0 ? g_sdl.logical_w : g_sdl.width;
         int h = g_sdl.logical_h > 0 ? g_sdl.logical_h : g_sdl.height;
         uint32_t nonblack = 0;
@@ -520,7 +553,8 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
             uint64_t buf_va = chimera_rt_alloc_arena(vm, chunk_bytes, 16);
             if (buf_va != 0ULL) {
                 uint64_t cb_args[3] = { g_sdl.audio_userdata, buf_va, chunk_bytes };
-                chimera_guest_call_sysv(vm, g_sdl.audio_callback_pc, 3, cb_args);
+                if (g_sdl.audio_is_win64) chimera_guest_call_win64(vm, g_sdl.audio_callback_pc, 3, cb_args);
+                else chimera_guest_call_sysv(vm, g_sdl.audio_callback_pc, 3, cb_args);
                 uint8_t *host_buf = chimera_rt_host_ptr(vm, buf_va, chunk_bytes, 0, pc);
                 if (host_buf) sdl_audio_append(host_buf, chunk_bytes);
             }
@@ -541,8 +575,8 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
         sdl_ret(vm, g_sdl.keystate_va);
     } else if (strcmp(sym, "SDL_PollEvent") == 0) {
         update_synthetic_input(vm, pc);
-        if (!g_sdl.quit_sent && g_sdl.frame_count >= g_sdl.max_frames) {
-            g_sdl.quit_sent = 1;
+        if (g_sdl.frame_count >= g_sdl.max_frames && g_sdl.quit_sent < 8) {
+            g_sdl.quit_sent++;
             if (a0 != 0ULL) {
                 for (uint64_t off = 0; off < 56; off += 8) {
                     chimera_rt_store(vm, a0 + off, 8, 0ULL, pc);
@@ -705,6 +739,7 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
             }
         }
         g_sdl.audio_open = 1;
+        g_sdl.audio_is_win64 = is_win64;
         g_sdl.audio_paused = 1;
         sdl_ret(vm, (strcmp(sym, "SDL_OpenAudioDevice") == 0) ? 1ULL : 0ULL);
     } else if (strcmp(sym, "SDL_PauseAudio") == 0) {
@@ -730,9 +765,16 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
                strcmp(sym, "SDL_FreeCursor") == 0 || strcmp(sym, "SDL_GameControllerClose") == 0 ||
                strcmp(sym, "SDL_HapticClose") == 0) {
         sdl_ret(vm, 0ULL);
-    } else if (strcmp(sym, "SDL_SetRenderDrawBlendMode") == 0 || strcmp(sym, "SDL_SetRenderTarget") == 0 ||
+    } else if (strcmp(sym, "SDL_SetRenderTarget") == 0) {
+        g_sdl.render_target_va = a1;
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_SetTextureBlendMode") == 0) {
+        HeadlessTexture *t = find_texture(a0);
+        if (t) t->blend_mode = (int)a1;
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_SetRenderDrawBlendMode") == 0 ||
                strcmp(sym, "SDL_RenderSetClipRect") == 0 || strcmp(sym, "SDL_SetTextureAlphaMod") == 0 ||
-               strcmp(sym, "SDL_SetTextureBlendMode") == 0 || strcmp(sym, "SDL_SetTextureColorMod") == 0 ||
+               strcmp(sym, "SDL_SetTextureColorMod") == 0 ||
                strcmp(sym, "SDL_LockSurface") == 0 || strcmp(sym, "SDL_CaptureMouse") == 0 ||
                strcmp(sym, "SDL_SetError") == 0) {
         sdl_ret(vm, 0ULL);
@@ -837,8 +879,8 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
     } else if (strcmp(sym, "SDL_FreeFormat") == 0) {
         sdl_ret(vm, 0ULL);
     } else if (strcmp(sym, "SDL_MapRGBA") == 0) {
-        uint32_t c = ((uint32_t)(a4 & 0xFFU) << 24) | ((uint32_t)(a1 & 0xFFU) << 16) |
-                     ((uint32_t)(a2 & 0xFFU) << 8) | (uint32_t)(a3 & 0xFFU);
+        uint32_t c = ((uint32_t)(a4 & 0xFFU) << 24) | ((uint32_t)(a3 & 0xFFU) << 16) |
+                     ((uint32_t)(a2 & 0xFFU) << 8) | (uint32_t)(a1 & 0xFFU);
         sdl_ret(vm, (uint64_t)c);
     } else if (strcmp(sym, "SDL_GetRGBA") == 0) {
         uint32_t px = (uint32_t)a0;

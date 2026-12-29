@@ -181,7 +181,8 @@ fn discover_rip_rel_code_ptrs(image: &LoadedImage, max_targets: usize) -> Vec<u6
                 if cand != image.image_base && image.is_executable(cand) {
                     if let Some(code_slice) = read_exec_slice(image, cand, 15) {
                         if code_slice[0] != 0xCC {
-                            let mut cdec = Decoder::with_ip(64, code_slice, cand, DecoderOptions::NONE);
+                            let mut cdec =
+                                Decoder::with_ip(64, code_slice, cand, DecoderOptions::NONE);
                             if !cdec.decode().is_invalid() {
                                 targets.insert(cand);
                                 if targets.len() >= max_targets {
@@ -199,7 +200,11 @@ fn discover_rip_rel_code_ptrs(image: &LoadedImage, max_targets: usize) -> Vec<u6
 
 /// Discover function entry seeds from the actual Windows PE32+ Exception Directory
 /// (`IMAGE_DIRECTORY_ENTRY_EXCEPTION`, `.pdata` `RUNTIME_FUNCTION` table).
-fn discover_pe_pdata_seeds(image: &LoadedImage, raw_pe: Option<&[u8]>, max_targets: usize) -> Vec<u64> {
+fn discover_pe_pdata_seeds(
+    image: &LoadedImage,
+    raw_pe: Option<&[u8]>,
+    max_targets: usize,
+) -> Vec<u64> {
     let Some(raw) = raw_pe else {
         return Vec::new();
     };
@@ -228,7 +233,8 @@ fn discover_pe_pdata_seeds(image: &LoadedImage, raw_pe: Option<&[u8]>, max_targe
         return Vec::new();
     }
     let exc_rva = u32::from_le_bytes(raw[exc_dir_off..exc_dir_off + 4].try_into().unwrap()) as u64;
-    let exc_size = u32::from_le_bytes(raw[exc_dir_off + 4..exc_dir_off + 8].try_into().unwrap()) as usize;
+    let exc_size =
+        u32::from_le_bytes(raw[exc_dir_off + 4..exc_dir_off + 8].try_into().unwrap()) as usize;
     if exc_rva == 0 || exc_size < 12 {
         return Vec::new();
     }

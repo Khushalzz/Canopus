@@ -9,7 +9,9 @@
 use crate::pcode_rules::{gpr_info, is_x87_instruction, vec_reg_info, PcodeRuleTable};
 use chimera_ir::ir::VValue;
 use chimera_ir::{Atom, Effect, Ty, Value};
-use iced_x86::{Decoder, DecoderOptions, EncodingKind, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{
+    Decoder, DecoderOptions, EncodingKind, Instruction, MemorySize, Mnemonic, OpKind, Register,
+};
 
 /// Outcome of lowering a single instruction via `iced-x86`.
 pub enum IcedLowerOutcome {
@@ -483,22 +485,412 @@ pub fn try_lower_iced(
     // Consult shared Ghidra P-code rule table for provenance & opt-in gates.
     let _rule = PcodeRuleTable::global().lookup_iced(&insn);
 
-    // Fail closed on x87 (opt-in only) and AVX-512 / EVEX / XOP.
-    if is_x87_instruction(&insn)
-        && !matches!(
-            insn.mnemonic(),
-            Mnemonic::Fninit
-                | Mnemonic::Finit
-                | Mnemonic::Wait
-                | Mnemonic::Fnclex
-                | Mnemonic::Fclex
-                | Mnemonic::Fnstcw
-                | Mnemonic::Fstcw
-                | Mnemonic::Fldcw
-                | Mnemonic::Fnstsw
-                | Mnemonic::Fstsw
-        )
-    {
+    // Architectural x87 80-bit FPU stack lowering (backed by soft-float binary128 + exact 80-bit tbyte).
+    if is_x87_instruction(&insn) {
+        let st_idx = |r: Register| -> Option<u8> {
+            match r {
+                Register::ST0 => Some(0),
+                Register::ST1 => Some(1),
+                Register::ST2 => Some(2),
+                Register::ST3 => Some(3),
+                Register::ST4 => Some(4),
+                Register::ST5 => Some(5),
+                Register::ST6 => Some(6),
+                Register::ST7 => Some(7),
+                _ => None,
+            }
+        };
+        let mem_bytes = |ins: &Instruction| -> u8 {
+            match ins.memory_size() {
+                MemorySize::Int16 | MemorySize::UInt16 => 2,
+                MemorySize::Float32 | MemorySize::Int32 | MemorySize::UInt32 => 4,
+                MemorySize::Float64 | MemorySize::Int64 | MemorySize::UInt64 => 8,
+                MemorySize::Float80 => 10,
+                _ => 8,
+            }
+        };
+        let emit_x87 = |ctx: &mut LowerCtx<'_>,
+                        kind: &str,
+                        addr: Option<Atom>,
+                        msz: u8,
+                        ridx: u8,
+                        out: Option<Value>| {
+            ctx.effects.push(Effect::X87Op {
+                kind: kind.into(),
+                addr,
+                mem_size: msz,
+                reg_idx: ridx,
+                out,
+            });
+        };
+        let op0_is_mem = insn.op_count() >= 1 && insn.op_kind(0) == OpKind::Memory;
+        let op0_st = if insn.op_count() >= 1 && insn.op_kind(0) == OpKind::Register {
+            st_idx(insn.op0_register())
+        } else {
+            None
+        };
+        let op1_st = if insn.op_count() >= 2 && insn.op_kind(1) == OpKind::Register {
+            st_idx(insn.op1_register())
+        } else {
+            None
+        };
+        let msz = mem_bytes(&insn);
+        let mn = insn.mnemonic();
+        let handled = match mn {
+            Mnemonic::Fninit | Mnemonic::Finit => {
+                emit_x87(ctx, "fninit", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Wait | Mnemonic::Fnop => true,
+            Mnemonic::Fnclex | Mnemonic::Fclex => {
+                emit_x87(ctx, "fnclex", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fldcw if op0_is_mem => {
+                if let Some(a) = ctx.emit_mem_addr(&insn) {
+                    emit_x87(ctx, "fldcw", Some(a), 2, 0, None);
+                    true
+                } else {
+                    false
+                }
+            }
+            Mnemonic::Fnstcw | Mnemonic::Fstcw if op0_is_mem => {
+                if let Some(a) = ctx.emit_mem_addr(&insn) {
+                    emit_x87(ctx, "fnstcw", Some(a), 2, 0, None);
+                    true
+                } else {
+                    false
+                }
+            }
+            Mnemonic::Fnstsw | Mnemonic::Fstsw => {
+                if op0_is_mem {
+                    if let Some(a) = ctx.emit_mem_addr(&insn) {
+                        emit_x87(ctx, "fnstsw_mem", Some(a), 2, 0, None);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    let out = ctx.fresh(Ty::Bits(64));
+                    emit_x87(ctx, "fnstsw_ax", None, 0, 0, Some(out.clone()));
+                    ctx.write_gpr(Register::AX, LowerCtx::atom(out)).is_some()
+                }
+            }
+            Mnemonic::Ffree => {
+                emit_x87(ctx, "ffree", None, 0, op0_st.unwrap_or(0), None);
+                true
+            }
+            Mnemonic::Fld => {
+                if op0_is_mem {
+                    if let Some(a) = ctx.emit_mem_addr(&insn) {
+                        emit_x87(ctx, "fld_mem", Some(a), msz, 0, None);
+                        true
+                    } else {
+                        false
+                    }
+                } else if let Some(i) = op0_st {
+                    emit_x87(ctx, "fld_st", None, 0, i, None);
+                    true
+                } else {
+                    false
+                }
+            }
+            Mnemonic::Fild if op0_is_mem => {
+                if let Some(a) = ctx.emit_mem_addr(&insn) {
+                    emit_x87(ctx, "fild", Some(a), msz, 0, None);
+                    true
+                } else {
+                    false
+                }
+            }
+            Mnemonic::Fldz => {
+                emit_x87(ctx, "fldz", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fld1 => {
+                emit_x87(ctx, "fld1", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fldpi => {
+                emit_x87(ctx, "fldpi", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fldl2e => {
+                emit_x87(ctx, "fldl2e", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fldl2t => {
+                emit_x87(ctx, "fldl2t", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fldlg2 => {
+                emit_x87(ctx, "fldlg2", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fldln2 => {
+                emit_x87(ctx, "fldln2", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fst | Mnemonic::Fstp => {
+                let pop = mn == Mnemonic::Fstp;
+                if op0_is_mem {
+                    if let Some(a) = ctx.emit_mem_addr(&insn) {
+                        emit_x87(
+                            ctx,
+                            if pop { "fstp_mem" } else { "fst_mem" },
+                            Some(a),
+                            msz,
+                            0,
+                            None,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                } else if let Some(i) = op0_st {
+                    emit_x87(
+                        ctx,
+                        if pop { "fstp_st" } else { "fst_st" },
+                        None,
+                        0,
+                        i,
+                        None,
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            Mnemonic::Fist | Mnemonic::Fistp | Mnemonic::Fisttp if op0_is_mem => {
+                let op = match mn {
+                    Mnemonic::Fist => "fist",
+                    Mnemonic::Fistp => "fistp",
+                    _ => "fisttp",
+                };
+                if let Some(a) = ctx.emit_mem_addr(&insn) {
+                    emit_x87(ctx, op, Some(a), msz, 0, None);
+                    true
+                } else {
+                    false
+                }
+            }
+            Mnemonic::Fadd
+            | Mnemonic::Faddp
+            | Mnemonic::Fsub
+            | Mnemonic::Fsubp
+            | Mnemonic::Fsubr
+            | Mnemonic::Fsubrp
+            | Mnemonic::Fmul
+            | Mnemonic::Fmulp
+            | Mnemonic::Fdiv
+            | Mnemonic::Fdivp
+            | Mnemonic::Fdivr
+            | Mnemonic::Fdivrp => {
+                let base = match mn {
+                    Mnemonic::Fadd | Mnemonic::Faddp => "fadd",
+                    Mnemonic::Fsub | Mnemonic::Fsubp => "fsub",
+                    Mnemonic::Fsubr | Mnemonic::Fsubrp => "fsubr",
+                    Mnemonic::Fmul | Mnemonic::Fmulp => "fmul",
+                    Mnemonic::Fdiv | Mnemonic::Fdivp => "fdiv",
+                    _ => "fdivr",
+                };
+                let pop = matches!(
+                    mn,
+                    Mnemonic::Faddp
+                        | Mnemonic::Fsubp
+                        | Mnemonic::Fsubrp
+                        | Mnemonic::Fmulp
+                        | Mnemonic::Fdivp
+                        | Mnemonic::Fdivrp
+                );
+                if op0_is_mem {
+                    if let Some(a) = ctx.emit_mem_addr(&insn) {
+                        emit_x87(ctx, &format!("{base}_mem"), Some(a), msz, 0, None);
+                        true
+                    } else {
+                        false
+                    }
+                } else if pop {
+                    let i = op0_st.unwrap_or(1);
+                    emit_x87(ctx, &format!("{base}p"), None, 0, i, None);
+                    true
+                } else if op0_st == Some(0) {
+                    emit_x87(
+                        ctx,
+                        &format!("{base}_st0_sti"),
+                        None,
+                        0,
+                        op1_st.unwrap_or(1),
+                        None,
+                    );
+                    true
+                } else if let Some(i) = op0_st {
+                    emit_x87(ctx, &format!("{base}_sti_st0"), None, 0, i, None);
+                    true
+                } else {
+                    false
+                }
+            }
+            Mnemonic::Fiadd
+            | Mnemonic::Fisub
+            | Mnemonic::Fisubr
+            | Mnemonic::Fimul
+            | Mnemonic::Fidiv
+            | Mnemonic::Fidivr
+                if op0_is_mem =>
+            {
+                let op = match mn {
+                    Mnemonic::Fiadd => "fiadd",
+                    Mnemonic::Fisub => "fisub",
+                    Mnemonic::Fisubr => "fisubr",
+                    Mnemonic::Fimul => "fimul",
+                    Mnemonic::Fidiv => "fidiv",
+                    _ => "fidivr",
+                };
+                if let Some(a) = ctx.emit_mem_addr(&insn) {
+                    emit_x87(ctx, op, Some(a), msz, 0, None);
+                    true
+                } else {
+                    false
+                }
+            }
+            Mnemonic::Fchs => {
+                emit_x87(ctx, "fchs", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fabs => {
+                emit_x87(ctx, "fabs", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fsqrt => {
+                emit_x87(ctx, "fsqrt", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fsin => {
+                emit_x87(ctx, "fsin", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fcos => {
+                emit_x87(ctx, "fcos", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fsincos => {
+                emit_x87(ctx, "fsincos", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fptan => {
+                emit_x87(ctx, "fptan", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fpatan => {
+                emit_x87(ctx, "fpatan", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Frndint => {
+                emit_x87(ctx, "frndint", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fscale => {
+                emit_x87(ctx, "fscale", None, 0, 0, None);
+                true
+            }
+            Mnemonic::F2xm1 => {
+                emit_x87(ctx, "f2xm1", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fyl2x => {
+                emit_x87(ctx, "fyl2x", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fxch => {
+                let i = if op0_st == Some(0) {
+                    op1_st.unwrap_or(1)
+                } else {
+                    op0_st.unwrap_or(1)
+                };
+                emit_x87(ctx, "fxch", None, 0, i, None);
+                true
+            }
+            Mnemonic::Fcom | Mnemonic::Fcomp | Mnemonic::Fucom | Mnemonic::Fucomp => {
+                let pop = matches!(mn, Mnemonic::Fcomp | Mnemonic::Fucomp);
+                if op0_is_mem {
+                    if let Some(a) = ctx.emit_mem_addr(&insn) {
+                        emit_x87(
+                            ctx,
+                            if pop { "fcomp_mem" } else { "fcom_mem" },
+                            Some(a),
+                            msz,
+                            0,
+                            None,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    let i = if op0_st == Some(0) {
+                        op1_st.unwrap_or(1)
+                    } else {
+                        op0_st.unwrap_or(1)
+                    };
+                    emit_x87(
+                        ctx,
+                        if pop { "fcomp_st" } else { "fcom_st" },
+                        None,
+                        0,
+                        i,
+                        None,
+                    );
+                    true
+                }
+            }
+            Mnemonic::Fcompp | Mnemonic::Fucompp => {
+                emit_x87(ctx, "fcompp", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fcomi | Mnemonic::Fcomip | Mnemonic::Fucomi | Mnemonic::Fucomip => {
+                let pop = matches!(mn, Mnemonic::Fcomip | Mnemonic::Fucomip);
+                let i = if op0_st == Some(0) {
+                    op1_st.unwrap_or(1)
+                } else {
+                    op0_st.unwrap_or(1)
+                };
+                let packed = ctx.fresh(Ty::Bits(64));
+                emit_x87(
+                    ctx,
+                    if pop { "fcomip" } else { "fcomi" },
+                    None,
+                    0,
+                    i,
+                    Some(packed.clone()),
+                );
+                let pa = LowerCtx::atom(packed);
+                let zf_b = ctx.emit_alu("and", 64, pa.clone(), Atom::int(1, 64));
+                let zf = ctx.emit_eq(64, zf_b, Atom::int(1, 64));
+                let pf_b = ctx.emit_alu("and", 64, pa.clone(), Atom::int(2, 64));
+                let pf = ctx.emit_eq(64, pf_b, Atom::int(2, 64));
+                let cf_b = ctx.emit_alu("and", 64, pa, Atom::int(4, 64));
+                let cf = ctx.emit_eq(64, cf_b, Atom::int(4, 64));
+                ctx.write_flag("ZF", Some(zf));
+                ctx.write_flag("PF", Some(pf));
+                ctx.write_flag("CF", Some(cf));
+                ctx.write_flag("OF", Some(Atom::bool(false)));
+                ctx.write_flag("SF", Some(Atom::bool(false)));
+                true
+            }
+            Mnemonic::Ftst => {
+                emit_x87(ctx, "ftst", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fxam => {
+                emit_x87(ctx, "fxam", None, 0, 0, None);
+                true
+            }
+            _ => false,
+        };
+        if handled {
+            return IcedLowerOutcome::Continue { next_pc };
+        }
         return IcedLowerOutcome::Unsupported {
             len: insn.len(),
             text: format!("x87:{desc}"),

@@ -1018,6 +1018,11 @@ fn apply_effect(
             let width = bits_of(out.ty)?;
             frame.temps.insert(out.id, val & mask(width));
         }
+        Effect::X87Op { out, .. } => {
+            if let Some(o) = out {
+                frame.temps.insert(o.id, 0);
+            }
+        }
         Effect::VPmovmskb { out, src } => {
             let a = vatom(src, frame)?;
             let mut bits = 0u64;

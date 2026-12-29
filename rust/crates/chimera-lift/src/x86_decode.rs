@@ -948,31 +948,7 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
                 })
             }
         }
-        // x87 FPU 0xD8
-        0xD8 => {
-            let modrm = *bytes.get(pos)?;
-            pos += 1;
-            let op = match modrm {
-                0xC0..=0xC7 => Op::X87Arith {
-                    op: "add",
-                    st_index: modrm - 0xC0,
-                },
-                0xC8..=0xCF => Op::X87Arith {
-                    op: "mul",
-                    st_index: modrm - 0xC8,
-                },
-                0xE0..=0xE7 => Op::X87Arith {
-                    op: "sub",
-                    st_index: modrm - 0xE0,
-                },
-                0xF0..=0xF7 => Op::X87Arith {
-                    op: "div",
-                    st_index: modrm - 0xF0,
-                },
-                _ => Op::Unknown(bytes[..pos].to_vec()),
-            };
-            Some(DecodedInsn { pc, len: pos, op })
-        }
+
         _ => Some(DecodedInsn {
             pc,
             len: pos,

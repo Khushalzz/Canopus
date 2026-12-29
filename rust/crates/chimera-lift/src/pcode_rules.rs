@@ -215,6 +215,33 @@ pub fn is_x87_instruction(insn: &Instruction) -> bool {
             | Mnemonic::Fldcw
             | Mnemonic::Fninit
             | Mnemonic::Finit
+            | Mnemonic::Fsin
+            | Mnemonic::Fcos
+            | Mnemonic::Fsincos
+            | Mnemonic::Fptan
+            | Mnemonic::Fpatan
+            | Mnemonic::Frndint
+            | Mnemonic::Fscale
+            | Mnemonic::F2xm1
+            | Mnemonic::Fyl2x
+            | Mnemonic::Fldpi
+            | Mnemonic::Fldl2e
+            | Mnemonic::Fldl2t
+            | Mnemonic::Fldlg2
+            | Mnemonic::Fldln2
+            | Mnemonic::Ffree
+            | Mnemonic::Ftst
+            | Mnemonic::Fxam
+            | Mnemonic::Fnclex
+            | Mnemonic::Fclex
+            | Mnemonic::Wait
+            | Mnemonic::Fnop
+            | Mnemonic::Fisub
+            | Mnemonic::Fisubr
+            | Mnemonic::Fimul
+            | Mnemonic::Fidiv
+            | Mnemonic::Fidivr
+            | Mnemonic::Fstcw
     ) {
         return true;
     }

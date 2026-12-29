@@ -91,6 +91,7 @@ struct RtFuncs {
     vf32_cmp: FuncId,
     vlegacy: FuncId,
     vscalar: FuncId,
+    x87: FuncId,
     syscall: FuncId,
     dispatch_stub: FuncId,
 }
@@ -181,6 +182,11 @@ fn declare_rt_funcs(module: &mut ObjectModule) -> Result<RtFuncs, String> {
         vf32_cmp: decl("chimera_rt_vf32_cmp", &[i64t, i64t], Some(i64t))?,
         vlegacy: decl("chimera_rt_vlegacy", &[i64t, i64t, i64t, i32t, i32t], None)?,
         vscalar: decl("chimera_rt_vscalar", &[i64t, i32t, i32t], Some(i64t))?,
+        x87: decl(
+            "chimera_rt_x87",
+            &[i64t, i32t, i64t, i32t, i32t, i64t],
+            Some(i64t),
+        )?,
         syscall: decl(
             "chimera_rt_syscall",
             &[i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t],
@@ -811,6 +817,7 @@ struct RtFuncRefs {
     vf32_cmp: cranelift_codegen::ir::FuncRef,
     vlegacy: cranelift_codegen::ir::FuncRef,
     vscalar: cranelift_codegen::ir::FuncRef,
+    x87: cranelift_codegen::ir::FuncRef,
     syscall: cranelift_codegen::ir::FuncRef,
     dispatch_stub: cranelift_codegen::ir::FuncRef,
 }
@@ -846,6 +853,7 @@ fn import_rt_refs(
         vf32_cmp: module.declare_func_in_func(rt.vf32_cmp, func),
         vlegacy: module.declare_func_in_func(rt.vlegacy, func),
         vscalar: module.declare_func_in_func(rt.vscalar, func),
+        x87: module.declare_func_in_func(rt.x87, func),
         syscall: module.declare_func_in_func(rt.syscall, func),
         dispatch_stub: module.declare_func_in_func(rt.dispatch_stub, func),
     }
@@ -899,6 +907,7 @@ where
     let fn_vf32_cmp = rt_refs.vf32_cmp;
     let fn_vlegacy = rt_refs.vlegacy;
     let fn_vscalar = rt_refs.vscalar;
+    let fn_x87 = rt_refs.x87;
     let fn_syscall = rt_refs.syscall;
 
     let emit_fault = |b: &mut FunctionBuilder<'_>, code: i64, pc: u64| {
@@ -2251,6 +2260,105 @@ where
                     let dp = b.ins().stack_addr(types::I64, slot, 0);
                     copy32(b, dp, ap);
                     b.ins().store(MemFlags::trusted(), f32v, dp, 0);
+                }
+                Effect::X87Op {
+                    kind,
+                    addr,
+                    mem_size,
+                    reg_idx,
+                    out,
+                } => {
+                    let op_code: i64 = match kind.as_str() {
+                        "fninit" => 0,
+                        "fnclex" => 1,
+                        "fldcw" => 2,
+                        "fnstcw" => 3,
+                        "fnstsw_mem" => 4,
+                        "fnstsw_ax" => 5,
+                        "ffree" => 6,
+                        "fld_mem" => 10,
+                        "fld_st" => 11,
+                        "fild" => 12,
+                        "fldz" => 13,
+                        "fld1" => 14,
+                        "fldpi" => 15,
+                        "fldl2e" => 16,
+                        "fldl2t" => 17,
+                        "fldlg2" => 18,
+                        "fldln2" => 19,
+                        "fst_mem" => 20,
+                        "fstp_mem" => 21,
+                        "fst_st" => 22,
+                        "fstp_st" => 23,
+                        "fist" => 24,
+                        "fistp" => 25,
+                        "fisttp" => 26,
+                        "fadd_mem" => 30,
+                        "fadd_st0_sti" => 31,
+                        "fadd_sti_st0" => 32,
+                        "faddp" => 33,
+                        "fiadd" => 34,
+                        "fsub_mem" => 35,
+                        "fsub_st0_sti" => 36,
+                        "fsub_sti_st0" => 37,
+                        "fsubp" => 38,
+                        "fisub" => 39,
+                        "fsubr_mem" => 40,
+                        "fsubr_st0_sti" => 41,
+                        "fsubr_sti_st0" => 42,
+                        "fsubrp" => 43,
+                        "fisubr" => 44,
+                        "fmul_mem" => 45,
+                        "fmul_st0_sti" => 46,
+                        "fmul_sti_st0" => 47,
+                        "fmulp" => 48,
+                        "fimul" => 49,
+                        "fdiv_mem" => 50,
+                        "fdiv_st0_sti" => 51,
+                        "fdiv_sti_st0" => 52,
+                        "fdivp" => 53,
+                        "fidiv" => 54,
+                        "fdivr_mem" => 55,
+                        "fdivr_st0_sti" => 56,
+                        "fdivr_sti_st0" => 57,
+                        "fdivrp" => 58,
+                        "fidivr" => 59,
+                        "fchs" => 60,
+                        "fabs" => 61,
+                        "fsqrt" => 62,
+                        "fsin" => 63,
+                        "fcos" => 64,
+                        "fsincos" => 65,
+                        "fptan" => 66,
+                        "fpatan" => 67,
+                        "frndint" => 68,
+                        "fscale" => 69,
+                        "f2xm1" => 70,
+                        "fyl2x" => 71,
+                        "fxch" => 72,
+                        "fcom_mem" => 80,
+                        "fcomp_mem" => 81,
+                        "fcom_st" => 82,
+                        "fcomp_st" => 83,
+                        "fcompp" => 84,
+                        "fcomi" => 85,
+                        "fcomip" => 86,
+                        "ftst" => 87,
+                        "fxam" => 88,
+                        _ => return Err(format!("unsupported x87 op {kind}")),
+                    };
+                    let av = match addr {
+                        Some(a) => resolve_atom(b, &temps, a)?,
+                        None => b.ins().iconst(types::I64, 0),
+                    };
+                    let opc = b.ins().iconst(types::I32, op_code);
+                    let msz = b.ins().iconst(types::I32, i64::from(*mem_size));
+                    let rix = b.ins().iconst(types::I32, i64::from(*reg_idx));
+                    let pcv = b.ins().iconst(types::I64, pc as i64);
+                    let call = b.ins().call(fn_x87, &[vm_ptr, opc, av, msz, rix, pcv]);
+                    if let Some(o) = out {
+                        temps.insert(o.id, b.inst_results(call)[0]);
+                    }
                 }
                 Effect::VPextrW { out, src, imm8 } => {
                     let sp = get_vslot_addr(b, &vtemps, src.id)?;

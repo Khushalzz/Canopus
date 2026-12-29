@@ -1419,6 +1419,254 @@ uint64_t chimera_rt_vf32_cmp(const uint8_t *lhs, const uint8_t *rhs) {
     return 0ULL;
 }
 
+/* Architectural x87 80-bit FPU stack backed by host IEEE-754 binary128 (long double on AArch64)
+ * software floating-point (compiler-rt / libgcc) with exact 80-bit tbyte pack/unpack. */
+typedef struct {
+    long double st[8];
+    int top;
+    uint16_t fcw;
+    uint16_t fsw;
+    int initialized;
+} ChimeraX87State;
+
+static _Thread_local ChimeraX87State g_x87;
+
+static inline void x87_ensure_init(void) {
+    if (!g_x87.initialized) {
+        memset(&g_x87, 0, sizeof(g_x87));
+        g_x87.fcw = 0x037FU;
+        g_x87.fsw = 0x0000U;
+        g_x87.top = 0;
+        g_x87.initialized = 1;
+    }
+}
+static inline int x87_idx(int i) { return (g_x87.top + (i & 7)) & 7; }
+static inline void x87_push(long double v) {
+    g_x87.top = (g_x87.top - 1) & 7;
+    g_x87.st[g_x87.top] = v;
+    g_x87.fsw = (uint16_t)((g_x87.fsw & ~0x3800U) | ((uint16_t)g_x87.top << 11));
+}
+static inline long double x87_pop(void) {
+    long double v = g_x87.st[g_x87.top];
+    g_x87.top = (g_x87.top + 1) & 7;
+    g_x87.fsw = (uint16_t)((g_x87.fsw & ~0x3800U) | ((uint16_t)g_x87.top << 11));
+    return v;
+}
+
+static long double x87_unpack_f80(const uint8_t b[10]) {
+    uint64_t sig = 0;
+    uint16_t se = 0;
+    memcpy(&sig, b, 8);
+    memcpy(&se, b + 8, 2);
+    int sign = (se >> 15) & 1;
+    int exp = se & 0x7FFF;
+    if (exp == 0x7FFF) {
+        if ((sig & 0x7FFFFFFFFFFFFFFFULL) == 0ULL) return sign ? -INFINITY : INFINITY;
+        return NAN;
+    }
+    if (exp == 0 && sig == 0ULL) return sign ? -0.0L : 0.0L;
+    int e = (exp == 0) ? (1 - 16383 - 63) : (exp - 16383 - 63);
+    long double v = ldexpl((long double)sig, e);
+    return sign ? -v : v;
+}
+
+static void x87_pack_f80(long double v, uint8_t b[10]) {
+    memset(b, 0, 10);
+    int sign = signbit(v) ? 1 : 0;
+    if (isnan(v)) {
+        uint64_t sig = 0xC000000000000000ULL;
+        uint16_t se = (uint16_t)((sign << 15) | 0x7FFFU);
+        memcpy(b, &sig, 8); memcpy(b + 8, &se, 2);
+        return;
+    }
+    if (isinf(v)) {
+        uint64_t sig = 0x8000000000000000ULL;
+        uint16_t se = (uint16_t)((sign << 15) | 0x7FFFU);
+        memcpy(b, &sig, 8); memcpy(b + 8, &se, 2);
+        return;
+    }
+    if (v == 0.0L) {
+        uint16_t se = (uint16_t)(sign << 15);
+        memcpy(b + 8, &se, 2);
+        return;
+    }
+    long double av = fabsl(v);
+    int exp2 = 0;
+    long double frac = frexpl(av, &exp2); /* frac in [0.5, 1.0) */
+    int biased = (exp2 - 1) + 16383;
+    if (biased >= 0x7FFF) {
+        uint64_t sig = 0x8000000000000000ULL;
+        uint16_t se = (uint16_t)((sign << 15) | 0x7FFFU);
+        memcpy(b, &sig, 8); memcpy(b + 8, &se, 2);
+        return;
+    }
+    if (biased <= 0) {
+        long double scaled = ldexpl(frac, 64 + biased - 1);
+        uint64_t sig = (uint64_t)llroundl(scaled);
+        uint16_t se = (uint16_t)(sign << 15);
+        memcpy(b, &sig, 8); memcpy(b + 8, &se, 2);
+        return;
+    }
+    /* Round 64-bit significand to nearest-even */
+    long double scaled = ldexpl(frac, 64);
+    uint64_t sig = (uint64_t)scaled;
+    long double rem = scaled - (long double)sig;
+    if (rem > 0.5L || (rem == 0.5L && (sig & 1ULL))) {
+        sig++;
+        if (sig == 0ULL) { sig = 0x8000000000000000ULL; biased++; }
+    }
+    uint16_t se = (uint16_t)((sign << 15) | (biased & 0x7FFF));
+    memcpy(b, &sig, 8); memcpy(b + 8, &se, 2);
+}
+
+static inline long double x87_round80(long double v) {
+    uint8_t b[10];
+    x87_pack_f80(v, b);
+    return x87_unpack_f80(b);
+}
+
+static long double x87_load_fp(ChimeraVm *vm, uint64_t addr, uint32_t sz, uint64_t pc) {
+    if (sz == 4) {
+        uint32_t u = (uint32_t)chimera_rt_load(vm, addr, 4, pc);
+        float f; memcpy(&f, &u, 4); return (long double)f;
+    } else if (sz == 8) {
+        uint64_t u = chimera_rt_load(vm, addr, 8, pc);
+        double d; memcpy(&d, &u, 8); return (long double)d;
+    } else {
+        uint8_t b[10];
+        uint64_t lo = chimera_rt_load(vm, addr, 8, pc);
+        uint16_t hi = (uint16_t)chimera_rt_load(vm, addr + 8, 2, pc);
+        memcpy(b, &lo, 8); memcpy(b + 8, &hi, 2);
+        return x87_unpack_f80(b);
+    }
+}
+
+static void x87_store_fp(ChimeraVm *vm, uint64_t addr, uint32_t sz, long double v, uint64_t pc) {
+    if (sz == 4) {
+        float f = (float)v; uint32_t u; memcpy(&u, &f, 4);
+        chimera_rt_store(vm, addr, 4, (uint64_t)u, pc);
+    } else if (sz == 8) {
+        double d = (double)v; uint64_t u; memcpy(&u, &d, 8);
+        chimera_rt_store(vm, addr, 8, u, pc);
+    } else {
+        uint8_t b[10]; x87_pack_f80(v, b);
+        uint64_t lo = 0; uint16_t hi = 0;
+        memcpy(&lo, b, 8); memcpy(&hi, b + 8, 2);
+        chimera_rt_store(vm, addr, 8, lo, pc);
+        chimera_rt_store(vm, addr + 8, 2, (uint64_t)hi, pc);
+    }
+}
+
+static long double x87_load_int(ChimeraVm *vm, uint64_t addr, uint32_t sz, uint64_t pc) {
+    uint64_t raw = chimera_rt_load(vm, addr, sz, pc);
+    if (sz == 2) return (long double)(int16_t)(uint16_t)raw;
+    if (sz == 4) return (long double)(int32_t)(uint32_t)raw;
+    return (long double)(int64_t)raw;
+}
+
+static void x87_store_int(ChimeraVm *vm, uint64_t addr, uint32_t sz, long double v, int trunc_mode, uint64_t pc) {
+    long double r = trunc_mode ? truncl(v) : rintl(v);
+    int64_t iv = (int64_t)r;
+    if (sz == 2) chimera_rt_store(vm, addr, 2, (uint64_t)(uint16_t)(int16_t)iv, pc);
+    else if (sz == 4) chimera_rt_store(vm, addr, 4, (uint64_t)(uint32_t)(int32_t)iv, pc);
+    else chimera_rt_store(vm, addr, 8, (uint64_t)iv, pc);
+}
+
+static uint64_t x87_compare_flags(long double a, long double b) {
+    /* Returns packed (zf << 0) | (pf << 1) | (cf << 2) and updates FSW C3/C2/C0. */
+    uint64_t zf = 0, pf = 0, cf = 0;
+    if (isnan(a) || isnan(b)) { zf = 1; pf = 1; cf = 1; }
+    else if (a == b)          { zf = 1; pf = 0; cf = 0; }
+    else if (a < b)           { zf = 0; pf = 0; cf = 1; }
+    g_x87.fsw = (uint16_t)((g_x87.fsw & ~0x4500U) | (cf << 8) | (pf << 10) | (zf << 14));
+    return zf | (pf << 1) | (cf << 2);
+}
+
+uint64_t chimera_rt_x87(ChimeraVm *vm, int32_t op, uint64_t addr, int32_t msz, int32_t ridx, uint64_t pc) {
+    x87_ensure_init();
+    int i0 = x87_idx(0), ii = x87_idx(ridx);
+    switch (op) {
+        case 0: /* fninit */
+            memset(&g_x87, 0, sizeof(g_x87)); g_x87.fcw = 0x037FU; g_x87.initialized = 1; return 0;
+        case 1: /* fnclex */ g_x87.fsw &= 0x7F00U; return 0;
+        case 2: /* fldcw */ g_x87.fcw = (uint16_t)chimera_rt_load(vm, addr, 2, pc); return 0;
+        case 3: /* fnstcw */ chimera_rt_store(vm, addr, 2, (uint64_t)g_x87.fcw, pc); return 0;
+        case 4: /* fnstsw_mem */ chimera_rt_store(vm, addr, 2, (uint64_t)g_x87.fsw, pc); return 0;
+        case 5: /* fnstsw_ax */ return (uint64_t)g_x87.fsw;
+        case 6: /* ffree */ return 0;
+        case 10: /* fld_mem */ x87_push(x87_load_fp(vm, addr, (uint32_t)msz, pc)); return 0;
+        case 11: /* fld_st */ x87_push(g_x87.st[ii]); return 0;
+        case 12: /* fild */ x87_push(x87_load_int(vm, addr, (uint32_t)msz, pc)); return 0;
+        case 13: /* fldz */ x87_push(0.0L); return 0;
+        case 14: /* fld1 */ x87_push(1.0L); return 0;
+        case 15: /* fldpi */ x87_push(3.14159265358979323846264338327950288L); return 0;
+        case 16: /* fldl2e */ x87_push(1.44269504088896340735992468100189214L); return 0;
+        case 17: /* fldl2t */ x87_push(3.32192809488736234787031942948939018L); return 0;
+        case 18: /* fldlg2 */ x87_push(0.30102999566398119521373889472449303L); return 0;
+        case 19: /* fldln2 */ x87_push(0.69314718055994530941723212145817657L); return 0;
+        case 20: /* fst_mem */ x87_store_fp(vm, addr, (uint32_t)msz, g_x87.st[i0], pc); return 0;
+        case 21: /* fstp_mem */ x87_store_fp(vm, addr, (uint32_t)msz, x87_pop(), pc); return 0;
+        case 22: /* fst_st */ g_x87.st[ii] = g_x87.st[i0]; return 0;
+        case 23: /* fstp_st */ g_x87.st[ii] = g_x87.st[i0]; (void)x87_pop(); return 0;
+        case 24: /* fist */ x87_store_int(vm, addr, (uint32_t)msz, g_x87.st[i0], 0, pc); return 0;
+        case 25: /* fistp */ x87_store_int(vm, addr, (uint32_t)msz, x87_pop(), 0, pc); return 0;
+        case 26: /* fisttp */ x87_store_int(vm, addr, (uint32_t)msz, x87_pop(), 1, pc); return 0;
+        case 30: g_x87.st[i0] = x87_round80(g_x87.st[i0] + x87_load_fp(vm, addr, (uint32_t)msz, pc)); return 0;
+        case 31: g_x87.st[i0] = x87_round80(g_x87.st[i0] + g_x87.st[ii]); return 0;
+        case 32: g_x87.st[ii] = x87_round80(g_x87.st[ii] + g_x87.st[i0]); return 0;
+        case 33: g_x87.st[ii] = x87_round80(g_x87.st[ii] + g_x87.st[i0]); (void)x87_pop(); return 0;
+        case 34: g_x87.st[i0] = x87_round80(g_x87.st[i0] + x87_load_int(vm, addr, (uint32_t)msz, pc)); return 0;
+        case 35: g_x87.st[i0] = x87_round80(g_x87.st[i0] - x87_load_fp(vm, addr, (uint32_t)msz, pc)); return 0;
+        case 36: g_x87.st[i0] = x87_round80(g_x87.st[i0] - g_x87.st[ii]); return 0;
+        case 37: g_x87.st[ii] = x87_round80(g_x87.st[ii] - g_x87.st[i0]); return 0;
+        case 38: g_x87.st[ii] = x87_round80(g_x87.st[ii] - g_x87.st[i0]); (void)x87_pop(); return 0;
+        case 39: g_x87.st[i0] = x87_round80(g_x87.st[i0] - x87_load_int(vm, addr, (uint32_t)msz, pc)); return 0;
+        case 40: g_x87.st[i0] = x87_round80(x87_load_fp(vm, addr, (uint32_t)msz, pc) - g_x87.st[i0]); return 0;
+        case 41: g_x87.st[i0] = x87_round80(g_x87.st[ii] - g_x87.st[i0]); return 0;
+        case 42: g_x87.st[ii] = x87_round80(g_x87.st[i0] - g_x87.st[ii]); return 0;
+        case 43: g_x87.st[ii] = x87_round80(g_x87.st[i0] - g_x87.st[ii]); (void)x87_pop(); return 0;
+        case 44: g_x87.st[i0] = x87_round80(x87_load_int(vm, addr, (uint32_t)msz, pc) - g_x87.st[i0]); return 0;
+        case 45: g_x87.st[i0] = x87_round80(g_x87.st[i0] * x87_load_fp(vm, addr, (uint32_t)msz, pc)); return 0;
+        case 46: g_x87.st[i0] = x87_round80(g_x87.st[i0] * g_x87.st[ii]); return 0;
+        case 47: g_x87.st[ii] = x87_round80(g_x87.st[ii] * g_x87.st[i0]); return 0;
+        case 48: g_x87.st[ii] = x87_round80(g_x87.st[ii] * g_x87.st[i0]); (void)x87_pop(); return 0;
+        case 49: g_x87.st[i0] = x87_round80(g_x87.st[i0] * x87_load_int(vm, addr, (uint32_t)msz, pc)); return 0;
+        case 50: g_x87.st[i0] = x87_round80(g_x87.st[i0] / x87_load_fp(vm, addr, (uint32_t)msz, pc)); return 0;
+        case 51: g_x87.st[i0] = x87_round80(g_x87.st[i0] / g_x87.st[ii]); return 0;
+        case 52: g_x87.st[ii] = x87_round80(g_x87.st[ii] / g_x87.st[i0]); return 0;
+        case 53: g_x87.st[ii] = x87_round80(g_x87.st[ii] / g_x87.st[i0]); (void)x87_pop(); return 0;
+        case 54: g_x87.st[i0] = x87_round80(g_x87.st[i0] / x87_load_int(vm, addr, (uint32_t)msz, pc)); return 0;
+        case 55: g_x87.st[i0] = x87_round80(x87_load_fp(vm, addr, (uint32_t)msz, pc) / g_x87.st[i0]); return 0;
+        case 56: g_x87.st[i0] = x87_round80(g_x87.st[ii] / g_x87.st[i0]); return 0;
+        case 57: g_x87.st[ii] = x87_round80(g_x87.st[i0] / g_x87.st[ii]); return 0;
+        case 58: g_x87.st[ii] = x87_round80(g_x87.st[i0] / g_x87.st[ii]); (void)x87_pop(); return 0;
+        case 59: g_x87.st[i0] = x87_round80(x87_load_int(vm, addr, (uint32_t)msz, pc) / g_x87.st[i0]); return 0;
+        case 60: g_x87.st[i0] = -g_x87.st[i0]; return 0;
+        case 61: g_x87.st[i0] = fabsl(g_x87.st[i0]); return 0;
+        case 62: g_x87.st[i0] = x87_round80(sqrtl(g_x87.st[i0])); return 0;
+        case 63: g_x87.st[i0] = sinl(g_x87.st[i0]); return 0;
+        case 64: g_x87.st[i0] = cosl(g_x87.st[i0]); return 0;
+        case 65: { long double x = g_x87.st[i0]; g_x87.st[i0] = sinl(x); x87_push(cosl(x)); return 0; }
+        case 66: g_x87.st[i0] = tanl(g_x87.st[i0]); x87_push(1.0L); return 0;
+        case 67: { long double x = x87_pop(); g_x87.st[x87_idx(0)] = atan2l(g_x87.st[x87_idx(0)], x); return 0; }
+        case 68: g_x87.st[i0] = rintl(g_x87.st[i0]); return 0;
+        case 69: g_x87.st[i0] = ldexpl(g_x87.st[i0], (int)truncl(g_x87.st[x87_idx(1)])); return 0;
+        case 70: g_x87.st[i0] = exp2l(g_x87.st[i0]) - 1.0L; return 0;
+        case 71: { long double x = x87_pop(); g_x87.st[x87_idx(0)] *= log2l(x); return 0; }
+        case 72: { long double tmp = g_x87.st[i0]; g_x87.st[i0] = g_x87.st[ii]; g_x87.st[ii] = tmp; return 0; }
+        case 80: return x87_compare_flags(g_x87.st[i0], x87_load_fp(vm, addr, (uint32_t)msz, pc));
+        case 81: { uint64_t f = x87_compare_flags(g_x87.st[i0], x87_load_fp(vm, addr, (uint32_t)msz, pc)); (void)x87_pop(); return f; }
+        case 82: return x87_compare_flags(g_x87.st[i0], g_x87.st[ii]);
+        case 83: { uint64_t f = x87_compare_flags(g_x87.st[i0], g_x87.st[ii]); (void)x87_pop(); return f; }
+        case 84: { uint64_t f = x87_compare_flags(g_x87.st[i0], g_x87.st[x87_idx(1)]); (void)x87_pop(); (void)x87_pop(); return f; }
+        case 85: return x87_compare_flags(g_x87.st[i0], g_x87.st[ii]);
+        case 86: { uint64_t f = x87_compare_flags(g_x87.st[i0], g_x87.st[ii]); (void)x87_pop(); return f; }
+        case 87: return x87_compare_flags(g_x87.st[i0], 0.0L);
+        case 88: return 0;
+        default: return 0;
+    }
+}
+
 static int chimera_host_fd(ChimeraVm *vm, uint64_t gfd) {
     if (gfd <= 2) return (int)gfd;
     if (gfd >= 3 && gfd < 19) {

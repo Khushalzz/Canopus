@@ -60,9 +60,14 @@ fn lifts_executes_and_emits_arm64_for_loop_and_call() {
 }
 
 #[test]
-fn x87_instruction_is_rejected_until_real_stack_semantics_are_implemented() {
-    let img = synthetic_image(0x40_2000, vec![0xD8, 0xC1, 0xC3]);
-    assert!(lift_image(&img, &LiftConfig::default()).is_err());
+fn x87_instruction_lifts_with_architectural_stack_semantics() {
+    // fld1 (D9 E8); fld1 (D9 E8); faddp st(1), st(0) (DE C1); ret (C3)
+    let res = lift_image(
+        &synthetic_image(0x40_3000, vec![0xD9, 0xE8, 0xD9, 0xE8, 0xDE, 0xC1, 0xC3]),
+        &LiftConfig::default(),
+    )
+    .expect("x87 stack instructions should lift cleanly");
+    assert!(!res.program.blocks.is_empty());
 }
 
 #[test]

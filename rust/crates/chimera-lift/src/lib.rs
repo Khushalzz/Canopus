@@ -7,6 +7,7 @@ pub mod guest_common;
 pub mod iced_lower;
 pub mod lifter;
 pub mod loader;
+pub mod pcode_lower;
 pub mod pcode_rules;
 pub mod pe_loader;
 pub mod recovery;
@@ -32,3 +33,8 @@ pub use recovery::{
     SupersetLiftResult, SupersetMetrics,
 };
 pub use x86_decode::{decode_one, Cond, DecodedInsn, Op, Reg64};
+
+pub use pcode_lower::{
+    lower_pcode_ops, CallOtherPolicy, PcodeLowerError, PcodeLowerer, PcodeOp, PcodeOpcode, Varnode,
+    VarnodeSpace,
+};

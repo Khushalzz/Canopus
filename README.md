@@ -38,6 +38,85 @@ The v2.5 integration demonstrates an independently sourced, dynamically linked x
 
 These results are recorded at their respective checkpoints. They are not new regression totals for the version bump. See the [release verification status](docs/releases/v2.5.0.md).
 
+## Roadmap
+
+### Canopus — The Grand Roadmap 🌌
+
+From the original execution engine to a universal native binary compiler.
+
+**Current public release: v2.5.0 — Beyond Architecture.** The codenames for earlier releases are retrospective labels. Transcendence and Convergence are development milestones, not published releases; future versions describe engineering objectives, not existing capabilities.
+
+<table width="100%">
+<tr>
+<td valign="top" width="72%">
+<h3>Generation I — Foundations</h3>
+<table>
+<thead><tr><th align="left">Version</th><th align="left">Codename</th><th align="left">Engineering milestone</th></tr></thead>
+<tbody>
+<tr><td>v1.0</td><td><strong>Genesis</strong></td><td>Universal execution interface<br><sub>Historical</sub></td></tr>
+<tr><td>v1.5</td><td><strong>Odyssey</strong></td><td>Cross-platform backend integration<br><sub>Historical</sub></td></tr>
+<tr><td>v1.6</td><td><strong>Constellation</strong></td><td>Expanded architecture and OS compatibility<br><sub>Historical</sub></td></tr>
+<tr><td>v1.7</td><td><strong>Rebirth</strong></td><td>Rust-powered core and binary inspection<br><sub>Historical</sub></td></tr>
+</tbody>
+</table>
+<h3>Generation II — Native Recompilation</h3>
+<table>
+<thead><tr><th align="left">Version</th><th align="left">Codename</th><th align="left">Engineering milestone</th></tr></thead>
+<tbody>
+<tr><td>v2.0</td><td><strong>Prometheus</strong></td><td>First native binary recompilation on Android<br><sub>Demonstrated</sub></td></tr>
+<tr><td>v2.1</td><td><strong>Ignition</strong></td><td>Lua, floating-point and Linux compatibility<br><sub>Demonstrated subset</sub></td></tr>
+<tr><td>v2.5</td><td><strong>Beyond Architecture</strong></td><td>First native Android game<br><sub>Current experimental release</sub></td></tr>
+<tr><td>v2.6</td><td><strong>Transcendence</strong></td><td>Modular Cranelift AOT and multithreading<br><sub><a href="https://github.com/Khushalzz/Canopus/tree/develop/v3-transcendence">Development branch</a></sub></td></tr>
+<tr><td>v2.7</td><td><strong>Convergence</strong></td><td>Dynamic linking, Windows CRT, graphics and audio<br><sub><a href="https://github.com/Khushalzz/Canopus/tree/develop/v4-convergence">Development branch</a></sub></td></tr>
+<tr><td>v2.7.1</td><td><strong>Catalyst</strong></td><td>Remaining runtime and compatibility fixes<br><sub>In development</sub></td></tr>
+<tr><td>v2.8</td><td><strong>Eclipse</strong></td><td>Windows gaming and hardware graphics<br><sub>Planned</sub></td></tr>
+<tr><td>v2.9</td><td><strong>Ascension</strong></td><td>x86-32 support, optimization and stability<br><sub>Planned</sub></td></tr>
+</tbody>
+</table>
+<h3>Generation III — Architectural Mastery</h3>
+<table>
+<thead><tr><th align="left">Version</th><th align="left">Codename</th><th align="left">Engineering milestone</th></tr></thead>
+<tbody>
+<tr><td>v3.0</td><td><strong>Singularity</strong></td><td>Mature x86-32/64 → ARM64<br><sub>Planned</sub></td></tr>
+<tr><td>v3.1</td><td><strong>Parallax</strong></td><td>ARM64 lifting infrastructure<br><sub>Planned</sub></td></tr>
+<tr><td>v3.2</td><td><strong>Inversion</strong></td><td>Initial ARM64 → x86-64 compilation<br><sub>Planned</sub></td></tr>
+<tr><td>v3.3</td><td><strong>Reflection</strong></td><td>Reverse-direction OS and ABI compatibility<br><sub>Planned</sub></td></tr>
+<tr><td>v3.4</td><td><strong>Symmetry</strong></td><td>Bidirectional compatibility and optimization<br><sub>Planned</sub></td></tr>
+<tr><td>v3.5</td><td><strong>Equinox</strong></td><td>Mature bidirectional x86 ↔ ARM translation<br><sub>Planned</sub></td></tr>
+<tr><td>v3.6–3.9</td><td><strong>Pathfinder</strong></td><td>RISC-V backend development<br><sub>Planned</sub></td></tr>
+</tbody>
+</table>
+<h3>Generation IV — Architectural Expansion</h3>
+<table>
+<thead><tr><th align="left">Version</th><th align="left">Codename</th><th align="left">Engineering milestone</th></tr></thead>
+<tbody>
+<tr><td>v4.0</td><td><strong>Horizon</strong></td><td>x86 → RISC-V native recompilation<br><sub>Planned</sub></td></tr>
+<tr><td>v4.1</td><td><strong>Frontier</strong></td><td>RISC-V runtime compatibility<br><sub>Planned</sub></td></tr>
+<tr><td>v4.2</td><td><strong>Voyager</strong></td><td>RISC-V guest lifting<br><sub>Planned</sub></td></tr>
+<tr><td>v4.3</td><td><strong>Polaris</strong></td><td>ARM ↔ RISC-V translation<br><sub>Planned</sub></td></tr>
+<tr><td>v4.5</td><td><strong>Nexus</strong></td><td>Interconnected translation across all three ISA families<br><sub>Planned</sub></td></tr>
+<tr><td>v4.9</td><td><strong>Infinity</strong></td><td>Generalized architecture and OS extension infrastructure<br><sub>Planned</sub></td></tr>
+</tbody>
+</table>
+</td>
+<td valign="top" width="28%">
+<img src="docs/assets/stellar-roadmap.svg" width="280" alt="Stellar timeline showing all Canopus codenames, from Genesis through Infinity. Current release: Beyond Architecture.">
+</td>
+</tr>
+</table>
+
+The intermediate v2.2–v2.4 integration work is grouped under the v2.5 milestone. The internal V3 and V4 branch names are retained for continuity; their intended release versions are v2.6 and v2.7 respectively.
+
+**Development checkpoint evidence (not part of the v2.5 release):**
+
+- **Transcendence:** Modular AOT compilation, PIE/stripped-binary recovery groundwork, PE32+ native translation, experimental POSIX threads, differential fuzzing, and 22/22 recorded compiler-campaign fixtures under the QEMU host oracle. [V3 verification receipts](https://github.com/Khushalzz/Canopus/tree/develop/v3-transcendence/evidence/v3).
+- **Convergence:** Shared allocator and thread lifecycle improvements, SHA-256 compilation cache, dynamic GNU coreutils, a standard-CRT Windows test program, headless SDL2 rendering and PCM audio capture. Six of seven recorded application/test entries passed; `wc -l` remains unsupported in this checkpoint. [V4 compatibility matrix](https://github.com/Khushalzz/Canopus/blob/develop/v4-convergence/evidence/v4/compat_matrix.json).
+- **Catalyst:** Finish the remaining shared-memory, cache identity, floating-point, Android linking and compatibility defects. Hardware graphics, Windows GUI/DirectX integration and physical Android verification of the new development builds remain open.
+
+Milestones become release candidates only after their documented correctness and execution gates pass. Native application evidence, QEMU-host observations and future targets must remain distinct.
+
+See the [technical roadmap](docs/roadmap/README.md), [handover](docs/v2/HANDOVER.md), [known blockers](docs/v2/V25-RECOVERY.md) and [changelog](CHANGELOG.md).
+
 ## Architecture
 
 ### From executable bytes to native machine code
@@ -199,72 +278,7 @@ Canopus owns the binary lifting and IR integration, optimization pipeline, nativ
 
 Wine, DXVK and VKD3D are possible future integration technologies; they are not claimed as shipped components of this release. See [NOTICE](NOTICE) for attribution and upstream licensing.
 
-## Roadmap
-
-### Canopus — The Grand Roadmap 🌌
-
-From the original execution engine to a universal native binary compiler.
-
-**Current public release: v2.5.0 — Beyond Architecture.** The codenames for earlier releases are retrospective labels. Transcendence and Convergence are development milestones, not published releases; future versions describe engineering objectives, not existing capabilities.
-
-### Generation I — Foundations
-
-| Version | Codename | Engineering milestone | Status |
-|:--|:--|:--|:--|
-| v1.0 | **Genesis** | Universal execution interface | Historical |
-| v1.5 | **Odyssey** | Cross-platform backend integration | Historical |
-| v1.6 | **Constellation** | Expanded architecture and OS compatibility | Historical |
-| v1.7 | **Rebirth** | Rust-powered core and binary inspection | Historical |
-
-### Generation II — Native Recompilation
-
-| Version | Codename | Engineering milestone | Status |
-|:--|:--|:--|:--|
-| v2.0 | **Prometheus** | First native binary recompilation on Android | Demonstrated |
-| v2.1 | **Ignition** | Lua, floating-point and Linux compatibility | Demonstrated subset |
-| v2.5 | **Beyond Architecture** | First native Android game | Current experimental release |
-| v2.6 | **Transcendence** | Modular Cranelift AOT and multithreading | [Development branch](https://github.com/Khushalzz/Canopus/tree/develop/v3-transcendence) |
-| v2.7 | **Convergence** | Dynamic linking, Windows CRT, graphics and audio | [Development branch](https://github.com/Khushalzz/Canopus/tree/develop/v4-convergence) |
-| v2.7.1 | **Catalyst** | Remaining runtime and compatibility fixes | In development |
-| v2.8 | **Eclipse** | Windows gaming and hardware graphics | Planned |
-| v2.9 | **Ascension** | x86-32 support, optimization and stability | Planned |
-
-The intermediate v2.2–v2.4 integration work is grouped under the v2.5 milestone. The internal V3 and V4 branch names are retained for continuity; their intended release versions are v2.6 and v2.7 respectively.
-
-**Development checkpoint evidence (not part of the v2.5 release):**
-
-- **Transcendence:** Modular AOT compilation, PIE/stripped-binary recovery groundwork, PE32+ native translation, experimental POSIX threads, differential fuzzing, and 22/22 recorded compiler-campaign fixtures under the QEMU host oracle. [V3 verification receipts](https://github.com/Khushalzz/Canopus/tree/develop/v3-transcendence/evidence/v3).
-- **Convergence:** Shared allocator and thread lifecycle improvements, SHA-256 compilation cache, dynamic GNU coreutils, a standard-CRT Windows test program, headless SDL2 rendering and PCM audio capture. Six of seven recorded application/test entries passed; `wc -l` remains unsupported in this checkpoint. [V4 compatibility matrix](https://github.com/Khushalzz/Canopus/blob/develop/v4-convergence/evidence/v4/compat_matrix.json).
-- **Catalyst:** Finish the remaining shared-memory, cache identity, floating-point, Android linking and compatibility defects. Hardware graphics, Windows GUI/DirectX integration and physical Android verification of the new development builds remain open.
-
-### Generation III — Architectural Mastery
-
-| Version | Codename | Engineering milestone | Status |
-|:--|:--|:--|:--|
-| v3.0 | **Singularity** | Mature x86-32/64 → ARM64 | Planned |
-| v3.1 | **Parallax** | ARM64 lifting infrastructure | Planned |
-| v3.2 | **Inversion** | Initial ARM64 → x86-64 compilation | Planned |
-| v3.3 | **Reflection** | Reverse-direction OS and ABI compatibility | Planned |
-| v3.4 | **Symmetry** | Bidirectional compatibility and optimization | Planned |
-| v3.5 | **Equinox** | Mature bidirectional x86 ↔ ARM translation | Planned |
-| v3.6–3.9 | **Pathfinder** | RISC-V backend development | Planned |
-
-### Generation IV — Architectural Expansion
-
-| Version | Codename | Engineering milestone | Status |
-|:--|:--|:--|:--|
-| v4.0 | **Horizon** | x86 → RISC-V native recompilation | Planned |
-| v4.1 | **Frontier** | RISC-V runtime compatibility | Planned |
-| v4.2 | **Voyager** | RISC-V guest lifting | Planned |
-| v4.3 | **Polaris** | ARM ↔ RISC-V translation | Planned |
-| v4.5 | **Nexus** | Interconnected translation across all three ISA families | Planned |
-| v4.9 | **Infinity** | Generalized architecture and OS extension infrastructure | Planned |
-
-Milestones become release candidates only after their documented correctness and execution gates pass. Native application evidence, QEMU-host observations and future targets must remain distinct.
-
-See the [technical roadmap](docs/roadmap/README.md), [handover](docs/v2/HANDOVER.md), [known blockers](docs/v2/V25-RECOVERY.md) and [changelog](CHANGELOG.md).
-
-### Legacy runtime mesh
+## Legacy runtime mesh
 
 Canopus also retains the earlier inspect/explain/plan/run, setup and MCP functionality. That external execution path can use explicitly selected platform runtimes; it is distinct from the AOT compiler. The [previous technical README](https://github.com/Khushalzz/Canopus/blob/7e8ceeb4bbf4887e80952fc86f8e3f99ab298e0f/README.md) documents the historical route matrix, inspection benchmarks and security policy.
 

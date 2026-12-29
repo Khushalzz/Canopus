@@ -43,7 +43,10 @@ extern uint64_t chimera_rt_alloc_arena(ChimeraVm *vm, uint64_t size, uint64_t al
 #define COM_KIND_RTV       5U
 #define COM_KIND_BUFFER    6U
 #define COM_KIND_FACTORY   7U
-#define COM_KIND_D3D12DEV  8U
+#define COM_KIND_D3D12DEV      8U
+#define COM_KIND_INPUT_LAYOUT  9U
+#define COM_KIND_VS            10U
+#define COM_KIND_PS            11U
 
 /* Win32 messages & virtual keys */
 #define WM_CREATE          0x0001U
@@ -78,6 +81,9 @@ typedef struct {
     /* For ID3D11Buffer: host copy of vertex/constant data */
     uint8_t *buf_data;
     uint32_t buf_size;
+    uint32_t tex_w;
+    uint32_t tex_h;
+    uint64_t mapped_guest_va;
 } CanopusComObj;
 
 typedef struct {
@@ -406,6 +412,26 @@ static void flush_wav_capture(void) {
     fclose(f);
 }
 
+
+static void spectra_trace_log(const char *iface, const char *method, uint64_t obj_va, uint64_t a0, uint64_t hr) {
+    const char *path = getenv("CANOPUS_D3D11_TRACE_LOG");
+    if (!path || !path[0]) return;
+    FILE *f = fopen(path, "a");
+    if (!f) return;
+    const char *backend = g_bridge.native.dxvk_d3d11_handle ? "dxvk_native" : "headless_sw_rasterizer";
+    fprintf(
+        f,
+        "{\"backend\":\"%s\",\"iface\":\"%s\",\"method\":\"%s\",\"obj\":\"0x%llx\",\"arg0\":%llu,\"hr\":\"0x%llx\"}\n",
+        backend,
+        iface,
+        method,
+        (unsigned long long)obj_va,
+        (unsigned long long)a0,
+        (unsigned long long)hr
+    );
+    fclose(f);
+}
+
 /* Guest-visible COM vtable dispatcher called by chimera_rt_dispatch_stub */
 int chimera_host_com_dispatch(ChimeraVm *vm, uint64_t stub_va, uint64_t pc, uint64_t *next_pc_out) {
     if (!vm || !next_pc_out || stub_va < CANOPUS_COM_STUB_BASE) return 0;
@@ -435,9 +461,16 @@ int chimera_host_com_dispatch(ChimeraVm *vm, uint64_t stub_va, uint64_t pc, uint
         b_ret_u64(vm, rc);
     } else if (slot == 2) { /* Release */
         uint32_t rc = (self && self->ref_count > 0) ? --self->ref_count : 0U;
+        spectra_trace_log("IUnknown", "Release", this_va, rc, S_OK_HR);
+        if (self && rc == 0U && self->buf_data) {
+            free(self->buf_data);
+            self->buf_data = NULL;
+            self->buf_size = 0;
+        }
         b_ret_u64(vm, rc);
     } else if (kind == COM_KIND_SWAPCHAIN) {
         if (slot == 8) { /* IDXGISwapChain::Present(this, SyncInterval, Flags) */
+            spectra_trace_log("IDXGISwapChain", "Present", this_va, g_bridge.frame_count + 1U, S_OK_HR);
             g_bridge.frame_count++;
             dump_ppm_frame();
             if (g_bridge.frame_count >= g_bridge.max_frames) {
@@ -447,6 +480,8 @@ int chimera_host_com_dispatch(ChimeraVm *vm, uint64_t stub_va, uint64_t pc, uint
         } else if (slot == 9) { /* IDXGISwapChain::GetBuffer(this, Buffer, riid, ppSurface) */
             uint64_t pp_surf = b_arg_u64(vm, rsp, 3, pc);
             CanopusComObj *tex = alloc_com_obj(vm, COM_KIND_TEX2D, 12, pc);
+            if (tex) { tex->tex_w = g_bridge.fb_w; tex->tex_h = g_bridge.fb_h; }
+            spectra_trace_log("IDXGISwapChain", "GetBuffer", this_va, tex ? tex->guest_va : 0ULL, tex ? S_OK_HR : E_INVALIDARG_HR);
             if (pp_surf && tex) {
                 wr_u64(chimera_rt_host_ptr(vm, pp_surf, 8, 1, pc), tex->guest_va);
                 b_ret_u64(vm, S_OK_HR);
@@ -480,20 +515,142 @@ int chimera_host_com_dispatch(ChimeraVm *vm, uint64_t stub_va, uint64_t pc, uint
             } else {
                 b_ret_u64(vm, E_INVALIDARG_HR);
             }
+        } else if (slot == 5) { /* ID3D11Device::CreateTexture2D(this, pDesc, pInitialData, ppTex2D) */
+            uint64_t desc_va = b_arg_u64(vm, rsp, 1, pc);
+            uint64_t pp_tex  = b_arg_u64(vm, rsp, 3, pc);
+            uint32_t tw = g_bridge.fb_w ? g_bridge.fb_w : 320U;
+            uint32_t th = g_bridge.fb_h ? g_bridge.fb_h : 240U;
+            if (desc_va) {
+                uint8_t *d = chimera_rt_host_ptr(vm, desc_va, 8, 0, pc);
+                uint32_t w = rd_u32(d + 0), h = rd_u32(d + 4);
+                if (w > 0 && w <= 1920U) tw = w;
+                if (h > 0 && h <= 1080U) th = h;
+            }
+            CanopusComObj *tex = alloc_com_obj(vm, COM_KIND_TEX2D, 12, pc);
+            if (tex) {
+                tex->tex_w = tw;
+                tex->tex_h = th;
+                tex->buf_size = tw * th * 4U;
+                tex->buf_data = (uint8_t *)calloc(tex->buf_size, 1U);
+            }
+            if (pp_tex && tex) {
+                wr_u64(chimera_rt_host_ptr(vm, pp_tex, 8, 1, pc), tex->guest_va);
+                spectra_trace_log("ID3D11Device", "CreateTexture2D", this_va, ((uint64_t)tw << 16) | th, S_OK_HR);
+                b_ret_u64(vm, S_OK_HR);
+            } else {
+                b_ret_u64(vm, E_INVALIDARG_HR);
+            }
         } else if (slot == 9) { /* ID3D11Device::CreateRenderTargetView(this, pRes, pDesc, ppRTV) */
             uint64_t pp_rtv = b_arg_u64(vm, rsp, 3, pc);
             CanopusComObj *rtv = alloc_com_obj(vm, COM_KIND_RTV, 12, pc);
             if (pp_rtv && rtv) {
                 wr_u64(chimera_rt_host_ptr(vm, pp_rtv, 8, 1, pc), rtv->guest_va);
+                spectra_trace_log("ID3D11Device", "CreateRenderTargetView", this_va, rtv->guest_va, S_OK_HR);
                 b_ret_u64(vm, S_OK_HR);
             } else {
                 b_ret_u64(vm, E_INVALIDARG_HR);
+            }
+        } else if (slot == 11) { /* ID3D11Device::CreateInputLayout(this, pDescs, NumElements, pBytecode, Len, ppLayout) */
+            uint32_t num_el = (uint32_t)b_arg_u64(vm, rsp, 2, pc);
+            uint64_t pp_il  = b_arg_u64(vm, rsp, 5, pc);
+            CanopusComObj *il = alloc_com_obj(vm, COM_KIND_INPUT_LAYOUT, 8, pc);
+            if (pp_il && il) {
+                wr_u64(chimera_rt_host_ptr(vm, pp_il, 8, 1, pc), il->guest_va);
+                spectra_trace_log("ID3D11Device", "CreateInputLayout", this_va, num_el, S_OK_HR);
+                b_ret_u64(vm, S_OK_HR);
+            } else {
+                b_ret_u64(vm, E_INVALIDARG_HR);
+            }
+        } else if (slot == 12) { /* ID3D11Device::CreateVertexShader(this, pBytecode, Len, pLinkage, ppVS) */
+            uint64_t bc_va  = b_arg_u64(vm, rsp, 1, pc);
+            uint64_t bc_len = b_arg_u64(vm, rsp, 2, pc);
+            uint64_t pp_vs  = b_arg_u64(vm, rsp, 4, pc);
+            if (!bc_va || bc_len == 0 || !pp_vs) {
+                b_ret_u64(vm, E_INVALIDARG_HR);
+            } else {
+                CanopusComObj *vs = alloc_com_obj(vm, COM_KIND_VS, 8, pc);
+                if (vs) {
+                    wr_u64(chimera_rt_host_ptr(vm, pp_vs, 8, 1, pc), vs->guest_va);
+                    spectra_trace_log("ID3D11Device", "CreateVertexShader", this_va, bc_len, S_OK_HR);
+                    b_ret_u64(vm, S_OK_HR);
+                } else {
+                    b_ret_u64(vm, E_INVALIDARG_HR);
+                }
+            }
+        } else if (slot == 15) { /* ID3D11Device::CreatePixelShader(this, pBytecode, Len, pLinkage, ppPS) */
+            uint64_t bc_va  = b_arg_u64(vm, rsp, 1, pc);
+            uint64_t bc_len = b_arg_u64(vm, rsp, 2, pc);
+            uint64_t pp_ps  = b_arg_u64(vm, rsp, 4, pc);
+            if (!bc_va || bc_len == 0 || !pp_ps) {
+                b_ret_u64(vm, E_INVALIDARG_HR);
+            } else {
+                CanopusComObj *ps = alloc_com_obj(vm, COM_KIND_PS, 8, pc);
+                if (ps) {
+                    wr_u64(chimera_rt_host_ptr(vm, pp_ps, 8, 1, pc), ps->guest_va);
+                    spectra_trace_log("ID3D11Device", "CreatePixelShader", this_va, bc_len, S_OK_HR);
+                    b_ret_u64(vm, S_OK_HR);
+                } else {
+                    b_ret_u64(vm, E_INVALIDARG_HR);
+                }
             }
         } else {
             b_ret_u64(vm, S_OK_HR);
         }
     } else if (kind == COM_KIND_CONTEXT) {
-        if (slot == 13) { /* Draw(this, VertexCount, StartVertexLocation) */
+        if (slot == 9) { /* PSSetShader */
+            spectra_trace_log("ID3D11DeviceContext", "PSSetShader", this_va, b_arg_u64(vm, rsp, 1, pc), 0);
+            b_ret_u64(vm, 0);
+        } else if (slot == 11) { /* VSSetShader */
+            spectra_trace_log("ID3D11DeviceContext", "VSSetShader", this_va, b_arg_u64(vm, rsp, 1, pc), 0);
+            b_ret_u64(vm, 0);
+        } else if (slot == 14) { /* Map(this, pRes, Subres, MapType, MapFlags, pMappedRes) */
+            uint64_t res_va = b_arg_u64(vm, rsp, 1, pc);
+            uint64_t map_va = b_arg_u64(vm, rsp, 5, pc);
+            CanopusComObj *res = find_com_obj(res_va);
+            if (res && res->buf_data && res->buf_size > 0 && map_va) {
+                if (res->mapped_guest_va == 0) {
+                    res->mapped_guest_va = chimera_rt_alloc_arena(vm, res->buf_size, 16);
+                }
+                if (res->mapped_guest_va != 0) {
+                    uint8_t *dst = chimera_rt_host_ptr(vm, res->mapped_guest_va, res->buf_size, 1, pc);
+                    memcpy(dst, res->buf_data, res->buf_size);
+                    uint8_t *m = chimera_rt_host_ptr(vm, map_va, 16, 1, pc);
+                    uint32_t row_pitch = res->tex_w ? (res->tex_w * 4U) : res->buf_size;
+                    wr_u64(m + 0, res->mapped_guest_va);
+                    wr_u32(m + 8, row_pitch);
+                    wr_u32(m + 12, res->buf_size);
+                    spectra_trace_log("ID3D11DeviceContext", "Map", this_va, res->mapped_guest_va, S_OK_HR);
+                    b_ret_u64(vm, S_OK_HR);
+                } else {
+                    b_ret_u64(vm, E_INVALIDARG_HR);
+                }
+            } else {
+                b_ret_u64(vm, E_INVALIDARG_HR);
+            }
+        } else if (slot == 15) { /* Unmap */
+            spectra_trace_log("ID3D11DeviceContext", "Unmap", this_va, b_arg_u64(vm, rsp, 1, pc), 0);
+            b_ret_u64(vm, 0);
+        } else if (slot == 17) { /* IASetInputLayout */
+            spectra_trace_log("ID3D11DeviceContext", "IASetInputLayout", this_va, b_arg_u64(vm, rsp, 1, pc), 0);
+            b_ret_u64(vm, 0);
+        } else if (slot == 33) { /* OMSetRenderTargets */
+            spectra_trace_log("ID3D11DeviceContext", "OMSetRenderTargets", this_va, b_arg_u64(vm, rsp, 1, pc), 0);
+            b_ret_u64(vm, 0);
+        } else if (slot == 44) { /* RSSetViewports */
+            spectra_trace_log("ID3D11DeviceContext", "RSSetViewports", this_va, b_arg_u64(vm, rsp, 1, pc), 0);
+            b_ret_u64(vm, 0);
+        } else if (slot == 47) { /* CopyResource(this, pDstRes, pSrcRes) */
+            uint64_t dst_va = b_arg_u64(vm, rsp, 1, pc);
+            CanopusComObj *dst = find_com_obj(dst_va);
+            if (dst && dst->buf_data && g_bridge.fb_rgba) {
+                uint32_t fb_sz = g_bridge.fb_w * g_bridge.fb_h * 4U;
+                uint32_t n = dst->buf_size < fb_sz ? dst->buf_size : fb_sz;
+                memcpy(dst->buf_data, g_bridge.fb_rgba, n);
+            }
+            spectra_trace_log("ID3D11DeviceContext", "CopyResource", this_va, dst_va, 0);
+            b_ret_u64(vm, 0);
+        } else if (slot == 13) { /* Draw(this, VertexCount, StartVertexLocation) */
+            spectra_trace_log("ID3D11DeviceContext", "Draw", this_va, b_arg_u64(vm, rsp, 1, pc), 0);
             uint32_t vcount = (uint32_t)b_arg_u64(vm, rsp, 1, pc);
             uint32_t startv = (uint32_t)b_arg_u64(vm, rsp, 2, pc);
             CanopusComObj *vb = find_com_obj(g_bridge.bound_vb_va);
@@ -865,6 +1022,7 @@ int chimera_win32_dispatch_media(ChimeraVm *vm, const char *dll, const char *sym
         if (pp_dev && dev) wr_u64(chimera_rt_host_ptr(vm, pp_dev, 8, 1, pc), dev->guest_va);
         if (pp_ctx && ctx) wr_u64(chimera_rt_host_ptr(vm, pp_ctx, 8, 1, pc), ctx->guest_va);
         if (p_fl)          wr_u32(chimera_rt_host_ptr(vm, p_fl, 4, 1, pc), 0xB000U); /* D3D_FEATURE_LEVEL_11_0 */
+        spectra_trace_log("d3d11", "D3D11CreateDeviceAndSwapChain", dev ? dev->guest_va : 0ULL, ((uint64_t)w << 16) | h, S_OK_HR);
         b_ret_u64(vm, S_OK_HR);
         return 1;
     }

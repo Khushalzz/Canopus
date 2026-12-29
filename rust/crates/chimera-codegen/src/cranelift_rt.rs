@@ -153,6 +153,7 @@ void chimera_rt_fault(int64_t code, uint64_t pc, const char *msg) {
         fprintf(stderr, "CHIMERA: guest fault at 0x%llx: %s\n", (unsigned long long)pc, msg);
     } else {
         CHIMERA_LOGE("guest fault (%lld) at 0x%llx", (long long)code, (unsigned long long)pc);
+        fprintf(stderr, "CHIMERA: guest fault (%lld) at 0x%llx\n", (long long)code, (unsigned long long)pc);
     }
     _exit(125);
 }
@@ -1559,22 +1560,33 @@ int canopus_guest_run(int argc, char **argv, void *bridge_ctx) {
         }
     }
 
-    // Populate guest global imports (e.g. R_X86_64_COPY for stdin/stdout/stderr).
+    // Populate guest global imports (R_X86_64_COPY for stdin/stdout/stderr/optind/etc.).
+    if !program.guest_imports.is_empty() {
+        writeln!(c, "    extern int chimera_linux_populate_import(ChimeraVm *, uint64_t, const char *, uint64_t) __attribute__((weak));").unwrap();
+    }
     for gi in &program.guest_imports {
+        let escaped_sym = gi.symbol.replace('\\', "\\\\").replace('"', "\\\"");
         let host_expr = match gi.symbol.as_str() {
             "stdin" => Some("vm.host_stdin_va"),
             "stdout" => Some("vm.host_stdout_va"),
             "stderr" => Some("vm.host_stderr_va"),
             _ => None,
         };
+        writeln!(
+            c,
+            "    if (!chimera_linux_populate_import || !chimera_linux_populate_import(&vm, 0x{:016x}ULL, \"{escaped_sym}\", 0)) {{",
+            gi.guest_va
+        )
+        .unwrap();
         if let Some(expr) = host_expr {
             writeln!(
                 c,
-                "    if ({expr}) chimera_rt_store(&vm, 0x{:016x}ULL, 8, {expr}, 0);",
+                "        if ({expr}) chimera_rt_store(&vm, 0x{:016x}ULL, 8, {expr}, 0);",
                 gi.guest_va
             )
             .unwrap();
         }
+        writeln!(c, "    }}").unwrap();
     }
 
     // Initialize initial registers
@@ -1756,7 +1768,34 @@ int canopus_guest_run(int argc, char **argv, void *bridge_ctx) {
         }
     }
 
-    c.push_str("    /* Invoke DT_INIT_ARRAY / TLS guest constructors before entry */\n");
+    c.push_str(
+        r#"    /* Initialize Linux x86-64 TCB (fs_base) with stack canary and Win64 TEB/PEB (gs_base) (Canopus V4 P2). */
+    if (vm.fs_base == 0) {
+        uint64_t tcb_va = chimera_rt_alloc_arena(&vm, 4096, 16);
+        if (tcb_va != 0) {
+            chimera_rt_store(&vm, tcb_va + 0x00ULL, 8, tcb_va, CHIMERA_ENTRY_PC);
+            chimera_rt_store(&vm, tcb_va + 0x28ULL, 8, 0x5A3C9E1F7B2D4800ULL, CHIMERA_ENTRY_PC);
+            chimera_rt_store(&vm, tcb_va + 0x30ULL, 8, 0x1122334455667788ULL, CHIMERA_ENTRY_PC);
+            vm.fs_base = tcb_va;
+        }
+    }
+    if (vm.gs_base == 0) {
+        uint64_t teb_va = chimera_rt_alloc_arena(&vm, 4096, 16);
+        uint64_t peb_va = chimera_rt_alloc_arena(&vm, 4096, 16);
+        if (teb_va != 0 && peb_va != 0) {
+            chimera_rt_store(&vm, teb_va + 0x00ULL, 8, 0xFFFFFFFFFFFFFFFFULL, CHIMERA_ENTRY_PC);
+            chimera_rt_store(&vm, teb_va + 0x08ULL, 8, CHIMERA_STACK_BASE + CHIMERA_STACK_SIZE, CHIMERA_ENTRY_PC);
+            chimera_rt_store(&vm, teb_va + 0x10ULL, 8, CHIMERA_STACK_BASE, CHIMERA_ENTRY_PC);
+            chimera_rt_store(&vm, teb_va + 0x30ULL, 8, teb_va, CHIMERA_ENTRY_PC);
+            chimera_rt_store(&vm, teb_va + 0x40ULL, 8, 0x1000ULL, CHIMERA_ENTRY_PC);
+            chimera_rt_store(&vm, teb_va + 0x48ULL, 8, 0x1000ULL, CHIMERA_ENTRY_PC);
+            chimera_rt_store(&vm, teb_va + 0x60ULL, 8, peb_va, CHIMERA_ENTRY_PC);
+            vm.gs_base = teb_va;
+        }
+    }
+    /* Invoke DT_INIT_ARRAY / TLS guest constructors before entry */
+"#,
+    );
     for &ctor_pc in &program.init_array {
         writeln!(c, "    if (!vm.exit_requested) (void)chimera_guest_call_sysv(&vm, 0x{ctor_pc:016x}ULL, 0, NULL);").unwrap();
     }

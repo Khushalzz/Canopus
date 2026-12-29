@@ -89,7 +89,12 @@ pub fn hash_bytes_fnv1a(bytes: &[u8]) -> u64 {
 ///
 /// Handles standard GCC/Clang DWARF `.eh_frame` PC-relative `DW_EH_PE_pcrel | DW_EH_PE_sdata4`
 /// (encoding `0x1b`) FDE records, which are present even in fully stripped `-O2`/`-O3` binaries.
-fn discover_eh_frame_fdes(raw_elf: &[u8], elf: &Elf<'_>, image: &LoadedImage) -> Vec<u64> {
+fn discover_eh_frame_fdes(
+    raw_elf: &[u8],
+    elf: &Elf<'_>,
+    image: &LoadedImage,
+    load_bias: u64,
+) -> Vec<u64> {
     let mut fdes = BTreeSet::new();
     let Some(sh) = elf.section_headers.iter().find(|s| {
         elf.shdr_strtab
@@ -125,7 +130,9 @@ fn discover_eh_frame_fdes(raw_elf: &[u8], elf: &Elf<'_>, image: &LoadedImage) ->
             if pc_off + 4 <= rec_end {
                 let rel = i32::from_le_bytes(data[pc_off..pc_off + 4].try_into().unwrap_or([0; 4]));
                 let field_va = base_va.wrapping_add(pc_off as u64);
-                let target_va = field_va.wrapping_add_signed(i64::from(rel));
+                let target_va = field_va
+                    .wrapping_add_signed(i64::from(rel))
+                    .wrapping_add(load_bias);
                 if image.is_executable(target_va) {
                     fdes.insert(target_va);
                 }
@@ -262,8 +269,8 @@ pub fn discover_cfg_seeds(
                 }
             }
             // .eh_frame FDEs (works on stripped PIE and non-PIE binaries!)
-            for fde_pc in discover_eh_frame_fdes(raw, &elf, image) {
-                record(SeedSource::EhFrameFde, fde_pc.wrapping_add(load_bias));
+            for fde_pc in discover_eh_frame_fdes(raw, &elf, image, load_bias) {
+                record(SeedSource::EhFrameFde, fde_pc);
             }
         }
     }

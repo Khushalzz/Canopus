@@ -505,8 +505,53 @@ pub fn try_lower_iced(
 
     // 1. NOP / ENDBR64 / Fences / PAUSE
     match mnem {
-        Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 => {
+        Mnemonic::Nop
+        | Mnemonic::Endbr64
+        | Mnemonic::Endbr32
+        | Mnemonic::Cld
+        | Mnemonic::Fninit
+        | Mnemonic::Finit
+        | Mnemonic::Wait
+        | Mnemonic::Fnclex
+        | Mnemonic::Fclex => {
             return IcedLowerOutcome::Continue { next_pc };
+        }
+        Mnemonic::Leave => {
+            if let Some(rbp) = ctx.read_gpr(Register::RBP) {
+                if ctx.write_gpr(Register::RSP, rbp.clone()).is_some() {
+                    let saved_rbp = ctx.fresh(Ty::Bits(64));
+                    ctx.effects.push(Effect::Load {
+                        out: saved_rbp,
+                        addr: rbp.clone(),
+                    });
+                    let new_rsp = ctx.emit_alu("add", 64, rbp, Atom::int(8, 64));
+                    if ctx.write_gpr(Register::RSP, new_rsp).is_some()
+                        && ctx
+                            .write_gpr(Register::RBP, LowerCtx::atom(saved_rbp))
+                            .is_some()
+                    {
+                        return IcedLowerOutcome::Continue { next_pc };
+                    }
+                }
+            }
+        }
+        Mnemonic::Fnstcw | Mnemonic::Fstcw => {
+            if ctx
+                .write_scalar_op(&insn, 0, Atom::int(0x037F, 16))
+                .is_some()
+            {
+                return IcedLowerOutcome::Continue { next_pc };
+            }
+        }
+        Mnemonic::Fldcw => {
+            if ctx.read_scalar_op(&insn, 0, 16).is_some() {
+                return IcedLowerOutcome::Continue { next_pc };
+            }
+        }
+        Mnemonic::Fnstsw | Mnemonic::Fstsw => {
+            if ctx.write_scalar_op(&insn, 0, Atom::int(0, 16)).is_some() {
+                return IcedLowerOutcome::Continue { next_pc };
+            }
         }
         Mnemonic::Ret => {
             return IcedLowerOutcome::Ret;

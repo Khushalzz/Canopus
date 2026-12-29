@@ -26,6 +26,12 @@
 #include <string.h>
 #include <pthread.h>
 #include <time.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <getopt.h>
+#include <wchar.h>
+#include <wctype.h>
 
 #define CHIMERA_REGION_TAG_STDIO  0x1100U
 #define CHIMERA_REGION_TAG_ERRNO  0x1101U
@@ -33,6 +39,13 @@
 
 #define CHIMERA_FILE_HANDLE_BASE  0x0000000072000001ULL
 #define CHIMERA_MAX_FILES         64U
+
+/* Guest-mapped glibc _IO_FILE shadow: offset 0 = _flags (_IO_EOF_SEEN=0x10, _IO_ERR_SEEN=0x20). */
+typedef struct {
+    uint32_t _flags;
+    uint32_t _pad;
+    uint64_t _reserved[27]; /* 224 bytes total, covers glibc _IO_FILE layout */
+} ChimeraGlibcFile;
 #define CHIMERA_MAX_HEAP_BLOCKS   8192U
 #define CHIMERA_MAX_FMT_LEN       16384U
 #define CHIMERA_MAX_CSTR_LEN      65536U
@@ -82,6 +95,7 @@ int chimera_vulkan_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc,
 /* Process-scoped & thread-local host-backed ABI slots (Canopus V4 P0). */
 static uint64_t          g_stdio_slots[3];
 static FILE             *g_files[CHIMERA_MAX_FILES];
+static ChimeraGlibcFile  g_glibc_files[CHIMERA_MAX_FILES];
 static _Thread_local int32_t  g_tls_errno = 0;
 static _Thread_local int      g_tls_errno_registered = 0;
 static _Thread_local uint64_t g_chimera_guest_tid = 0x1000ULL;
@@ -154,6 +168,65 @@ static uint64_t chimera_tls_errno_va(ChimeraVm *vm) {
     }
     return (uint64_t)(uintptr_t)&g_tls_errno;
 }
+
+/* Standard glibc C-locale ctype tables (Canopus V4 P2). */
+static uint16_t  g_ctype_b_storage[384];
+static uint64_t  g_ctype_b_ptr = 0;
+static int32_t   g_ctype_tolower_storage[384];
+static uint64_t  g_ctype_tolower_ptr = 0;
+static int32_t   g_ctype_toupper_storage[384];
+static uint64_t  g_ctype_toupper_ptr = 0;
+static char      g_locale_c_str[8] = "C";
+static char      g_codeset_str[16] = "ANSI_X3.4-1968";
+static int       g_ctype_tables_inited = 0;
+
+static void ensure_ctype_tables(ChimeraVm *vm) {
+    if (g_ctype_tables_inited) return;
+    pthread_mutex_lock(&g_v3_rt_lock);
+    if (!g_ctype_tables_inited) {
+        /* glibc x86-64 bitmasks: upper=0x100, lower=0x200, alpha=0x400, digit=0x800,
+         * xdigit=0x1000, space=0x2000, print=0x4000, graph=0x8000, blank=0x1, cntrl=0x2, punct=0x4, alnum=0x8 */
+        for (int c = -128; c < 256; c++) {
+            int idx = c + 128;
+            uint16_t m = 0;
+            if (c >= 0 && c < 128) {
+                if (isupper(c))  m |= 0x0100;
+                if (islower(c))  m |= 0x0200;
+                if (isalpha(c))  m |= 0x0400;
+                if (isdigit(c))  m |= 0x0800;
+                if (isxdigit(c)) m |= 0x1000;
+                if (isspace(c))  m |= 0x2000;
+                if (isprint(c))  m |= 0x4000;
+                if (isgraph(c))  m |= 0x8000;
+                if (c == ' ' || c == '\t') m |= 0x0001;
+                if (iscntrl(c))  m |= 0x0002;
+                if (ispunct(c))  m |= 0x0004;
+                if (isalnum(c))  m |= 0x0008;
+            }
+            g_ctype_b_storage[idx] = m;
+            g_ctype_tolower_storage[idx] = (c >= 'A' && c <= 'Z') ? (c + 32) : c;
+            g_ctype_toupper_storage[idx] = (c >= 'a' && c <= 'z') ? (c - 32) : c;
+        }
+        g_ctype_b_ptr = (uint64_t)(uintptr_t)&g_ctype_b_storage[128];
+        g_ctype_tolower_ptr = (uint64_t)(uintptr_t)&g_ctype_tolower_storage[128];
+        g_ctype_toupper_ptr = (uint64_t)(uintptr_t)&g_ctype_toupper_storage[128];
+        (void)chimera_rt_register_host_region(vm, (uint64_t)(uintptr_t)g_ctype_b_storage, sizeof(g_ctype_b_storage), CHIMERA_PF_R, 0x1110U);
+        (void)chimera_rt_register_host_region(vm, (uint64_t)(uintptr_t)&g_ctype_b_ptr, sizeof(g_ctype_b_ptr), CHIMERA_PF_R, 0x1110U);
+        (void)chimera_rt_register_host_region(vm, (uint64_t)(uintptr_t)g_ctype_tolower_storage, sizeof(g_ctype_tolower_storage), CHIMERA_PF_R, 0x1110U);
+        (void)chimera_rt_register_host_region(vm, (uint64_t)(uintptr_t)&g_ctype_tolower_ptr, sizeof(g_ctype_tolower_ptr), CHIMERA_PF_R, 0x1110U);
+        (void)chimera_rt_register_host_region(vm, (uint64_t)(uintptr_t)g_ctype_toupper_storage, sizeof(g_ctype_toupper_storage), CHIMERA_PF_R, 0x1110U);
+        (void)chimera_rt_register_host_region(vm, (uint64_t)(uintptr_t)&g_ctype_toupper_ptr, sizeof(g_ctype_toupper_ptr), CHIMERA_PF_R, 0x1110U);
+        (void)chimera_rt_register_host_region(vm, (uint64_t)(uintptr_t)g_locale_c_str, sizeof(g_locale_c_str), CHIMERA_PF_R, 0x1110U);
+        (void)chimera_rt_register_host_region(vm, (uint64_t)(uintptr_t)g_codeset_str, sizeof(g_codeset_str), CHIMERA_PF_R, 0x1110U);
+        g_ctype_tables_inited = 1;
+    }
+    pthread_mutex_unlock(&g_v3_rt_lock);
+}
+
+static uint64_t g_guest_optind_va = 0;
+static uint64_t g_guest_optarg_va = 0;
+static uint64_t g_guest_opterr_va = 0;
+static uint64_t g_guest_optopt_va = 0;
 
 static uint64_t chimera_alloc_thread_stack_locked(ChimeraVm *vm) {
     if (g_stack_pool_count > 0) {
@@ -279,11 +352,21 @@ static void *chimera_guest_thread_entry(void *opaque) {
     return (void *)(uintptr_t)(uint64_t)ret;
 }
 
+static inline void sync_glibc_file_flags(uint32_t idx) {
+    if (idx < CHIMERA_MAX_FILES && g_files[idx]) {
+        uint32_t f = 0;
+        if (feof(g_files[idx]))   f |= 0x10U; /* _IO_EOF_SEEN */
+        if (ferror(g_files[idx])) f |= 0x20U; /* _IO_ERR_SEEN */
+        g_glibc_files[idx]._flags = f;
+    }
+}
+
 static void ensure_stdio_table(void) {
     if (!g_globals_inited) {
-        g_stdio_slots[0] = CHIMERA_FILE_HANDLE_BASE + 0ULL;
-        g_stdio_slots[1] = CHIMERA_FILE_HANDLE_BASE + 1ULL;
-        g_stdio_slots[2] = CHIMERA_FILE_HANDLE_BASE + 2ULL;
+        memset(g_glibc_files, 0, sizeof(g_glibc_files));
+        g_stdio_slots[0] = (uint64_t)(uintptr_t)&g_glibc_files[0];
+        g_stdio_slots[1] = (uint64_t)(uintptr_t)&g_glibc_files[1];
+        g_stdio_slots[2] = (uint64_t)(uintptr_t)&g_glibc_files[2];
         memset(g_files, 0, sizeof(g_files));
         g_files[0] = stdin;
         g_files[1] = stdout;
@@ -313,6 +396,9 @@ void chimera_host_init_globals(ChimeraVm *vm) {
     (void)chimera_rt_register_host_region(
         vm, (uint64_t)(uintptr_t)g_stdio_slots, sizeof(g_stdio_slots),
         CHIMERA_PF_R, CHIMERA_REGION_TAG_STDIO);
+    (void)chimera_rt_register_host_region(
+        vm, (uint64_t)(uintptr_t)g_glibc_files, sizeof(g_glibc_files),
+        CHIMERA_PF_R | CHIMERA_PF_W, CHIMERA_REGION_TAG_STDIO);
     g_chimera_guest_tid = CHIMERA_MAIN_GUEST_TID;
     g_tls_errno_registered = 0;
     (void)chimera_tls_errno_va(vm);
@@ -340,6 +426,22 @@ int chimera_linux_populate_import(ChimeraVm *vm, uint64_t guest_va, const char *
         val = g_stdio_slots[1];
     } else if (strcmp(symbol, "stderr") == 0) {
         val = g_stdio_slots[2];
+    } else if (strcmp(symbol, "optind") == 0) {
+        g_guest_optind_va = guest_va;
+        chimera_rt_store(vm, guest_va, 4, 1ULL, pc);
+        return 1;
+    } else if (strcmp(symbol, "opterr") == 0) {
+        g_guest_opterr_va = guest_va;
+        chimera_rt_store(vm, guest_va, 4, 1ULL, pc);
+        return 1;
+    } else if (strcmp(symbol, "optopt") == 0) {
+        g_guest_optopt_va = guest_va;
+        chimera_rt_store(vm, guest_va, 4, 0ULL, pc);
+        return 1;
+    } else if (strcmp(symbol, "optarg") == 0) {
+        g_guest_optarg_va = guest_va;
+        chimera_rt_store(vm, guest_va, 8, 0ULL, pc);
+        return 1;
     } else {
         return 0;
     }
@@ -388,17 +490,23 @@ static FILE *resolve_file_handle(uint64_t handle, uint32_t *idx_out) {
             return g_files[i];
         }
     }
-    if (handle < CHIMERA_FILE_HANDLE_BASE) {
-        return NULL;
+    uint64_t base = (uint64_t)(uintptr_t)&g_glibc_files[0];
+    uint64_t end  = base + sizeof(g_glibc_files);
+    if (handle >= base && handle < end && ((handle - base) % sizeof(ChimeraGlibcFile)) == 0) {
+        uint32_t idx = (uint32_t)((handle - base) / sizeof(ChimeraGlibcFile));
+        if (idx < CHIMERA_MAX_FILES && g_files[idx]) {
+            if (idx_out) *idx_out = idx;
+            return g_files[idx];
+        }
     }
-    uint64_t idx = handle - CHIMERA_FILE_HANDLE_BASE;
-    if (idx >= CHIMERA_MAX_FILES || !g_files[idx]) {
-        return NULL;
+    if (handle >= CHIMERA_FILE_HANDLE_BASE) {
+        uint64_t idx = handle - CHIMERA_FILE_HANDLE_BASE;
+        if (idx < CHIMERA_MAX_FILES && g_files[idx]) {
+            if (idx_out) *idx_out = (uint32_t)idx;
+            return g_files[idx];
+        }
     }
-    if (idx_out) {
-        *idx_out = (uint32_t)idx;
-    }
-    return g_files[idx];
+    return NULL;
 }
 
 static uint64_t alloc_file_slot(FILE *fp) {
@@ -406,12 +514,17 @@ static uint64_t alloc_file_slot(FILE *fp) {
     if (!fp) {
         return 0;
     }
+    pthread_mutex_lock(&g_v3_rt_lock);
     for (uint32_t i = 3; i < CHIMERA_MAX_FILES; i++) {
         if (!g_files[i]) {
             g_files[i] = fp;
-            return CHIMERA_FILE_HANDLE_BASE + (uint64_t)i;
+            memset(&g_glibc_files[i], 0, sizeof(g_glibc_files[i]));
+            uint64_t va = (uint64_t)(uintptr_t)&g_glibc_files[i];
+            pthread_mutex_unlock(&g_v3_rt_lock);
+            return va;
         }
     }
+    pthread_mutex_unlock(&g_v3_rt_lock);
     (void)fclose(fp);
     g_errno_slot = EMFILE;
     return 0;
@@ -1282,6 +1395,14 @@ static int dispatch_libc_or_libm(
 
         memset(&gt->vm, 0, sizeof(ChimeraVm));
         gt->vm.mxcsr = 0x1F80U;
+        {
+            uint64_t ctcb = chimera_rt_alloc_arena(vm, 256, 16);
+            if (ctcb != 0) {
+                chimera_rt_store(vm, ctcb + 0x00ULL, 8, ctcb, pc);
+                chimera_rt_store(vm, ctcb + 0x28ULL, 8, 0x5A3C9E1F7B2D4800ULL, pc);
+                gt->vm.fs_base = ctcb;
+            }
+        }
         gt->vm.stubs = vm->stubs;
         gt->vm.stub_count = vm->stub_count;
         gt->vm.bridge_ctx = vm->bridge_ctx;
@@ -1528,6 +1649,465 @@ static int dispatch_libc_or_libm(
     }
     if (strcmp(sym, "__errno_location") == 0) {
         sysv_set_ret_u64(vm, chimera_tls_errno_va(vm));
+        return 1;
+    }
+
+    /* Extended POSIX / glibc compatibility bridges (Canopus V4 P2) */
+    if (strcmp(sym, "strchr") == 0 || strcmp(sym, "rawmemchr") == 0) {
+        size_t slen = guest_strlen(vm, a0, CHIMERA_MAX_CSTR_LEN - 1U, pc);
+        const char *s = (const char *)chimera_rt_host_ptr(vm, a0, slen + 1U, 0, pc);
+        const char *hit = strchr(s, (int)(unsigned char)a1);
+        sysv_set_ret_u64(vm, hit ? (a0 + (uint64_t)(hit - s)) : 0ULL);
+        return 1;
+    }
+    if (strcmp(sym, "strrchr") == 0) {
+        size_t slen = guest_strlen(vm, a0, CHIMERA_MAX_CSTR_LEN - 1U, pc);
+        const char *s = (const char *)chimera_rt_host_ptr(vm, a0, slen + 1U, 0, pc);
+        const char *hit = strrchr(s, (int)(unsigned char)a1);
+        sysv_set_ret_u64(vm, hit ? (a0 + (uint64_t)(hit - s)) : 0ULL);
+        return 1;
+    }
+    if (strcmp(sym, "stpcpy") == 0) {
+        size_t slen = guest_strlen(vm, a1, CHIMERA_MAX_CSTR_LEN - 1U, pc);
+        const uint8_t *src = chimera_rt_host_ptr(vm, a1, slen + 1U, 0, pc);
+        uint8_t *dst = chimera_rt_host_ptr(vm, a0, slen + 1U, 1, pc);
+        memcpy(dst, src, slen + 1U);
+        sysv_set_ret_u64(vm, a0 + (uint64_t)slen);
+        return 1;
+    }
+    if (strcmp(sym, "__memcpy_chk") == 0) {
+        if (a2 > 0) {
+            uint8_t *dst = chimera_rt_host_ptr(vm, a0, a2, 1, pc);
+            const uint8_t *src = chimera_rt_host_ptr(vm, a1, a2, 0, pc);
+            memcpy(dst, src, (size_t)a2);
+        }
+        sysv_set_ret_u64(vm, a0);
+        return 1;
+    }
+    if (strcmp(sym, "__memmove_chk") == 0) {
+        if (a2 > 0) {
+            uint8_t *dst = chimera_rt_host_ptr(vm, a0, a2, 1, pc);
+            const uint8_t *src = chimera_rt_host_ptr(vm, a1, a2, 0, pc);
+            memmove(dst, src, (size_t)a2);
+        }
+        sysv_set_ret_u64(vm, a0);
+        return 1;
+    }
+    if (strcmp(sym, "reallocarray") == 0) {
+        if (a1 != 0 && a2 > UINT64_MAX / a1) {
+            g_errno_slot = ENOMEM;
+            sysv_set_ret_u64(vm, 0);
+            return 1;
+        }
+        sysv_set_ret_u64(vm, heap_realloc(vm, a0, a1 * a2, pc));
+        return 1;
+    }
+    if (strcmp(sym, "setlocale") == 0) {
+        ensure_ctype_tables(vm);
+        sysv_set_ret_u64(vm, (uint64_t)(uintptr_t)g_locale_c_str);
+        return 1;
+    }
+    if (strcmp(sym, "bindtextdomain") == 0 || strcmp(sym, "textdomain") == 0) {
+        sysv_set_ret_u64(vm, a1 != 0 ? a1 : a0);
+        return 1;
+    }
+    if (strcmp(sym, "dcgettext") == 0 || strcmp(sym, "gettext") == 0) {
+        sysv_set_ret_u64(vm, strcmp(sym, "dcgettext") == 0 ? a1 : a0);
+        return 1;
+    }
+    if (strcmp(sym, "dcngettext") == 0) {
+        sysv_set_ret_u64(vm, a3 == 1 ? a1 : a2);
+        return 1;
+    }
+    if (strcmp(sym, "__ctype_get_mb_cur_max") == 0) {
+        sysv_set_ret_u64(vm, 1ULL);
+        return 1;
+    }
+    if (strcmp(sym, "__ctype_b_loc") == 0) {
+        ensure_ctype_tables(vm);
+        sysv_set_ret_u64(vm, (uint64_t)(uintptr_t)&g_ctype_b_ptr);
+        return 1;
+    }
+    if (strcmp(sym, "__ctype_tolower_loc") == 0) {
+        ensure_ctype_tables(vm);
+        sysv_set_ret_u64(vm, (uint64_t)(uintptr_t)&g_ctype_tolower_ptr);
+        return 1;
+    }
+    if (strcmp(sym, "__ctype_toupper_loc") == 0) {
+        ensure_ctype_tables(vm);
+        sysv_set_ret_u64(vm, (uint64_t)(uintptr_t)&g_ctype_toupper_ptr);
+        return 1;
+    }
+    if (strcmp(sym, "nl_langinfo") == 0) {
+        ensure_ctype_tables(vm);
+        sysv_set_ret_u64(vm, (uint64_t)(uintptr_t)g_codeset_str);
+        return 1;
+    }
+    if (strcmp(sym, "iswprint") == 0) { sysv_set_ret_u64(vm, isprint((int)(a0 & 0xff)) ? 1ULL : 0ULL); return 1; }
+    if (strcmp(sym, "iswspace") == 0) { sysv_set_ret_u64(vm, isspace((int)(a0 & 0xff)) ? 1ULL : 0ULL); return 1; }
+    if (strcmp(sym, "iswcntrl") == 0) { sysv_set_ret_u64(vm, iscntrl((int)(a0 & 0xff)) ? 1ULL : 0ULL); return 1; }
+    if (strcmp(sym, "btowc") == 0) { sysv_set_ret_u64(vm, (a0 <= 0x7fULL) ? a0 : 0xFFFFFFFFULL); return 1; }
+    if (strcmp(sym, "wcwidth") == 0) { sysv_set_ret_u64(vm, isprint((int)(a0 & 0xff)) ? 1ULL : 0ULL); return 1; }
+    if (strcmp(sym, "mbsinit") == 0) { sysv_set_ret_u64(vm, 1ULL); return 1; }
+    if (strcmp(sym, "mbrtowc") == 0) {
+        if (a1 == 0 || a2 == 0) { sysv_set_ret_u64(vm, 0ULL); return 1; }
+        uint8_t b = *chimera_rt_host_ptr(vm, a1, 1, 0, pc);
+        if (a0 != 0) chimera_rt_store(vm, a0, 4, (uint64_t)b, pc);
+        sysv_set_ret_u64(vm, b == 0 ? 0ULL : 1ULL);
+        return 1;
+    }
+    if (strcmp(sym, "__cxa_atexit") == 0 || strcmp(sym, "__cxa_finalize") == 0 ||
+        strcmp(sym, "posix_fadvise") == 0 || strcmp(sym, "setvbuf") == 0) {
+        sysv_set_ret_u64(vm, 0ULL);
+        return 1;
+    }
+    if (strcmp(sym, "__fpending") == 0 || strcmp(sym, "__freading") == 0) {
+        sysv_set_ret_u64(vm, 0ULL);
+        return 1;
+    }
+    if (strcmp(sym, "getpagesize") == 0) { sysv_set_ret_u64(vm, 4096ULL); return 1; }
+    if (strcmp(sym, "sysconf") == 0) {
+        if (a0 == 30ULL) { sysv_set_ret_u64(vm, 4096ULL); return 1; } /* _SC_PAGESIZE */
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)-1);
+        return 1;
+    }
+    if (strcmp(sym, "getenv") == 0) {
+        char name[256];
+        chimera_rt_copy_cstr(vm, a0, name, sizeof(name), pc);
+        const char *val = getenv(name);
+        if (!val) { sysv_set_ret_u64(vm, 0ULL); return 1; }
+        size_t n = strlen(val) + 1U;
+        uint64_t gva = heap_malloc(vm, n);
+        if (gva) {
+            memcpy(chimera_rt_host_ptr(vm, gva, n, 1, pc), val, n);
+        }
+        sysv_set_ret_u64(vm, gva);
+        return 1;
+    }
+    if (strcmp(sym, "fputc_unlocked") == 0 || strcmp(sym, "__overflow") == 0) {
+        FILE *fp = resolve_file_handle(strcmp(sym, "__overflow") == 0 ? a0 : a1, NULL);
+        int ch = (int)(unsigned char)(strcmp(sym, "__overflow") == 0 ? a1 : a0);
+        if (!fp) { sysv_set_ret_u64(vm, (uint64_t)(int64_t)EOF); return 1; }
+        int r = fputc(ch, fp);
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)r);
+        return 1;
+    }
+    if (strcmp(sym, "fputs_unlocked") == 0) {
+        size_t slen = guest_strlen(vm, a0, CHIMERA_MAX_CSTR_LEN - 1U, pc);
+        const char *s = (const char *)chimera_rt_host_ptr(vm, a0, slen + 1U, 0, pc);
+        FILE *fp = resolve_file_handle(a1, NULL);
+        if (!fp) { sysv_set_ret_u64(vm, (uint64_t)(int64_t)EOF); return 1; }
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)fputs(s, fp));
+        return 1;
+    }
+    if (strcmp(sym, "fread_unlocked") == 0) {
+        uint32_t fidx = 0;
+        FILE *fp = resolve_file_handle(a3, &fidx);
+        if (!fp || a1 == 0 || a2 == 0) { sysv_set_ret_u64(vm, 0ULL); return 1; }
+        uint64_t total = a1 * a2;
+        uint8_t *dst = chimera_rt_host_ptr(vm, a0, total, 1, pc);
+        size_t got = fread(dst, (size_t)a1, (size_t)a2, fp);
+        sync_glibc_file_flags(fidx);
+        sysv_set_ret_u64(vm, (uint64_t)got);
+        return 1;
+    }
+    if (strcmp(sym, "fwrite_unlocked") == 0) {
+        uint32_t fidx = 0;
+        FILE *fp = resolve_file_handle(a3, &fidx);
+        if (!fp || a1 == 0 || a2 == 0) { sysv_set_ret_u64(vm, 0ULL); return 1; }
+        uint64_t total = a1 * a2;
+        const uint8_t *src = chimera_rt_host_ptr(vm, a0, total, 0, pc);
+        size_t put = fwrite(src, (size_t)a1, (size_t)a2, fp);
+        sync_glibc_file_flags(fidx);
+        sysv_set_ret_u64(vm, (uint64_t)put);
+        return 1;
+    }
+    if (strcmp(sym, "clearerr_unlocked") == 0) {
+        FILE *fp = resolve_file_handle(a0, NULL);
+        if (fp) clearerr(fp);
+        sysv_set_ret_u64(vm, 0ULL);
+        return 1;
+    }
+    if (strcmp(sym, "feof") == 0) {
+        FILE *fp = resolve_file_handle(a0, NULL);
+        sysv_set_ret_u64(vm, fp ? (uint64_t)feof(fp) : 1ULL);
+        return 1;
+    }
+    if (strcmp(sym, "ferror") == 0) {
+        FILE *fp = resolve_file_handle(a0, NULL);
+        sysv_set_ret_u64(vm, fp ? (uint64_t)ferror(fp) : 1ULL);
+        return 1;
+    }
+    if (strcmp(sym, "fileno") == 0) {
+        FILE *fp = resolve_file_handle(a0, NULL);
+        sysv_set_ret_u64(vm, fp ? (uint64_t)(int64_t)fileno(fp) : (uint64_t)(int64_t)-1);
+        return 1;
+    }
+    if (strcmp(sym, "fseeko") == 0) {
+        FILE *fp = resolve_file_handle(a0, NULL);
+        int r = fp ? fseeko(fp, (off_t)(int64_t)a1, (int)a2) : -1;
+        if (r < 0) g_errno_slot = errno;
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)r);
+        return 1;
+    }
+    if (strcmp(sym, "read") == 0) {
+        if (a2 == 0) { sysv_set_ret_u64(vm, 0ULL); return 1; }
+        uint8_t *dst = chimera_rt_host_ptr(vm, a1, a2, 1, pc);
+        ssize_t n = read((int)a0, dst, (size_t)a2);
+        if (n < 0) g_errno_slot = errno;
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)n);
+        return 1;
+    }
+    if (strcmp(sym, "write") == 0) {
+        if (a2 == 0) { sysv_set_ret_u64(vm, 0ULL); return 1; }
+        const uint8_t *src = chimera_rt_host_ptr(vm, a1, a2, 0, pc);
+        ssize_t n = write((int)a0, src, (size_t)a2);
+        if (n < 0) g_errno_slot = errno;
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)n);
+        return 1;
+    }
+    if (strcmp(sym, "close") == 0) {
+        int r = close((int)a0);
+        if (r < 0) g_errno_slot = errno;
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)r);
+        return 1;
+    }
+    if (strcmp(sym, "lseek") == 0) {
+        off_t r = lseek((int)a0, (off_t)(int64_t)a1, (int)a2);
+        if (r < 0) g_errno_slot = errno;
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)r);
+        return 1;
+    }
+    if (strcmp(sym, "open") == 0) {
+        char path[1024];
+        chimera_rt_copy_cstr(vm, a0, path, sizeof(path), pc);
+        int fd = open(path, (int)a1, (mode_t)a2);
+        if (fd < 0) g_errno_slot = errno;
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)fd);
+        return 1;
+    }
+    if (strcmp(sym, "__printf_chk") == 0) {
+        char out[CHIMERA_MAX_FMT_LEN];
+        size_t n = chimera_format_guest(vm, a1, out, sizeof(out), 2, 0, rsp_at_entry, pc);
+        size_t wlen = n < sizeof(out) - 1U ? n : sizeof(out) - 1U;
+        if (wlen > 0) (void)fwrite(out, 1, wlen, stdout);
+        sysv_set_ret_u64(vm, (uint64_t)n);
+        return 1;
+    }
+    if (strcmp(sym, "__fprintf_chk") == 0) {
+        FILE *fp = resolve_file_handle(a0, NULL);
+        char out[CHIMERA_MAX_FMT_LEN];
+        size_t n = chimera_format_guest(vm, a2, out, sizeof(out), 3, 0, rsp_at_entry, pc);
+        size_t wlen = n < sizeof(out) - 1U ? n : sizeof(out) - 1U;
+        if (fp && wlen > 0) (void)fwrite(out, 1, wlen, fp);
+        sysv_set_ret_u64(vm, (uint64_t)n);
+        return 1;
+    }
+    if (strcmp(sym, "__sprintf_chk") == 0) {
+        char out[CHIMERA_MAX_FMT_LEN];
+        size_t n = chimera_format_guest(vm, a3, out, sizeof(out), 4, 0, rsp_at_entry, pc);
+        size_t wlen = n < sizeof(out) - 1U ? n : sizeof(out) - 1U;
+        uint8_t *dst = chimera_rt_host_ptr(vm, a0, wlen + 1U, 1, pc);
+        memcpy(dst, out, wlen);
+        dst[wlen] = 0;
+        sysv_set_ret_u64(vm, (uint64_t)n);
+        return 1;
+    }
+    if (strcmp(sym, "getopt_long") == 0) {
+        int g_argc = (int)a0;
+        if (g_argc < 0) g_argc = 0;
+        if (g_argc > 64) g_argc = 64;
+        char *h_argv[65];
+        uint64_t g_argv_vas[65];
+        char arg_bufs[64][256];
+        for (int i = 0; i < g_argc; i++) {
+            uint64_t pva = chimera_rt_load(vm, a1 + (uint64_t)i * 8ULL, 8, pc);
+            g_argv_vas[i] = pva;
+            chimera_rt_copy_cstr(vm, pva, arg_bufs[i], sizeof(arg_bufs[i]), pc);
+            h_argv[i] = arg_bufs[i];
+        }
+        h_argv[g_argc] = NULL;
+        char optstr[256];
+        chimera_rt_copy_cstr(vm, a2, optstr, sizeof(optstr), pc);
+        struct option longopts[64];
+        char longnames[64][64];
+        int nlong = 0;
+        if (a3 != 0) {
+            while (nlong < 63) {
+                uint64_t base = a3 + (uint64_t)nlong * 32ULL;
+                uint64_t name_va = chimera_rt_load(vm, base, 8, pc);
+                int has_arg = (int)chimera_rt_load(vm, base + 8ULL, 4, pc);
+                uint64_t flag_va = chimera_rt_load(vm, base + 16ULL, 8, pc);
+                int val = (int)chimera_rt_load(vm, base + 24ULL, 4, pc);
+                if (name_va == 0 && has_arg == 0 && flag_va == 0 && val == 0) break;
+                chimera_rt_copy_cstr(vm, name_va, longnames[nlong], sizeof(longnames[nlong]), pc);
+                longopts[nlong].name = longnames[nlong];
+                longopts[nlong].has_arg = has_arg;
+                longopts[nlong].flag = NULL;
+                longopts[nlong].val = val;
+                nlong++;
+            }
+        }
+        memset(&longopts[nlong], 0, sizeof(struct option));
+        if (g_guest_optind_va) optind = (int)chimera_rt_load(vm, g_guest_optind_va, 4, pc);
+        if (g_guest_opterr_va) opterr = (int)chimera_rt_load(vm, g_guest_opterr_va, 4, pc);
+        int longidx = 0;
+        int rc = getopt_long(g_argc, h_argv, optstr, longopts, &longidx);
+        if (g_guest_optind_va) chimera_rt_store(vm, g_guest_optind_va, 4, (uint64_t)(uint32_t)optind, pc);
+        if (g_guest_optopt_va) chimera_rt_store(vm, g_guest_optopt_va, 4, (uint64_t)(uint32_t)optopt, pc);
+        if (g_guest_optarg_va) {
+            uint64_t oa_va = 0;
+            if (optarg) {
+                for (int i = 0; i < g_argc; i++) {
+                    if (optarg >= arg_bufs[i] && optarg < arg_bufs[i] + sizeof(arg_bufs[i])) {
+                        oa_va = g_argv_vas[i] + (uint64_t)(optarg - arg_bufs[i]);
+                        break;
+                    }
+                }
+            }
+            chimera_rt_store(vm, g_guest_optarg_va, 8, oa_va, pc);
+        }
+        if (a4 != 0 && rc >= 0) chimera_rt_store(vm, a4, 4, (uint64_t)(uint32_t)longidx, pc);
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)rc);
+        return 1;
+    }
+    if (strcmp(sym, "strtoimax") == 0 || strcmp(sym, "strtoumax") == 0) {
+        char buf[128];
+        chimera_rt_copy_cstr(vm, a0, buf, sizeof(buf), pc);
+        char *endp = NULL;
+        uint64_t val = (strcmp(sym, "strtoimax") == 0)
+            ? (uint64_t)strtoll(buf, &endp, (int)a2)
+            : (uint64_t)strtoull(buf, &endp, (int)a2);
+        if (a1 != 0) {
+            uint64_t off = endp ? (uint64_t)(endp - buf) : 0ULL;
+            chimera_rt_store(vm, a1, 8, a0 + off, pc);
+        }
+        sysv_set_ret_u64(vm, val);
+        return 1;
+    }
+    if (strcmp(sym, "fstat") == 0 || strcmp(sym, "stat") == 0 || strcmp(sym, "lstat") == 0 ||
+        strcmp(sym, "__fxstat") == 0 || strcmp(sym, "__xstat") == 0 || strcmp(sym, "__lxstat") == 0) {
+        struct stat st;
+        memset(&st, 0, sizeof(st));
+        int rc = -1;
+        uint64_t dst_va = 0;
+        if (strcmp(sym, "fstat") == 0) {
+            rc = fstat((int)a0, &st);
+            dst_va = a1;
+        } else if (strcmp(sym, "__fxstat") == 0) {
+            rc = fstat((int)a1, &st);
+            dst_va = a2;
+        } else {
+            char pathbuf[1024];
+            uint64_t pva = (sym[0] == '_') ? a1 : a0;
+            dst_va = (sym[0] == '_') ? a2 : a1;
+            chimera_rt_copy_cstr(vm, pva, pathbuf, sizeof(pathbuf), pc);
+            if (strcmp(sym, "lstat") == 0 || strcmp(sym, "__lxstat") == 0) {
+                rc = lstat(pathbuf, &st);
+            } else {
+                rc = stat(pathbuf, &st);
+            }
+        }
+        if (rc == 0 && dst_va != 0) {
+            /* Marshal host struct stat -> x86-64 Linux struct stat (144 bytes). */
+            uint8_t xst[144];
+            memset(xst, 0, sizeof(xst));
+            uint64_t v64;
+            uint32_t v32;
+            v64 = (uint64_t)st.st_dev;     memcpy(xst + 0,   &v64, 8);
+            v64 = (uint64_t)st.st_ino;     memcpy(xst + 8,   &v64, 8);
+            v64 = (uint64_t)st.st_nlink;   memcpy(xst + 16,  &v64, 8);
+            v32 = (uint32_t)st.st_mode;    memcpy(xst + 24,  &v32, 4);
+            v32 = (uint32_t)st.st_uid;     memcpy(xst + 28,  &v32, 4);
+            v32 = (uint32_t)st.st_gid;     memcpy(xst + 32,  &v32, 4);
+            v64 = (uint64_t)st.st_rdev;    memcpy(xst + 40,  &v64, 8);
+            v64 = (uint64_t)st.st_size;    memcpy(xst + 48,  &v64, 8);
+            v64 = (uint64_t)st.st_blksize; memcpy(xst + 56,  &v64, 8);
+            v64 = (uint64_t)st.st_blocks;  memcpy(xst + 64,  &v64, 8);
+            v64 = (uint64_t)st.st_atime;   memcpy(xst + 72,  &v64, 8);
+            v64 = (uint64_t)st.st_mtime;   memcpy(xst + 88,  &v64, 8);
+            v64 = (uint64_t)st.st_ctime;   memcpy(xst + 104, &v64, 8);
+            for (size_t i = 0; i < sizeof(xst); i += 8) {
+                uint64_t word = 0;
+                memcpy(&word, xst + i, 8);
+                chimera_rt_store(vm, dst_va + i, 8, word, pc);
+            }
+        }
+        g_tls_errno = (rc < 0) ? errno : 0;
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)rc);
+        return 1;
+    }
+    if (strcmp(sym, "isatty") == 0) {
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)isatty((int)a0));
+        return 1;
+    }
+    if (strcmp(sym, "getpagesize") == 0) {
+        sysv_set_ret_u64(vm, 4096ULL);
+        return 1;
+    }
+    if (strcmp(sym, "sysconf") == 0) {
+        long v = sysconf((int)a0);
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)v);
+        return 1;
+    }
+    if (strcmp(sym, "ferror_unlocked") == 0) {
+        FILE *fp = resolve_file_handle(a0, NULL);
+        sysv_set_ret_u64(vm, fp ? (uint64_t)(uint32_t)ferror(fp) : 0ULL);
+        return 1;
+    }
+    if (strcmp(sym, "feof_unlocked") == 0) {
+        FILE *fp = resolve_file_handle(a0, NULL);
+        sysv_set_ret_u64(vm, fp ? (uint64_t)(uint32_t)feof(fp) : 0ULL);
+        return 1;
+    }
+    if (strcmp(sym, "fflush") == 0 || strcmp(sym, "fflush_unlocked") == 0) {
+        FILE *fp = a0 ? resolve_file_handle(a0, NULL) : NULL;
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)fflush(fp));
+        return 1;
+    }
+    if (strcmp(sym, "fileno_unlocked") == 0) {
+        FILE *fp = resolve_file_handle(a0, NULL);
+        sysv_set_ret_u64(vm, fp ? (uint64_t)(int64_t)fileno(fp) : (uint64_t)(int64_t)-1);
+        return 1;
+    }
+    if (strcmp(sym, "getopt") == 0) {
+        int argc_g = (int)a0;
+        if (argc_g < 0) argc_g = 0;
+        if (argc_g > 64) argc_g = 64;
+        char arg_bufs[64][256];
+        char *argv_ptrs[65];
+        uint64_t argv_vas[64];
+        for (int i = 0; i < argc_g; i++) {
+            uint64_t p = chimera_rt_load(vm, a1 + (uint64_t)i * 8ULL, 8, pc);
+            argv_vas[i] = p;
+            chimera_rt_copy_cstr(vm, p, arg_bufs[i], sizeof(arg_bufs[i]), pc);
+            argv_ptrs[i] = arg_bufs[i];
+        }
+        argv_ptrs[argc_g] = NULL;
+        char optstr[256];
+        chimera_rt_copy_cstr(vm, a2, optstr, sizeof(optstr), pc);
+        if (g_guest_optind_va) optind = (int)chimera_rt_load(vm, g_guest_optind_va, 4, pc);
+        if (g_guest_opterr_va) opterr = (int)chimera_rt_load(vm, g_guest_opterr_va, 4, pc);
+        int rc = getopt(argc_g, argv_ptrs, optstr);
+        if (g_guest_optind_va) chimera_rt_store(vm, g_guest_optind_va, 4, (uint64_t)(uint32_t)optind, pc);
+        if (g_guest_optopt_va) chimera_rt_store(vm, g_guest_optopt_va, 4, (uint64_t)(uint32_t)optopt, pc);
+        if (g_guest_optarg_va) {
+            uint64_t oa_va = 0;
+            if (optarg) {
+                for (int i = 0; i < argc_g; i++) {
+                    if (optarg >= arg_bufs[i] && optarg < arg_bufs[i] + sizeof(arg_bufs[i])) {
+                        oa_va = argv_vas[i] + (uint64_t)(optarg - arg_bufs[i]);
+                        break;
+                    }
+                }
+            }
+            chimera_rt_store(vm, g_guest_optarg_va, 8, oa_va, pc);
+        }
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)rc);
+        return 1;
+    }
+    if (strcmp(sym, "__stack_chk_fail") == 0 || strcmp(sym, "abort") == 0) {
+        chimera_rt_fault(125, pc, sym);
         return 1;
     }
 

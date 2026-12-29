@@ -29,7 +29,7 @@ impl Default for LiftConfig {
             linux_runtime: true,
             dynamic_calls: false,
             stack_base: 0x0000_7FFF_F000_0000,
-            stack_size: 0x0001_0000,
+            stack_size: 0x0010_0000,
             extra_seeds: Vec::new(),
         }
     }
@@ -492,10 +492,28 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                     allowed: Vec::new(),
                 };
             }
-            let bytes = image
-                .read_bytes(pc, 15)
-                .ok_or(LiftError::UnmappedCode(pc))?;
-            let insn = decode_one(pc, bytes).ok_or(LiftError::UnmappedCode(pc))?;
+            let Some(bytes) = image.read_bytes(pc, 15) else {
+                if cfg.allow_unimplemented_traps {
+                    unimplemented_pcs.push(pc);
+                    break Terminator::UnimplementedTrap {
+                        kind: "unmapped_code".into(),
+                        pc,
+                        text: format!("unmapped code at 0x{pc:x}"),
+                    };
+                }
+                return Err(LiftError::UnmappedCode(pc));
+            };
+            let Some(insn) = decode_one(pc, bytes) else {
+                if cfg.allow_unimplemented_traps {
+                    unimplemented_pcs.push(pc);
+                    break Terminator::UnimplementedTrap {
+                        kind: "undecodable_code".into(),
+                        pc,
+                        text: format!("undecodable code at 0x{pc:x}"),
+                    };
+                }
+                return Err(LiftError::UnmappedCode(pc));
+            };
             let next_pc = pc + insn.len as u64;
             match insn.op {
                 Op::Nop => {
@@ -761,6 +779,14 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                 Op::X87Arith { .. } => {
                     // The standalone F80 arithmetic exists, but architectural x87
                     // stack, control-word and exception semantics are not lowered.
+                    if cfg.allow_unimplemented_traps {
+                        unimplemented_pcs.push(pc);
+                        break Terminator::UnimplementedTrap {
+                            kind: "x87_arith".into(),
+                            pc,
+                            text: format!("x87_arith at 0x{pc:x}"),
+                        };
+                    }
                     return Err(LiftError::UnsupportedOpcode {
                         pc,
                         bytes: bytes[..insn.len].to_vec(),

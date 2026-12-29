@@ -411,14 +411,119 @@ def run_self_test_negative_mutation() -> dict[str, Any]:
     }
 
 
+
+
+def run_sentinel_self_test_battery(timeout_ms: int = 2000) -> dict[str, Any]:
+    """Run full SENTINEL positive, negative-control, and UNMODELED SMT verification suite."""
+    cases: list[dict[str, Any]] = []
+
+    # 1. Positive control: sound algebraic identity (rax ^ 0 == rax) -> UNSAT
+    pos_u = {
+        "key": {"pc": 0x401000, "context": []},
+        "effects": [
+            {"op": "read_reg", "out": {"id": 0, "ty": 64}, "reg": "rax", "lsb": 0},
+            {"op": "alu", "out": {"id": 1, "ty": 64}, "alu": "xor",
+             "lhs": {"k": "value", "id": 0, "ty": 64}, "rhs": {"k": "const", "value": 0, "ty": 64}, "flags": []},
+            {"op": "write_reg", "reg": "rax", "src": {"k": "value", "id": 1, "ty": 64}, "policy": "replace", "lsb": 0},
+        ],
+        "terminator": {"op": "goto", "target": {"pc": 0x401010, "context": []}},
+    }
+    pos_o = {
+        "key": {"pc": 0x401000, "context": []},
+        "effects": [],
+        "terminator": {"op": "goto", "target": {"pc": 0x401010, "context": []}},
+    }
+    r1 = validate_block_pair(pos_u, pos_o, set(), timeout_ms)
+    cases.append({"name": "positive_algebraic_identity", "expected": "UNSAT", "observed": r1["outcome"], "passed": r1["outcome"] == "UNSAT"})
+
+    # 2. Negative control 1: wrong constant fold (+5 vs +6) -> SAT
+    neg1 = run_self_test_negative_mutation()
+    base_blk = {
+        "key": {"pc": 0x401000, "context": []},
+        "effects": [
+            {"op": "read_reg", "out": {"id": 0, "ty": 64}, "reg": "rax", "lsb": 0},
+            {"op": "alu", "out": {"id": 1, "ty": 64}, "alu": "add",
+             "lhs": {"k": "value", "id": 0, "ty": 64}, "rhs": {"k": "const", "value": 5, "ty": 64}, "flags": []},
+            {"op": "write_reg", "reg": "rax", "src": {"k": "value", "id": 1, "ty": 64}, "policy": "replace", "lsb": 0},
+        ],
+        "terminator": {"op": "goto", "target": {"pc": 0x401010, "context": []}},
+    }
+    buggy_blk = json.loads(json.dumps(base_blk))
+    buggy_blk["effects"][1]["rhs"]["value"] = 6
+    r2 = validate_block_pair(base_blk, buggy_blk, set(), timeout_ms)
+    cases.append({"name": "negative_wrong_constant_fold", "expected": "SAT", "observed": r2["outcome"],
+                  "passed": r2["outcome"] == "SAT" and "counterexample" in r2, "counterexample": r2.get("counterexample")})
+
+    # 3. Negative control 2: dropped live ZF flag on sub -> SAT
+    zf_u = {
+        "key": {"pc": 0x401020, "context": []},
+        "effects": [
+            {"op": "read_reg", "out": {"id": 0, "ty": 64}, "reg": "rax", "lsb": 0},
+            {"op": "alu", "out": {"id": 1, "ty": 64}, "alu": "sub",
+             "lhs": {"k": "value", "id": 0, "ty": 64}, "rhs": {"k": "const", "value": 1, "ty": 64},
+             "flags": [["zero", {"id": 2, "ty": "bool"}]]},
+            {"op": "write_flag", "name": "zero", "src": {"k": "value", "id": 2, "ty": "bool"}},
+            {"op": "write_reg", "reg": "rax", "src": {"k": "value", "id": 1, "ty": 64}, "policy": "replace", "lsb": 0},
+        ],
+        "terminator": {"op": "goto", "target": {"pc": 0x401030, "context": []}},
+    }
+    zf_o = json.loads(json.dumps(zf_u))
+    zf_o["effects"][1]["flags"] = []  # bug: dropped live ZF!
+    zf_o["effects"].pop(2)  # dropped write_flag!
+    r3 = validate_block_pair(zf_u, zf_o, {"ZF"}, timeout_ms)
+    cases.append({"name": "negative_dropped_live_zf_flag", "expected": "SAT", "observed": r3["outcome"],
+                  "passed": r3["outcome"] == "SAT" and "counterexample" in r3})
+
+    # 4. Negative control 3: broken 32-bit zero_extend vs merge -> SAT
+    zext_u = {
+        "key": {"pc": 0x401040, "context": []},
+        "effects": [
+            {"op": "read_reg", "out": {"id": 0, "ty": 32}, "reg": "rax", "lsb": 0},
+            {"op": "write_reg", "reg": "rax", "src": {"k": "value", "id": 0, "ty": 32}, "policy": "zero_extend", "lsb": 0},
+        ],
+        "terminator": {"op": "goto", "target": {"pc": 0x401050, "context": []}},
+    }
+    zext_o = json.loads(json.dumps(zext_u))
+    zext_o["effects"][1]["policy"] = "merge"  # bug: fails to zero upper 32 bits!
+    r4 = validate_block_pair(zext_u, zext_o, set(), timeout_ms)
+    cases.append({"name": "negative_broken_32bit_zero_extend", "expected": "SAT", "observed": r4["outcome"],
+                  "passed": r4["outcome"] == "SAT" and "counterexample" in r4})
+
+    # 5. Explicit UNMODELED classification on memory load
+    mem_blk = {
+        "key": {"pc": 0x401060, "context": []},
+        "effects": [
+            {"op": "load", "out": {"id": 0, "ty": 64}, "addr": {"k": "const", "value": 0x402000, "ty": 64}},
+        ],
+        "terminator": {"op": "goto", "target": {"pc": 0x401070, "context": []}},
+    }
+    r5 = validate_block_pair(mem_blk, mem_blk, set(), timeout_ms)
+    cases.append({"name": "unmodeled_memory_load_explicit", "expected": "UNMODELED", "observed": r5["outcome"],
+                  "passed": r5["outcome"] == "UNMODELED"})
+
+    return {
+        "solver": f"Z3 {z3.get_version_string()}",
+        "model_version": MODEL_VERSION,
+        "all_passed": all(c["passed"] for c in cases),
+        "cases": cases,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Canopus V3 Z3 SMT Translation Validator")
-    ap.add_argument("--unopt", required=True, type=Path, help="Unoptimized IR JSON")
-    ap.add_argument("--opt", required=True, type=Path, help="Optimized IR JSON")
+    ap.add_argument("--unopt", type=Path, help="Unoptimized IR JSON")
+    ap.add_argument("--opt", type=Path, help="Optimized IR JSON")
+    ap.add_argument("--self-test", action="store_true", help="Run SENTINEL SMT positive/negative self-test battery")
     ap.add_argument("--out", type=Path, help="Output JSON validation receipt path")
     ap.add_argument("--timeout-ms", type=int, default=2000)
     args = ap.parse_args()
 
+    if args.self_test:
+        report = run_sentinel_self_test_battery(args.timeout_ms)
+        print(json.dumps(report, indent=2))
+        return 0 if report["all_passed"] else 1
+    if not args.unopt or not args.opt:
+        ap.error("--unopt and --opt are required unless --self-test is passed")
     unopt = json.loads(args.unopt.read_text())
     opt = json.loads(args.opt.read_text())
 

@@ -200,11 +200,22 @@ impl<'a> LowerCtx<'a> {
                 Some(prev) => self.emit_alu("add", 64, prev, scaled),
             });
         }
-        Some(match acc {
+        let mut ea = match acc {
             None => Atom::int(disp as u64, 64),
             Some(prev) if disp == 0 => prev,
             Some(prev) => self.emit_alu("add", 64, prev, Atom::int(disp as u64, 64)),
-        })
+        };
+        let seg = insn.segment_prefix();
+        if matches!(seg, Register::FS | Register::GS) {
+            let base_val = self.fresh(Ty::Bits(64));
+            if seg == Register::FS {
+                self.effects.push(Effect::ReadFsBase { out: base_val });
+            } else {
+                self.effects.push(Effect::ReadGsBase { out: base_val });
+            }
+            ea = self.emit_alu("add", 64, Self::atom(base_val), ea);
+        }
+        Some(ea)
     }
 
     fn read_scalar_op(&mut self, insn: &Instruction, idx: u32, width: u8) -> Option<Atom> {
@@ -1282,6 +1293,99 @@ pub fn try_lower_iced(
                     };
                     if ctx.write_scalar_op(&insn, 0, res).is_some() {
                         return IcedLowerOutcome::Continue { next_pc };
+                    }
+                }
+            }
+        }
+        Mnemonic::Shld | Mnemonic::Shrd if insn.op_count() == 3 => {
+            if let Some(w) = LowerCtx::scalar_op_width(&insn, 0) {
+                if matches!(w, 32 | 64) {
+                    if let (Some(dst), Some(src)) = (
+                        ctx.read_scalar_op(&insn, 0, w),
+                        ctx.read_scalar_op(&insn, 1, w),
+                    ) {
+                        let mask = u64::from(w - 1);
+                        let cnt_raw = match insn.op_kind(2) {
+                            OpKind::Immediate8 => Some(Atom::int(u64::from(insn.immediate8()), w)),
+                            OpKind::Register => Some(ctx.read_gpr_by_name("rcx", w)),
+                            _ => None,
+                        };
+                        if let Some(cnt_r) = cnt_raw {
+                            let cnt = ctx.emit_alu("and", w, cnt_r, Atom::int(mask, w));
+                            let is_zero = ctx.emit_eq(w, cnt, Atom::int(0, w));
+                            let inv = ctx.emit_alu("sub", w, Atom::int(u64::from(w), w), cnt);
+                            let inv_m = ctx.emit_alu("and", w, inv, Atom::int(mask, w));
+                            let shifted = if mnem == Mnemonic::Shld {
+                                let l = ctx.emit_alu("shl", w, dst, cnt);
+                                let r = ctx.emit_alu("lshr", w, src, inv_m);
+                                ctx.emit_alu("or", w, l, r)
+                            } else {
+                                let r = ctx.emit_alu("lshr", w, dst, cnt);
+                                let l = ctx.emit_alu("shl", w, src, inv_m);
+                                ctx.emit_alu("or", w, r, l)
+                            };
+                            let res = ctx.emit_select(w, is_zero, dst, shifted);
+                            let old_zf = ctx.read_flag("ZF");
+                            let old_sf = ctx.read_flag("SF");
+                            let old_cf = ctx.read_flag("CF");
+                            let new_zf = ctx.emit_eq(w, res, Atom::int(0, w));
+                            let sign_bit =
+                                ctx.emit_alu("lshr", w, res, Atom::int(u64::from(w - 1), w));
+                            let sf_eq = ctx.emit_eq(w, sign_bit, Atom::int(0, w));
+                            let new_sf_v = ctx.fresh(Ty::Bool);
+                            ctx.effects.push(Effect::BoolNot {
+                                out: new_sf_v,
+                                src: sf_eq,
+                            });
+                            let new_sf = LowerCtx::atom(new_sf_v);
+                            let cf_shift = if mnem == Mnemonic::Shld {
+                                inv_m
+                            } else {
+                                let c1 = ctx.emit_alu("sub", w, cnt, Atom::int(1, w));
+                                ctx.emit_alu("and", w, c1, Atom::int(mask, w))
+                            };
+                            let cf_bit = ctx.emit_alu("lshr", w, dst, cf_shift);
+                            let cf_lsb = ctx.emit_alu("and", w, cf_bit, Atom::int(1, w));
+                            let cf_eq = ctx.emit_eq(w, cf_lsb, Atom::int(0, w));
+                            let new_cf_v = ctx.fresh(Ty::Bool);
+                            ctx.effects.push(Effect::BoolNot {
+                                out: new_cf_v,
+                                src: cf_eq,
+                            });
+                            let new_cf = LowerCtx::atom(new_cf_v);
+                            let zf_v = ctx.fresh(Ty::Bool);
+                            ctx.effects.push(Effect::Select {
+                                out: zf_v,
+                                cond: is_zero,
+                                yes: old_zf,
+                                no: new_zf,
+                            });
+                            let sf_v = ctx.fresh(Ty::Bool);
+                            ctx.effects.push(Effect::Select {
+                                out: sf_v,
+                                cond: is_zero,
+                                yes: old_sf,
+                                no: new_sf,
+                            });
+                            let cf_v = ctx.fresh(Ty::Bool);
+                            ctx.effects.push(Effect::Select {
+                                out: cf_v,
+                                cond: is_zero,
+                                yes: old_cf,
+                                no: new_cf,
+                            });
+                            let zf = LowerCtx::atom(zf_v);
+                            let sf = LowerCtx::atom(sf_v);
+                            let cf = LowerCtx::atom(cf_v);
+                            ctx.write_flag("ZF", Some(zf));
+                            ctx.write_flag("SF", Some(sf));
+                            ctx.write_flag("CF", Some(cf));
+                            ctx.write_flag("OF", None);
+                            ctx.write_flag("PF", None);
+                            if ctx.write_scalar_op(&insn, 0, res).is_some() {
+                                return IcedLowerOutcome::Continue { next_pc };
+                            }
+                        }
                     }
                 }
             }
@@ -2404,13 +2508,55 @@ pub fn try_lower_iced(
                 }
             }
         }
-        Mnemonic::Vpbroadcastd | Mnemonic::Vpbroadcastq => {
-            if let Some(src) = ctx.read_vec_op(&insn, 1, 128) {
-                let kind = if mnem == Mnemonic::Vpbroadcastd {
-                    "broadcast_32"
-                } else {
-                    "broadcast_64"
-                };
+        Mnemonic::Pmovmskb | Mnemonic::Vpmovmskb => {
+            if let Some(w) = LowerCtx::scalar_op_width(&insn, 0) {
+                let is_256 =
+                    insn.op_kind(1) == OpKind::Register && insn.op_register(1).size() == 32;
+                let vw = if is_256 { 256 } else { 128 };
+                if let Some(src) = ctx.read_vec_op(&insn, 1, vw) {
+                    let out = ctx.fresh(Ty::Bits(w));
+                    if is_256 {
+                        ctx.effects.push(Effect::VPmovmskb256 { out, src });
+                    } else {
+                        ctx.effects.push(Effect::VPmovmskb { out, src });
+                    }
+                    if ctx.write_scalar_op(&insn, 0, LowerCtx::atom(out)).is_some() {
+                        return IcedLowerOutcome::Continue { next_pc };
+                    }
+                }
+            }
+        }
+        Mnemonic::Vpbroadcastb
+        | Mnemonic::Vpbroadcastw
+        | Mnemonic::Vpbroadcastd
+        | Mnemonic::Vpbroadcastq => {
+            let (kind, elem_bits): (&str, u8) = match mnem {
+                Mnemonic::Vpbroadcastb => ("broadcast_8", 8),
+                Mnemonic::Vpbroadcastw => ("broadcast_16", 16),
+                Mnemonic::Vpbroadcastd => ("broadcast_32", 32),
+                _ => ("broadcast_64", 64),
+            };
+            let src_opt = if insn.op_kind(1) == OpKind::Memory {
+                ctx.read_scalar_op(&insn, 1, elem_bits).map(|val| {
+                    let v64 = if elem_bits < 64 {
+                        let z = ctx.fresh(Ty::Bits(64));
+                        ctx.effects.push(Effect::Cast {
+                            out: z,
+                            src: val,
+                            kind: "zext".into(),
+                        });
+                        LowerCtx::atom(z)
+                    } else {
+                        val
+                    };
+                    let v = ctx.vfresh();
+                    ctx.effects.push(Effect::VMovD { out: v, src: v64 });
+                    v
+                })
+            } else {
+                ctx.read_vec_op(&insn, 1, 128)
+            };
+            if let Some(src) = src_opt {
                 let out = ctx.vfresh();
                 ctx.effects.push(Effect::VShuffle {
                     out,
@@ -2505,8 +2651,10 @@ pub fn try_lower_iced(
                 _ => {}
             }
         }
-        Mnemonic::Movd | Mnemonic::Movq if insn.op_count() == 2 => {
-            let is_q = mnem == Mnemonic::Movq;
+        Mnemonic::Movd | Mnemonic::Movq | Mnemonic::Vmovd | Mnemonic::Vmovq
+            if insn.op_count() == 2 =>
+        {
+            let is_q = matches!(mnem, Mnemonic::Movq | Mnemonic::Vmovq);
             let w: u8 = if is_q { 64 } else { 32 };
             let op0_vec =
                 insn.op_kind(0) == OpKind::Register && vec_reg_info(insn.op_register(0)).is_some();
@@ -2565,7 +2713,7 @@ pub fn try_lower_iced(
                 if let Some(iv) = ctx.read_scalar_op(&insn, 1, w) {
                     let out = ctx.vfresh();
                     ctx.effects.push(Effect::VMovD { out, src: iv });
-                    if ctx.write_vec_op(&insn, 0, out, 128, false).is_some() {
+                    if ctx.write_vec_op(&insn, 0, out, 128, is_vex).is_some() {
                         return IcedLowerOutcome::Continue { next_pc };
                     }
                 }

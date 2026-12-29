@@ -128,6 +128,7 @@ pub enum Op {
     Lea {
         dst: Reg64,
         mem: MemAddr,
+        width: u8,
     },
     AluRegReg {
         alu: &'static str,
@@ -629,6 +630,19 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
                 op: Op::JmpRel(rel),
             })
         }
+        0x67 if pos < bytes.len() && (bytes[pos] == 0xE8 || bytes[pos] == 0xE9) => {
+            let op2 = bytes[pos];
+            let rel = read_i32(bytes, pos + 1)? as i64;
+            Some(DecodedInsn {
+                pc,
+                len: pos + 5,
+                op: if op2 == 0xE8 {
+                    Op::CallRel(rel)
+                } else {
+                    Op::JmpRel(rel)
+                },
+            })
+        }
         0xE8 => {
             let rel = read_i32(bytes, pos)? as i64;
             Some(DecodedInsn {
@@ -747,7 +761,7 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
                     return Some(DecodedInsn {
                         pc,
                         len: pos,
-                        op: Op::Lea { dst, mem },
+                        op: Op::Lea { dst, mem, width },
                     });
                 }
             }

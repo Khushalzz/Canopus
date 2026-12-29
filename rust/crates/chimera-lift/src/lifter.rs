@@ -552,9 +552,20 @@ fn lift_x86_64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, Lift
                     bb.effects.push(Effect::Store { addr, src: val });
                     pc = next_pc;
                 }
-                Op::Lea { dst, mem } => {
+                Op::Lea { dst, mem, width } => {
                     let addr = bb.emit_addr(mem, next_pc);
-                    bb.write_reg(dst, addr, 64);
+                    let val = if width < 64 {
+                        let t = bb.fresh(Ty::Bits(width));
+                        bb.effects.push(Effect::Cast {
+                            out: t,
+                            src: addr,
+                            kind: "trunc".into(),
+                        });
+                        BlockBuilder::atom(t)
+                    } else {
+                        addr
+                    };
+                    bb.write_reg(dst, val, width);
                     pc = next_pc;
                 }
                 Op::AluRegReg {
@@ -593,15 +604,13 @@ fn lift_x86_64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, Lift
                     width,
                 } => {
                     let l = bb.read_reg(dst, width);
-                    let out = bb.fresh(Ty::Bits(width));
-                    bb.effects.push(Effect::Alu {
-                        out,
-                        alu: alu.to_string(),
-                        lhs: l,
-                        rhs: Atom::int(imm as u64, width),
-                        flags: vec![],
-                    });
-                    bb.write_reg(dst, BlockBuilder::atom(out), width);
+                    let count = (imm as u64) & if width == 64 { 63 } else { 31 };
+                    let res = if count != 0 {
+                        bb.emit_alu_with_flags(alu, l, Atom::int(count, width), width)
+                    } else {
+                        l
+                    };
+                    bb.write_reg(dst, res, width);
                     pc = next_pc;
                 }
                 Op::CmpRegReg { lhs, rhs, width } => {

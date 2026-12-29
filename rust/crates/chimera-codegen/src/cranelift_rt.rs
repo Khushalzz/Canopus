@@ -253,6 +253,40 @@ static uint64_t          g_chimera_arena_used = 0;
 static ChimeraHostRegion g_chimera_host_regions[CHIMERA_HOST_REGIONS_MAX];
 static uint32_t          g_chimera_host_region_count = 0;
 
+static int chimera_is_range_mapped(ChimeraVm *vm, uint64_t addr, uint64_t len) {
+    if (len == 0) return 1;
+    if (addr + len < addr) return 0;
+    uint64_t end = (addr + len + 4095ULL) & ~4095ULL;
+    for (uint64_t pg = addr & ~4095ULL; pg < end; pg += 4096ULL) {
+        int ok = 0;
+#if CHIMERA_HAS_STACK
+        if (pg >= (CHIMERA_STACK_BASE & ~4095ULL) && pg + 4096ULL <= ((CHIMERA_STACK_BASE + CHIMERA_STACK_SIZE + 4095ULL) & ~4095ULL)) ok = 1;
+#endif
+        for (int i = 0; !ok && i < CHIMERA_SEG_COUNT; i++) {
+            uint64_t lo = chimera_segs[i].vaddr & ~4095ULL;
+            uint64_t hi = (chimera_segs[i].vaddr + chimera_segs[i].memsz + 4095ULL) & ~4095ULL;
+            if (pg >= lo && pg + 4096ULL <= hi) ok = 1;
+        }
+        if (!ok) {
+            uint8_t *arena = __atomic_load_n(&g_chimera_arena_mem, __ATOMIC_ACQUIRE);
+            uint64_t used  = __atomic_load_n(&g_chimera_arena_used, __ATOMIC_ACQUIRE);
+            if (!arena && vm && vm->arena_mem) { arena = vm->arena_mem; used = vm->arena_used; }
+            if (arena && pg >= CHIMERA_ARENA_BASE && pg + 4096ULL <= ((CHIMERA_ARENA_BASE + used + 4095ULL) & ~4095ULL)) ok = 1;
+        }
+        if (!ok) {
+            uint32_t hr_count = __atomic_load_n(&g_chimera_host_region_count, __ATOMIC_ACQUIRE);
+            for (uint32_t i = 0; i < hr_count; i++) {
+                if (!__atomic_load_n(&g_chimera_host_regions[i].active, __ATOMIC_ACQUIRE)) continue;
+                uint64_t lo = g_chimera_host_regions[i].base & ~4095ULL;
+                uint64_t hi = (g_chimera_host_regions[i].base + g_chimera_host_regions[i].len + 4095ULL) & ~4095ULL;
+                if (pg >= lo && pg + 4096ULL <= hi) { ok = 1; break; }
+            }
+        }
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
 static uint8_t *chimera_map_checked(ChimeraVm *vm, uint64_t addr, uint64_t len, int write, uint64_t pc) {
     if (len == 0 || addr + len < addr) chimera_rt_fault(125, pc, "address overflow");
 #if CHIMERA_HAS_STACK
@@ -983,6 +1017,10 @@ void chimera_rt_vshuffle(uint8_t *dst, const uint8_t *lhs, const uint8_t *rhs, u
                 dst[l128 + i] = (ctrl & 0x80U) ? 0 : lhs[l128 + (ctrl & 0x0fU)];
             }
         }
+    } else if (kind == 62) { /* broadcast_8 */
+        memset(dst, lhs[0], nbytes);
+    } else if (kind == 63) { /* broadcast_16 */
+        for (uint32_t off = 0; off < nbytes; off += 2) memcpy(dst + off, lhs, 2);
     } else if (kind == 2) { /* broadcast_32 */
         for (uint32_t off = 0; off < nbytes; off += 4) memcpy(dst + off, lhs, 4);
     } else if (kind == 3) { /* broadcast_64 */
@@ -1411,9 +1449,10 @@ uint64_t chimera_rt_vscalar(const uint8_t *src, int32_t kind, int32_t imm) {
         case 0: { /* VPextrW */
             uint16_t v = 0; memcpy(&v, src + ((imm & 7) * 2), 2); return (uint64_t)v;
         }
-        case 1: { /* VPmovmskb */
+        case 1: { /* VPmovmskb (16 or 32 bytes) */
             uint64_t m = 0;
-            for (int i = 0; i < 16; i++) if (src[i] & 0x80) m |= (1ULL << i);
+            int n = (imm == 32) ? 32 : 16;
+            for (int i = 0; i < n; i++) if (src[i] & 0x80) m |= (1ULL << i);
             return m;
         }
         case 2: { /* VF32ToInt (imm: bit0=trunc, bit1=64bit) */
@@ -1933,12 +1972,12 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
                 case 9: return chimera_rt_syscall(vm, 3, a1, a2, a3, a4, a5, a6, 0, pc); /* mmap */
                 case 10: { /* mprotect */
                     if ((a1 & 4095ULL) != 0) return -22;
-                    if (a2 > 0) (void)chimera_map_checked(vm, a1, a2, 0, pc);
+                    if (a2 > 0 && !chimera_is_range_mapped(vm, a1, a2)) return -12;
                     return 0;
                 }
                 case 11: { /* munmap */
                     if ((a1 & 4095ULL) != 0 || a2 == 0) return -22;
-                    (void)chimera_map_checked(vm, a1, a2, 0, pc);
+                    if (!chimera_is_range_mapped(vm, a1, a2)) return -12;
                     return 0;
                 }
                 case 12: return chimera_rt_syscall(vm, 19, a1, 0, 0, 0, 0, 0, 0, pc); /* brk */
@@ -2033,12 +2072,12 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
                 case 222: return chimera_rt_syscall(vm, 3, a1, a2, a3, a4, a5, a6, 0, pc); /* mmap */
                 case 215: { /* munmap */
                     if ((a1 & 4095ULL) != 0 || a2 == 0) return -22;
-                    (void)chimera_map_checked(vm, a1, a2, 0, pc);
+                    if (!chimera_is_range_mapped(vm, a1, a2)) return -12;
                     return 0;
                 }
                 case 226: { /* mprotect */
                     if ((a1 & 4095ULL) != 0) return -22;
-                    if (a2 > 0) (void)chimera_map_checked(vm, a1, a2, 0, pc);
+                    if (a2 > 0 && !chimera_is_range_mapped(vm, a1, a2)) return -12;
                     return 0;
                 }
                 case 214: return chimera_rt_syscall(vm, 19, a1, 0, 0, 0, 0, 0, 0, pc); /* brk */

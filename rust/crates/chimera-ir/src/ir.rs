@@ -510,6 +510,14 @@ pub enum Effect {
         /// Source vector.
         src: VValue,
     },
+    /// Extract MSB of each of 32 bytes into a 32-bit scalar mask (`vpmovmskb ymm`).
+    #[serde(rename = "v_pmovmskb256")]
+    VPmovmskb256 {
+        /// Scalar result value (32-bit or 64-bit, zero-extended).
+        out: Value,
+        /// Source 256-bit vector.
+        src: VValue,
+    },
     /// Scalar f64 predicate comparison mask (`cmpsd` / `cmpeqsd` / `cmpltsd` / `cmpneqsd`).
     #[serde(rename = "v_f64_cmp_mask")]
     VF64CmpMask {
@@ -739,6 +747,16 @@ pub enum Effect {
     },
     /// Windows x86-64 GS-relative (TEB/PEB) load.
     GsLoad { out: Value, disp: i64 },
+    /// Read current FS segment base (Linux x86-64 TLS base).
+    ReadFsBase {
+        /// 64-bit base address result.
+        out: Value,
+    },
+    /// Read current GS segment base (Win64 TEB / x86-64 GS base).
+    ReadGsBase {
+        /// 64-bit base address result.
+        out: Value,
+    },
     /// Windows x86-64 GS-relative (TEB/PEB) store.
     GsStore { disp: i64, src: Atom },
     /// Memory ordering fence (`acquire`, `release`, `acq_rel`, `seq_cst`).

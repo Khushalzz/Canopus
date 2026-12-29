@@ -1619,6 +1619,17 @@ where
                     let pcv = b.ins().iconst(types::I64, pc as i64);
                     b.ins().call(fn_store, &[vm_ptr, a, sz, v, pcv]);
                 }
+                Effect::ReadFsBase { out } | Effect::ReadGsBase { out } => {
+                    let base_off = if matches!(eff, Effect::ReadFsBase { .. }) {
+                        VM_FS_BASE_OFF
+                    } else {
+                        VM_GS_BASE_OFF
+                    };
+                    let base = b
+                        .ins()
+                        .load(types::I64, MemFlags::trusted(), vm_ptr, base_off);
+                    temps.insert(out.id, base);
+                }
                 Effect::FsLoad { out, disp } | Effect::GsLoad { out, disp } => {
                     let base_off = if matches!(eff, Effect::FsLoad { .. }) {
                         VM_FS_BASE_OFF
@@ -2190,6 +2201,8 @@ where
                         "aesdeclast" => 59,
                         "aesimc" => 60,
                         "aeskeygenassist" => 61,
+                        "broadcast_8" => 62,
+                        "broadcast_16" => 63,
                         _ => return Err(format!("unsupported v_shuffle {kind}")),
                     };
                     let k_v = b.ins().iconst(types::I32, kc);
@@ -2503,7 +2516,14 @@ where
                 Effect::VPmovmskb { out, src } => {
                     let sp = get_vslot_addr(b, &vtemps, src.id)?;
                     let kc = b.ins().iconst(types::I32, 1);
-                    let ic = b.ins().iconst(types::I32, 0);
+                    let ic = b.ins().iconst(types::I32, 16);
+                    let call = b.ins().call(fn_vscalar, &[sp, kc, ic]);
+                    temps.insert(out.id, b.inst_results(call)[0]);
+                }
+                Effect::VPmovmskb256 { out, src } => {
+                    let sp = get_vslot_addr(b, &vtemps, src.id)?;
+                    let kc = b.ins().iconst(types::I32, 1);
+                    let ic = b.ins().iconst(types::I32, 32);
                     let call = b.ins().call(fn_vscalar, &[sp, kc, ic]);
                     temps.insert(out.id, b.inst_results(call)[0]);
                 }

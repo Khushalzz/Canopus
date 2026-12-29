@@ -1,3 +1,4 @@
+#![allow(clippy::useless_vec)]
 //! End-to-end native Cranelift AOT backend verification:
 //! x86-64 machine code -> `chimera-lift` -> `chimera-opt` -> `compile_aarch64_object`
 //! -> `link_aarch64_binary` -> native ELF64 AArch64 -> executed under `qemu-aarch64`
@@ -143,8 +144,11 @@ fn cranelift_e2e_loop_and_call_matches_interpreter() {
         0x75, 0xf9, // jnz -7
         0xc3, // ret
     ];
-    let lifted = lift_image(&synthetic_image(code, vec![0; 64]), &LiftConfig::default())
-        .expect("lift loop+call");
+    let lifted = lift_image(
+        &synthetic_image(code.to_vec(), vec![0; 64]),
+        &LiftConfig::default(),
+    )
+    .expect("lift loop+call");
     let oracle = evaluate(&lifted.program, &EvalOptions::default()).expect("interp oracle");
     assert_eq!(oracle.status, 55);
 
@@ -191,8 +195,11 @@ fn cranelift_e2e_bmi_adc_cpuid_xgetbv_matches_interpreter() {
         0x44, 0x01, 0xc0, // add eax, r8d
         0xc3, // ret
     ];
-    let lifted = lift_image(&synthetic_image(code, vec![0; 64]), &LiftConfig::default())
-        .expect("lift bmi+cpuid");
+    let lifted = lift_image(
+        &synthetic_image(code.to_vec(), vec![0; 64]),
+        &LiftConfig::default(),
+    )
+    .expect("lift bmi+cpuid");
     let oracle = evaluate(&lifted.program, &EvalOptions::default()).expect("interp oracle");
     assert_eq!(oracle.status, 20);
 
@@ -334,8 +341,11 @@ fn cranelift_e2e_linux_syscall_write_and_exit() {
 #[test]
 fn cranelift_android_pic_object_emits_valid_aarch64_elf() {
     let code = vec![0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3]; // mov eax, 42; ret
-    let lifted = lift_image(&synthetic_image(code, vec![0; 64]), &LiftConfig::default())
-        .expect("lift simple");
+    let lifted = lift_image(
+        &synthetic_image(code.to_vec(), vec![0; 64]),
+        &LiftConfig::default(),
+    )
+    .expect("lift simple");
     let cfg = CraneliftConfig {
         android: true,
         opt_level: "speed",
@@ -399,8 +409,11 @@ fn cranelift_e2e_scalar_f32_imul_idiv_rep_stos_matches_interpreter() {
     let disp = (0x402008i64 - next_rip as i64) as i32;
     code[disp_pos..disp_pos + 4].copy_from_slice(&disp.to_le_bytes());
 
-    let lifted = lift_image(&synthetic_image(code, vec![0; 64]), &LiftConfig::default())
-        .expect("lift star-like scalar f32/int/rep stosq");
+    let lifted = lift_image(
+        &synthetic_image(code.to_vec(), vec![0; 64]),
+        &LiftConfig::default(),
+    )
+    .expect("lift star-like scalar f32/int/rep stosq");
     let oracle = evaluate(&lifted.program, &EvalOptions::default()).expect("interp oracle");
     assert_eq!(oracle.status, 30);
 
@@ -720,4 +733,58 @@ fn cranelift_scalability_10k_blocks_modular_aot() {
         artifact.object_bytes.len(),
         elapsed
     );
+}
+
+#[test]
+fn cranelift_e2e_gen4_p6_shift_lea32_avx2_shld_matches_interpreter() {
+    // Verifies Gen4 P6 fixes against the reference interpreter on native AArch64:
+    // 1. ShiftRegImm ZF update: mov eax, 1; shr eax, 1 -> ZF=1
+    // 2. 32-bit LEA zero-extension: mov rax, -1; lea eax, [rax + 1] -> rax == 0 (not 0xffffffff_00000000)
+    // 3. Vmovd + Vpbroadcastb + Vpmovmskb (256-bit): 0x80 broadcast -> 0xffffffff -> popcnt == 32
+    // 4. Shld: mov eax, 1; mov ebx, 0x80000000; shld eax, ebx, 1 -> eax == 3
+    // 5. addr32 call (0x67 e8) -> helper adds 7 -> total 32 + 3 + 7 = 42
+    #[rustfmt::skip]
+    let code: &[u8] = &[
+        // 1. ShiftRegImm ZF check: eax = 1; shr eax, 1; jz +2; mov edi, 99; ret
+        0xb8, 0x01, 0x00, 0x00, 0x00,             // mov eax, 1
+        0xc1, 0xe8, 0x01,                         // shr eax, 1 (ZF=1)
+        0x74, 0x06,                               // je +6
+        0xbf, 0x63, 0x00, 0x00, 0x00,             // mov edi, 99
+        0xc3,                                     // ret
+        // 2. 32-bit LEA zero-extension: mov rax, -1; lea eax, [rax+1]; test rax, rax; jz +6
+        0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, // mov rax, -1
+        0x8d, 0x40, 0x01,                         // lea eax, [rax + 1] (must zero upper 32 bits!)
+        0x48, 0x85, 0xc0,                         // test rax, rax
+        0x74, 0x06,                               // je +6
+        0xbf, 0x62, 0x00, 0x00, 0x00,             // mov edi, 98
+        0xc3,                                     // ret
+        // 3. Vmovd + Vpbroadcastb + Vpmovmskb (256-bit) -> popcnt == 32
+        0xbe, 0x80, 0x00, 0x00, 0x00,             // mov esi, 0x80
+        0xc5, 0xf9, 0x6e, 0xfe,                   // vmovd xmm7, esi
+        0xc4, 0xe2, 0x7d, 0x78, 0xff,             // vpbroadcastb ymm7, xmm7
+        0xc5, 0xfd, 0xd7, 0xc7,                   // vpmovmskb eax, ymm7 (0xffffffff)
+        0xf3, 0x0f, 0xb8, 0xf8,                   // popcnt edi, eax (32)
+        // 4. Shld: eax = 1, ebx = 0x80000000, shld eax, ebx, 1 -> eax = 3
+        0xb8, 0x01, 0x00, 0x00, 0x00,             // mov eax, 1
+        0xbb, 0x00, 0x00, 0x00, 0x80,             // mov ebx, 0x80000000
+        0x0f, 0xa4, 0xd8, 0x01,                   // shld eax, ebx, 1 (3)
+        0x01, 0xc7,                               // add edi, eax (35)
+        // 5. addr32 call +3 -> adds 7 -> eax = 42, then ret
+        0x67, 0xe8, 0x03, 0x00, 0x00, 0x00,       // addr32 call +3 (skips mov eax, edi; ret)
+        0x89, 0xf8,                               // mov eax, edi
+        0xc3,                                     // ret
+        // helper: add edi, 7; ret
+        0x83, 0xc7, 0x07,                         // add edi, 7
+        0xc3,                                     // ret
+    ];
+
+    let lifted = lift_image(
+        &synthetic_image(code.to_vec(), vec![0; 64]),
+        &LiftConfig::default(),
+    )
+    .expect("lift gen4 p6 test");
+    let oracle = evaluate(&lifted.program, &EvalOptions::default()).expect("interp oracle");
+    assert_eq!(oracle.status, 42);
+    let (native_status, _) = compile_link_and_run_aarch64("gen4_p6_fixes", &lifted.program);
+    assert_eq!(native_status, i32::from(oracle.status));
 }

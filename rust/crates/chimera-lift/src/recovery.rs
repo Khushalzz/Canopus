@@ -328,6 +328,38 @@ pub fn discover_cfg_seeds(
                             break 'lea;
                         }
                     }
+                } else if seg.vaddr >= 0x10_0000 {
+                    // Non-PIE static x86-64 code pointers loaded via `mov r64, imm32`
+                    // (48/49 c7 c0..c7 imm32) or `mov r32, imm32` (b8..bf imm32)
+                    let cand = if (b0 == 0x48 || b0 == 0x49)
+                        && data[i + 1] == 0xc7
+                        && (data[i + 2] & 0xf8) == 0xc0
+                    {
+                        Some(u32::from_le_bytes([
+                            data[i + 3],
+                            data[i + 4],
+                            data[i + 5],
+                            data[i + 6],
+                        ]) as u64)
+                    } else if (0xb8..=0xbf).contains(&b0) {
+                        Some(u32::from_le_bytes([
+                            data[i + 1],
+                            data[i + 2],
+                            data[i + 3],
+                            data[i + 4],
+                        ]) as u64)
+                    } else {
+                        None
+                    };
+                    if let Some(target) = cand {
+                        if image.is_executable(target) {
+                            record(SeedSource::RodataPointer, target);
+                            lea_count += 1;
+                            if lea_count >= max_rodata_targets {
+                                break 'lea;
+                            }
+                        }
+                    }
                 }
             }
         }

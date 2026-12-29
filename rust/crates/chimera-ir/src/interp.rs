@@ -711,6 +711,9 @@ pub fn alu_flags(
                     ((signed >> n) as u64) & m
                 }
             };
+            flags.insert("zero", r == 0);
+            flags.insert("sign", r & sign_bit != 0);
+            flags.insert("parity", parity(r));
             Ok((r, flags))
         }
         "add" | "sub" | "and" | "or" | "xor" => {
@@ -1188,6 +1191,17 @@ fn apply_effect(
         }
         Effect::VPmovmskb { out, src } => {
             let a = vatom(src, frame)?;
+            let mut bits = 0u64;
+            for (i, byte) in a.iter().take(16).enumerate() {
+                if (byte & 0x80) != 0 {
+                    bits |= 1u64 << i;
+                }
+            }
+            let width = bits_of(out.ty)?;
+            frame.temps.insert(out.id, bits & mask(width));
+        }
+        Effect::VPmovmskb256 { out, src } => {
+            let a = vatom256(src, frame)?;
             let mut bits = 0u64;
             for (i, byte) in a.iter().enumerate() {
                 if (byte & 0x80) != 0 {
@@ -1797,6 +1811,12 @@ fn apply_effect(
             let value = state.memory.read_le(addr, (width / 8) as usize, pc)?;
             frame.temps.insert(out.id, value);
         }
+        Effect::ReadFsBase { out } => {
+            frame.temps.insert(out.id, state.fs_base);
+        }
+        Effect::ReadGsBase { out } => {
+            frame.temps.insert(out.id, state.gs_base);
+        }
         Effect::GsStore { disp, src } => {
             let width = bits_of(src.ty())?;
             let addr = (state.gs_base as i64).wrapping_add(*disp) as u64;
@@ -2278,6 +2298,14 @@ fn apply_effect(
                                 l[lane128 + ((ctrl & 0x0f) as usize)]
                             };
                         }
+                    }
+                }
+                "broadcast_8" => {
+                    res[..nbytes].fill(l[0]);
+                }
+                "broadcast_16" => {
+                    for off in (0..nbytes).step_by(2) {
+                        res[off..off + 2].copy_from_slice(&l[0..2]);
                     }
                 }
                 "broadcast_32" => {

@@ -1110,6 +1110,9 @@ ins v2.d[0], x0"
             | Effect::BitDeposit { .. }
             | Effect::AluCarry { .. }
             | Effect::GsLoad { .. }
+            | Effect::ReadFsBase { .. }
+            | Effect::ReadGsBase { .. }
+            | Effect::VPmovmskb256 { .. }
             | Effect::GsStore { .. }
             | Effect::Fence { .. }
             | Effect::AtomicRmw { .. }

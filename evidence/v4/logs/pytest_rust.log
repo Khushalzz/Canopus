@@ -16,4 +16,4 @@
     from _pytest.python import CallSpec2
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-539 passed, 4 skipped, 1 warning, 428 subtests passed in 5.22s
+539 passed, 4 skipped, 1 warning, 428 subtests passed in 5.43s

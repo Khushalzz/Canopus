@@ -1,7 +1,14 @@
+   Compiling chimera-abi v0.2.0 (/working_dir/c_ec311ed6c35c2d0d/Canopus/rust/crates/chimera-abi)
+   Compiling chimera-ir v2.5.0 (/working_dir/c_ec311ed6c35c2d0d/Canopus/rust/crates/chimera-ir)
+   Compiling chimera-shader v2.5.0 (/working_dir/c_ec311ed6c35c2d0d/Canopus/rust/crates/chimera-shader)
+   Compiling chimera-rt v2.5.0 (/working_dir/c_ec311ed6c35c2d0d/Canopus/rust/crates/chimera-rt)
+   Compiling chimera-android v2.5.0 (/working_dir/c_ec311ed6c35c2d0d/Canopus/rust/crates/chimera-android)
+   Compiling chimera-gpu v2.5.0 (/working_dir/c_ec311ed6c35c2d0d/Canopus/rust/crates/chimera-gpu)
+   Compiling chimera-opt v2.5.0 (/working_dir/c_ec311ed6c35c2d0d/Canopus/rust/crates/chimera-opt)
    Compiling chimera-codegen v0.2.0 (/working_dir/c_ec311ed6c35c2d0d/Canopus/rust/crates/chimera-codegen)
    Compiling chimera-lift v2.5.0 (/working_dir/c_ec311ed6c35c2d0d/Canopus/rust/crates/chimera-lift)
    Compiling chimera-cli v2.5.0 (/working_dir/c_ec311ed6c35c2d0d/Canopus/rust/crates/chimera-cli)
-    Finished `test` profile [unoptimized] target(s) in 11.27s
+    Finished `test` profile [unoptimized] target(s) in 20.90s
      Running unittests src/lib.rs (rust/target/debug/deps/chimera_abi-158b6fa19512515c)
 
 running 10 tests
@@ -9,8 +16,8 @@ test concurrency::tests::barrier_policy_respects_single_vs_multi_threaded ... ok
 test concurrency::tests::seh_table_resolves_rva_ranges ... ok
 test media::tests::null_surface_bridge_validates_dimensions_and_tracks_presents ... ok
 test thunk::tests::resolves_case_insensitive_dll_and_fails_closed_on_unknown ... ok
-test win32_meta::tests::covers_all_default_thunk_registry_entries ... ok
 test win32_meta::tests::resolves_kernel32_crt_media_and_api_ms_forwarders ... ok
+test win32_meta::tests::covers_all_default_thunk_registry_entries ... ok
 test win_env::tests::linux_tls_block_populates_self_and_canary ... ok
 test win_env::tests::maps_c_drive_and_blocks_escapes ... ok
 test win_env::tests::registry_is_case_insensitive ... ok
@@ -50,11 +57,11 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 6 tests
 test dos_reports_page_count_and_entry_registers ... ok
-test malformed_format_specific_headers_are_rejected ... ok
 test identifies_supported_formats_and_architectures ... ok
-test malformed_metadata_and_limits_have_structured_errors ... ok
+test malformed_format_specific_headers_are_rejected ... ok
 test pe_import_scan_limit_preserves_base_metadata ... ok
 test truncated_headers_are_rejected ... ok
+test malformed_metadata_and_limits_have_structured_errors ... ok
 
 test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
@@ -82,20 +89,20 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
      Running unittests src/lib.rs (rust/target/debug/deps/chimera_codegen-f31be0c2067c8284)
 
 running 12 tests
-test legacy_asm::tests::emits_checked_allow_dir_table_and_rejects_traversal_dirs ... ok
 test legacy_asm::tests::emits_dynamic_call_and_ret_shadow_stack ... ok
+test legacy_asm::tests::emits_checked_allow_dir_table_and_rejects_traversal_dirs ... ok
 test legacy_asm::tests::emits_native_entry_and_android_crt_entry ... ok
 test legacy_asm::tests::f80_effect_is_rejected_until_helpers_are_lowered ... ok
 test legacy_asm::tests::lowers_scalar_ieee754_f64_ops_and_cmp_flags ... ok
 test legacy_asm::tests::process_entry_models_zero_filled_stack_without_padding_traps ... ok
 test legacy_asm::tests::reject_malformed_dividend_before_codegen ... ok
 test legacy_asm::tests::rejects_missing_targets_duplicate_blocks_and_overlap ... ok
-test legacy_asm::tests::vector_memory_width_matches_mapping ... ok
 test legacy_asm::tests::unimplemented_trap_prints_its_message_and_exits_124 ... ok
+test legacy_asm::tests::vector_memory_width_matches_mapping ... ok
 test region::tests::tarjan_keeps_loop_scc_intact ... ok
 test region::tests::tarjan_and_partition_handles_100k_blocks_without_stack_overflow ... ok
 
-test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s
 
      Running unittests src/main.rs (rust/target/debug/deps/chimera_native-47b73873cf2a837d)
 
@@ -115,7 +122,7 @@ test cranelift_e2e_multi_region_modular_execution_matches_interpreter ... ok
 test cranelift_e2e_scalar_f32_imul_idiv_rep_stos_matches_interpreter ... ok
 test cranelift_scalability_10k_blocks_modular_aot ... ok
 
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.15s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.28s
 
      Running unittests src/lib.rs (rust/target/debug/deps/chimera_core-e231992fdeafdf18)
 
@@ -168,8 +175,8 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
      Running tests/expanded_ir.rs (rust/target/debug/deps/expanded_ir-ef80115f5140c90b)
 
 running 3 tests
-test avx2_256bit_vector_ops_fma_and_vzeroupper ... ok
 test atomics_cmpxchg128_cpuid_xgetbv_and_mxcsr ... ok
+test avx2_256bit_vector_ops_fma_and_vzeroupper ... ok
 test bit_ops_bmi2_and_carry_alu_roundtrip_and_eval ... ok
 
 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
@@ -177,8 +184,8 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
      Running tests/f80_and_traps.rs (rust/target/debug/deps/f80_and_traps-99906e4b1bf9c4c8)
 
 running 2 tests
-test unimplemented_trap_exits_124_distinct_from_guest_hlt_125 ... ok
 test interpreter_evaluates_canonical_f80_comparison_and_json_roundtrips ... ok
+test unimplemented_trap_exits_124_distinct_from_guest_hlt_125 ... ok
 
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
@@ -190,9 +197,9 @@ test f80_arithmetic_fails_closed_until_rounding_and_exceptions_are_wired ... ok
 test f80_effect_trap_and_permitted_dirs_round_trip ... ok
 test interpreter_reports_output_budget_fault ... ok
 test interpreter_runs_alu_branch_syscall_exit ... ok
+test json_round_trip_preserves_program ... ok
 test scalar_ieee754_f64_arithmetic_cmp_and_overflow_semantics ... ok
 test undefined_flag_read_faults ... ok
-test json_round_trip_preserves_program ... ok
 test unimplemented_trap_exits_124_and_guest_hlt_exits_125 ... ok
 
 test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
@@ -208,9 +215,9 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
      Running tests/dyn_elf_test.rs (rust/target/debug/deps/dyn_elf_test-0e835c025498281f)
 
 running 4 tests
-test parses_and_resolves_star_dynamic_elf ... ok
 test plt_thunk_recognizer_handles_standard_bnd_and_endbr64 ... ok
 test rejects_invalid_and_non_dynamic_elf ... ok
+test parses_and_resolves_star_dynamic_elf ... ok
 test resolves_synthetic_guest_shared_library_and_fails_closed_when_missing ... ok
 
 test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
@@ -220,8 +227,8 @@ test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 running 4 tests
 test lifts_and_executes_avx2_256bit_vpaddd_and_vzeroupper ... ok
 test lifts_and_executes_bmi_popcnt_tzcnt_pdep_pext_and_carry ... ok
-test ghidra_rule_table_loads_language_neutral_rules ... ok
 test lifts_and_executes_cpuid_and_xgetbv_i5_10400_profile ... ok
+test ghidra_rule_table_loads_language_neutral_rules ... ok
 
 test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
 
@@ -234,9 +241,9 @@ test lifts_executes_and_emits_arm64_for_loop_and_call ... ok
 test lifts_scalar_sse2_f64_pipeline_end_to_end ... ok
 test loads_real_windows_pe32_plus_fixture_when_present ... ok
 test unimplemented_opcode_traps_with_124_when_enabled ... ok
-test x87_instruction_is_rejected_until_real_stack_semantics_are_implemented ... ok
+test x87_instruction_lifts_with_architectural_stack_semantics ... ok
 
-test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
 
      Running tests/pe_loader_test.rs (rust/target/debug/deps/pe_loader_test-f15bb5fed8c4e6ef)
 
@@ -276,7 +283,7 @@ test sandboxed_virtual_drive_c_file_io_and_traversal_block ... ok
 test virtual_heap_enforces_16kb_alignment_protection_and_double_free ... ok
 test multithreaded_critical_section_interlocked_and_seh_dispatch ... ok
 
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 
      Running unittests src/lib.rs (rust/target/debug/deps/chimera_shader-cee969b03bb5c122)
 

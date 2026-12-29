@@ -572,7 +572,7 @@ pub fn try_lower_iced(
                     }
                 } else {
                     let out = ctx.fresh(Ty::Bits(64));
-                    emit_x87(ctx, "fnstsw_ax", None, 0, 0, Some(out.clone()));
+                    emit_x87(ctx, "fnstsw_ax", None, 0, 0, Some(out));
                     ctx.write_gpr(Register::AX, LowerCtx::atom(out)).is_some()
                 }
             }
@@ -870,7 +870,7 @@ pub fn try_lower_iced(
                     None,
                     0,
                     i,
-                    Some(packed.clone()),
+                    Some(packed),
                 );
                 let pa = LowerCtx::atom(packed);
                 let zf_b = ctx.emit_alu("and", 64, pa.clone(), Atom::int(1, 64));
@@ -2037,7 +2037,7 @@ pub fn try_lower_iced(
                 if let Some(src) = ctx.read_vec_op(&insn, 1, 128) {
                     let out = ctx.fresh(Ty::Bits(64));
                     ctx.effects.push(Effect::VPextrW {
-                        out: out.clone(),
+                        out,
                         src,
                         imm8: insn.immediate8() & 7,
                     });

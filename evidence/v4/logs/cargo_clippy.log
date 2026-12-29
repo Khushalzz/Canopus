@@ -1,4 +1,7 @@
-    Checking chimera-codegen v0.2.0 (/working_dir/c_ec311ed6c35c2d0d/Canopus/rust/crates/chimera-codegen)
     Checking chimera-lift v2.5.0 (/working_dir/c_ec311ed6c35c2d0d/Canopus/rust/crates/chimera-lift)
+    Checking chimera-codegen v0.2.0 (/working_dir/c_ec311ed6c35c2d0d/Canopus/rust/crates/chimera-codegen)
     Checking chimera-cli v2.5.0 (/working_dir/c_ec311ed6c35c2d0d/Canopus/rust/crates/chimera-cli)
-    Finished `dev` profile [unoptimized] target(s) in 4.89s
+    Checking chimera-opt v2.5.0 (/working_dir/c_ec311ed6c35c2d0d/Canopus/rust/crates/chimera-opt)
+    Checking chimera-ir v2.5.0 (/working_dir/c_ec311ed6c35c2d0d/Canopus/rust/crates/chimera-ir)
+    Checking chimera-abi v0.2.0 (/working_dir/c_ec311ed6c35c2d0d/Canopus/rust/crates/chimera-abi)
+    Finished `dev` profile [unoptimized] target(s) in 4.69s

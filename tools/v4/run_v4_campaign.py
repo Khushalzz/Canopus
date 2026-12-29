@@ -304,6 +304,90 @@ def main():
             "passed": meta.get("ok") and ra == 0 and wav_ok and b"SDL2_AV_OK" in oa,
         })
 
+    # 8. FIPS-197 AES-NI + PCLMULQDQ Differential Verification
+    aes_src = Path("/tmp/canopus_v4_real/aes_pclmul_test.x86_64")
+    if aes_src.exists():
+        aes_bin = OUT_DIR / "aes_pclmul_test.aarch64"
+        aes_obj = OUT_DIR / "aes_pclmul_test-android.o"
+        meta = compile_binary(aes_src, aes_bin, aes_obj, ["--dynamic"], ZIG_CC)
+        rx, ox, _, tx = run_cmd([str(aes_src)])
+        ra, oa, _, ta = run_cmd(["qemu-aarch64", str(aes_bin)])
+        cases.append({
+            "name": "aes_pclmul_fips197",
+            "origin": "v4_isa_aes_ni_pclmulqdq (gcc -O2 -maes -mpclmul)",
+            "category": "linux_elf64_isa_crypto",
+            "compile": meta,
+            "subtests": [{
+                "case": "fips197_aes128_and_pclmul",
+                "x86_rc": rx, "arm64_rc": ra,
+                "bit_exact": (rx == ra and ox == oa),
+                "stdout": oa.decode("utf-8", "replace").strip(),
+                "x86_ms": round(tx, 2), "qemu_aarch64_ms": round(ta, 2),
+            }],
+            "passed": meta.get("ok") and rx == ra and ox == oa,
+        })
+
+    # 9. x87 80-bit Extended Soft-Float Stack Differential Verification
+    x87_src = Path("/tmp/canopus_v4_real/x87_softfloat_test.x86_64")
+    if x87_src.exists():
+        x87_bin = OUT_DIR / "x87_softfloat_test.aarch64"
+        x87_obj = OUT_DIR / "x87_softfloat_test-android.o"
+        meta = compile_binary(x87_src, x87_bin, x87_obj, ["--dynamic"], ZIG_CC)
+        rx, ox, _, tx = run_cmd([str(x87_src)])
+        ra, oa, _, ta = run_cmd(["qemu-aarch64", str(x87_bin)])
+        cases.append({
+            "name": "x87_80bit_softfloat",
+            "origin": "v4_isa_x87_softfloat (gcc -O2 -mfpmath=387)",
+            "category": "linux_elf64_isa_x87",
+            "compile": meta,
+            "subtests": [{
+                "case": "x87_80bit_arith_trig_fcomi",
+                "x86_rc": rx, "arm64_rc": ra,
+                "bit_exact": (rx == ra and ox == oa),
+                "stdout": oa.decode("utf-8", "replace").strip(),
+                "x86_ms": round(tx, 2), "qemu_aarch64_ms": round(ta, 2),
+            }],
+            "passed": meta.get("ok") and rx == ra and ox == oa,
+        })
+
+    # 10. Genuine Windows PE32+ Direct3D 11 + Win32 GUI/WndProc + WinMM Audio + Input Game
+    wgame_src = Path("/tmp/canopus_v4_real/win32_d3d11_game.exe")
+    if wgame_src.exists():
+        wgame_bin = OUT_DIR / "win32_d3d11_game.aarch64"
+        wgame_obj = OUT_DIR / "win32_d3d11_game-android.o"
+        meta = compile_binary(wgame_src, wgame_bin, wgame_obj, ["--lift-mode", "superset"], ZIG_CC)
+        ppm_pat = str(OUT_DIR / "win32_d3d11_f%02d.ppm")
+        wav_path = OUT_DIR / "win32_d3d11_audio.wav"
+        env = dict(
+            os.environ,
+            CANOPUS_WIN32_MAX_FRAMES="10",
+            CANOPUS_WIN32_DUMP_PPM=ppm_pat,
+            CANOPUS_WIN32_DUMP_WAV=str(wav_path),
+        )
+        ra, oa, ea, ta = run_cmd(["qemu-aarch64", str(wgame_bin)], env=env)
+        f1 = OUT_DIR / "win32_d3d11_f01.ppm"
+        f10 = OUT_DIR / "win32_d3d11_f10.ppm"
+        frames_ok = f1.exists() and f10.exists() and sha256_file(f1) != sha256_file(f10)
+        wav_ok = wav_path.exists() and wav_path.read_bytes()[:4] == b"RIFF" and wav_path.stat().st_size > 4000
+        cases.append({
+            "name": "win32_d3d11_game",
+            "origin": "mingw_w64_pe32_plus_d3d11_winmm_game (D3D11 COM + WndProc + WinMM WAV + Input)",
+            "category": "windows_pe32_plus_d3d11_game",
+            "compile": meta,
+            "subtests": [{
+                "case": "headless_10_frames_d3d11_audio_input",
+                "arm64_rc": ra,
+                "stdout": oa.decode("utf-8", "replace").strip(),
+                "frames_distinct": frames_ok,
+                "frame01_sha256": sha256_file(f1) if f1.exists() else None,
+                "frame10_sha256": sha256_file(f10) if f10.exists() else None,
+                "wav_valid_riff": wav_ok,
+                "wav_bytes": wav_path.stat().st_size if wav_path.exists() else 0,
+                "qemu_aarch64_ms": round(ta, 2),
+            }],
+            "passed": meta.get("ok") and ra == 0 and frames_ok and wav_ok and b"WIN32_D3D11_GAME_OK" in oa,
+        })
+
     # Write compat_matrix.json
     matrix = {
         "schema_version": "canopus.v4.compat_matrix.v1",

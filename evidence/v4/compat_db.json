@@ -1,6 +1,6 @@
 {
   "schema_version": "canopus.v4.compat_db.v1",
-  "generated_utc": "2026-12-29T10:26:10Z",
+  "generated_utc": "2026-12-29T11:22:43Z",
   "layers": {
     "decodable_isa": "iced-x86 64-bit full x86-64 decoder + Ghidra P-code rule table",
     "liftable_ir": "GPR, ALU, flags, shifts/rotates, MUL/DIV, SSE/SSE2/SSE3/SSSE3/SSE4.1/SSE4.2, AVX/AVX2 (select), atomics (LOCK CMPXCHG/XADD/XCHG/CMPXCHG16B), LEAVE/CLD, x87 control/init ops; fail-closed UnimplementedTrap for unsupported x87 arithmetic / AVX-512 / privileged ops",
@@ -8,10 +8,14 @@
     "verified_apps": [
       "gnu_base64",
       "gnu_tr",
+      "gnu_wc",
       "mt_p0_stress",
       "win_crt_app",
       "upstream_sdl2_star",
-      "sdl2_av_callback"
+      "sdl2_av_callback",
+      "aes_pclmul_fips197",
+      "x87_80bit_softfloat",
+      "win32_d3d11_game"
     ]
   },
   "remaining_blockers": [

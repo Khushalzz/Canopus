@@ -392,3 +392,187 @@ fn avx2_256bit_vector_ops_fma_and_vzeroupper() {
     assert_eq!(res.fault, None);
     assert_eq!(res.status, 16);
 }
+
+#[test]
+fn vfp_sqrt_128_and_256_roundtrip_and_eval() {
+    let mut data = vec![0xAAu8; 256];
+    // 256-bit f64 inputs at 0x10000: [4.0, 9.0, 16.0, 25.0]
+    let f64_lanes = [4.0_f64, 9.0_f64, 16.0_f64, 25.0_f64];
+    for (i, v) in f64_lanes.iter().enumerate() {
+        data[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    // 128-bit f32 inputs at 0x10020: [36.0f, 49.0f, 64.0f, 81.0f]
+    let f32_lanes = [36.0_f32, 49.0_f32, 64.0_f32, 81.0_f32];
+    for (i, v) in f32_lanes.iter().enumerate() {
+        data[32 + i * 4..32 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    let mut effects = vec![
+        Effect::VLoad256 {
+            out: VValue { id: 1 },
+            addr: Atom::int(0x10000, 64),
+            alignment: 1,
+        },
+        Effect::VFpSqrt {
+            out: VValue { id: 2 },
+            elem_bits: 64,
+            width: 256,
+            src: VValue { id: 1 }, // [2.0, 3.0, 4.0, 5.0]
+        },
+        Effect::VStore256 {
+            addr: Atom::int(0x10040, 64),
+            src: VValue { id: 2 },
+            alignment: 1,
+        },
+        Effect::VLoad {
+            out: VValue { id: 3 },
+            addr: Atom::int(0x10020, 64),
+            alignment: 1,
+        },
+        Effect::VFpSqrt {
+            out: VValue { id: 4 },
+            elem_bits: 32,
+            width: 128,
+            src: VValue { id: 3 }, // [6.0f, 7.0f, 8.0f, 9.0f]
+        },
+        Effect::VStore {
+            addr: Atom::int(0x10060, 64),
+            src: VValue { id: 4 },
+            alignment: 1,
+        },
+    ];
+
+    // Accumulate XOR differences against expected IEEE-754 bit patterns into `acc` (starts at 0).
+    let mut next_id: u16 = 10;
+    let mut acc = Atom::int(0, 64);
+    for (i, expected) in [2.0_f64, 3.0, 4.0, 5.0].iter().enumerate() {
+        let loaded = Value {
+            id: next_id,
+            ty: Ty::Bits(64),
+        };
+        next_id += 1;
+        let diff = Value {
+            id: next_id,
+            ty: Ty::Bits(64),
+        };
+        next_id += 1;
+        let merged = Value {
+            id: next_id,
+            ty: Ty::Bits(64),
+        };
+        next_id += 1;
+        effects.push(Effect::Load {
+            out: loaded,
+            addr: Atom::int(0x10040 + (i as u64) * 8, 64),
+        });
+        effects.push(Effect::Alu {
+            out: diff,
+            alu: "xor".into(),
+            lhs: Atom::Value {
+                id: loaded.id,
+                ty: Ty::Bits(64),
+            },
+            rhs: Atom::int(expected.to_bits(), 64),
+            flags: vec![],
+        });
+        effects.push(Effect::Alu {
+            out: merged,
+            alu: "or".into(),
+            lhs: acc,
+            rhs: Atom::Value {
+                id: diff.id,
+                ty: Ty::Bits(64),
+            },
+            flags: vec![],
+        });
+        acc = Atom::Value {
+            id: merged.id,
+            ty: Ty::Bits(64),
+        };
+    }
+    for (i, expected) in [6.0_f32, 7.0, 8.0, 9.0].iter().enumerate() {
+        let loaded = Value {
+            id: next_id,
+            ty: Ty::Bits(32),
+        };
+        next_id += 1;
+        let diff = Value {
+            id: next_id,
+            ty: Ty::Bits(32),
+        };
+        next_id += 1;
+        let zext = Value {
+            id: next_id,
+            ty: Ty::Bits(64),
+        };
+        next_id += 1;
+        let merged = Value {
+            id: next_id,
+            ty: Ty::Bits(64),
+        };
+        next_id += 1;
+        effects.push(Effect::Load {
+            out: loaded,
+            addr: Atom::int(0x10060 + (i as u64) * 4, 64),
+        });
+        effects.push(Effect::Alu {
+            out: diff,
+            alu: "xor".into(),
+            lhs: Atom::Value {
+                id: loaded.id,
+                ty: Ty::Bits(32),
+            },
+            rhs: Atom::int(u64::from(expected.to_bits()), 32),
+            flags: vec![],
+        });
+        effects.push(Effect::Cast {
+            out: zext,
+            src: Atom::Value {
+                id: diff.id,
+                ty: Ty::Bits(32),
+            },
+            kind: "zext".into(),
+        });
+        effects.push(Effect::Alu {
+            out: merged,
+            alu: "or".into(),
+            lhs: acc,
+            rhs: Atom::Value {
+                id: zext.id,
+                ty: Ty::Bits(64),
+            },
+            flags: vec![],
+        });
+        acc = Atom::Value {
+            id: merged.id,
+            ty: Ty::Bits(64),
+        };
+    }
+    let final_val = Value {
+        id: next_id,
+        ty: Ty::Bits(64),
+    };
+    effects.push(Effect::Alu {
+        out: final_val,
+        alu: "add".into(),
+        lhs: acc,
+        rhs: Atom::int(42, 64),
+        flags: vec![],
+    });
+
+    let mut prog = base_program(
+        effects,
+        Atom::Value {
+            id: final_val.id,
+            ty: Ty::Bits(64),
+        },
+    );
+    prog.segments[0].data = data;
+    let json = prog.to_json().expect("serialize");
+    let decoded = Program::from_json(&json).expect("deserialize");
+    assert_eq!(prog, decoded);
+
+    let res = evaluate(&decoded, &EvalOptions::default()).expect("evaluate");
+    assert_eq!(res.fault, None);
+    assert_eq!(res.status, 42);
+}

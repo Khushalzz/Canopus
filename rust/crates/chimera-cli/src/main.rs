@@ -228,6 +228,23 @@ fn run() -> Result<(), String> {
                 seeds.insert(va);
             }
         }
+        // Recover static function pointers stored in .data/.rdata via PE DIR64 relocations
+        // (e.g. callback tables, IAT jump thunks, CRT/library allocator structs).
+        for rel in &pe.relocations {
+            if rel.kind != chimera_lift::pe_loader::PeRelocationKind::Dir64 {
+                continue;
+            }
+            for seg in &pe.image.segments {
+                if rel.va >= seg.vaddr && rel.va + 8 <= seg.vaddr + seg.data.len() as u64 {
+                    let off = (rel.va - seg.vaddr) as usize;
+                    let target = u64::from_le_bytes(seg.data[off..off + 8].try_into().unwrap());
+                    if pe.image.is_executable(target) {
+                        seeds.insert(target);
+                    }
+                    break;
+                }
+            }
+        }
         // Auto-attach Win32 runtime bridge when linking and not already explicitly passed.
         let has_win32_bridge = link_opts.extra_c_files.iter().any(|p| {
             p.file_name()
@@ -238,6 +255,11 @@ fn run() -> Result<(), String> {
                 .join("../../../runtime/win32/chimera_win32_rt.c");
             if repo_win32_rt.exists() {
                 link_opts.extra_c_files.push(repo_win32_rt);
+            }
+            let repo_win32_ucrt = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../runtime/win32/chimera_win32_ucrt_ext.c");
+            if repo_win32_ucrt.exists() {
+                link_opts.extra_c_files.push(repo_win32_ucrt);
             }
             let repo_dxvk_bridge = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../../runtime/win32/chimera_dxvk_vkd3d_bridge.c");
@@ -309,8 +331,8 @@ fn run() -> Result<(), String> {
 
     let mut pic_jump_tables = 0usize;
     let mut recovered_seed_count = 0usize;
-    if recover_seeds && !is_pe {
-        let rec = discover_cfg_seeds(&image, Some(&raw), 4096);
+    if recover_seeds {
+        let rec = discover_cfg_seeds(&image, Some(&raw), 8192);
         pic_jump_tables = rec.pic_jump_tables_found;
         recovered_seed_count = rec.seeds.len();
         extra_seeds.extend(rec.seeds);

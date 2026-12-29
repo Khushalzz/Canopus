@@ -19,3 +19,7 @@ chimera-lift = { path = "../chimera-lift" }
 chimera-opt = { path = "../chimera-opt" }
 goblin.workspace = true
 serde_json.workspace = true
+
+[[bin]]
+name = "canopus"
+path = "src/bin/canopus.rs"

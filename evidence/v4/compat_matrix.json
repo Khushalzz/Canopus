@@ -1,0 +1,553 @@
+{
+  "schema_version": "canopus.v4.compat_matrix.v1",
+  "generated_utc": "2026-12-29T11:22:43Z",
+  "host_platform": "Linux-6.12.105+-x86_64-with-glibc2.36",
+  "execution_oracle_note": "ARM64 binaries executed under qemu-aarch64 user-mode oracle on x86-64 host; timings are NOT physical ARM64/Android hardware measurements.",
+  "summary": {
+    "total_apps": 10,
+    "passed_apps": 10,
+    "failed_apps": 0,
+    "android_handoff_objects_generated": 10
+  },
+  "applications": [
+    {
+      "name": "gnu_base64",
+      "origin": "upstream_system_binary (/usr/bin/base64)",
+      "category": "linux_elf64_dynamic",
+      "compile": {
+        "backend": "cranelift",
+        "blocks": 1385,
+        "cache_hit": false,
+        "dispatch_entries": 1385,
+        "format": "elf64-dynamic",
+        "ok": true,
+        "opt": {
+          "constants_folded": 0,
+          "dead_effects_removed": 0,
+          "dead_flags_removed": 0,
+          "enabled": false,
+          "unreachable_blocks_removed": 0
+        },
+        "pic_jump_tables": 7,
+        "recovered_seeds": 183,
+        "regions": 8,
+        "target": "aarch64-linux-musl",
+        "unimplemented_pcs": [
+          4210361,
+          4210798,
+          4210968,
+          4212445,
+          4212540,
+          4212951,
+          4213346,
+          4210858,
+          3805282
+        ],
+        "compile_ms": 770.8,
+        "android_obj_ok": true,
+        "android_obj_sha256": "8f2339f62f0c3c9defc8961186264eb9c64598ad56c51874356f21104a929cba",
+        "android_obj_bytes": 709152,
+        "aarch64_bin_sha256": "a24b8024912fe7eb92c27fe46525b3e2bfe82aac3d7250917eeaeaf5bd87859a",
+        "aarch64_bin_bytes": 2638760,
+        "guest_sha256": "ae021af1f99f233eef24c17f9d43843ac36a7c5de1025af794682a89938312e5",
+        "guest_bytes": 48016
+      },
+      "subtests": [
+        {
+          "case": "encode_file",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "bit_exact": true,
+          "x86_ms": 2.33,
+          "qemu_aarch64_ms": 150.56
+        },
+        {
+          "case": "decode_file",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "bit_exact": true,
+          "x86_ms": 1.2,
+          "qemu_aarch64_ms": 145.77
+        },
+        {
+          "case": "encode_stdin",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "bit_exact": true,
+          "x86_ms": 2.12,
+          "qemu_aarch64_ms": 143.97
+        },
+        {
+          "case": "wrap_20",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "bit_exact": true,
+          "x86_ms": 2.16,
+          "qemu_aarch64_ms": 145.33
+        }
+      ],
+      "passed": true
+    },
+    {
+      "name": "gnu_tr",
+      "origin": "upstream_system_binary (/usr/bin/tr)",
+      "category": "linux_elf64_dynamic_superset",
+      "compile": {
+        "backend": "cranelift",
+        "blocks": 24637,
+        "cache_hit": false,
+        "dispatch_entries": 24637,
+        "format": "elf64-dynamic",
+        "ok": true,
+        "opt": {
+          "constants_folded": 0,
+          "dead_effects_removed": 0,
+          "dead_flags_removed": 0,
+          "enabled": false,
+          "unreachable_blocks_removed": 0
+        },
+        "pic_jump_tables": 9,
+        "recovered_seeds": 229,
+        "regions": 105,
+        "target": "aarch64-linux-musl",
+        "unimplemented_pcs": [],
+        "compile_ms": 5624.0,
+        "android_obj_ok": true,
+        "android_obj_sha256": "1ebdb6a424ab3f079ccdce9bacf5f3c1a9811e4397319abfe05a98ab38ce2644",
+        "android_obj_bytes": 20003328,
+        "aarch64_bin_sha256": "5bd6de6c01c1ff562ade6d8fe0999ed002d238cdca2b3c7b2ff79626c72b3eac",
+        "aarch64_bin_bytes": 16951080,
+        "guest_sha256": "cf8a29847ff95b77fe6ef3d9ba3d750c7fd1c807763980e8c5f918da81acb1eb",
+        "guest_bytes": 56208
+      },
+      "subtests": [
+        {
+          "case": "upper",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "bit_exact": true,
+          "x86_ms": 2.19,
+          "qemu_aarch64_ms": 153.43
+        },
+        {
+          "case": "delete_digits",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "bit_exact": true,
+          "x86_ms": 1.06,
+          "qemu_aarch64_ms": 147.49
+        },
+        {
+          "case": "squeeze_spaces",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "bit_exact": true,
+          "x86_ms": 2.21,
+          "qemu_aarch64_ms": 152.08
+        }
+      ],
+      "passed": true
+    },
+    {
+      "name": "gnu_wc",
+      "origin": "upstream_system_binary (/usr/bin/wc)",
+      "category": "linux_elf64_dynamic_superset",
+      "compile": {
+        "backend": "cranelift",
+        "blocks": 23950,
+        "cache_hit": false,
+        "dispatch_entries": 23950,
+        "format": "elf64-dynamic",
+        "ok": true,
+        "opt": {
+          "constants_folded": 0,
+          "dead_effects_removed": 0,
+          "dead_flags_removed": 0,
+          "enabled": false,
+          "unreachable_blocks_removed": 0
+        },
+        "pic_jump_tables": 5,
+        "recovered_seeds": 215,
+        "regions": 104,
+        "target": "aarch64-linux-musl",
+        "unimplemented_pcs": [],
+        "compile_ms": 5970.7,
+        "android_obj_ok": true,
+        "android_obj_sha256": "860d8e60069cedb37a0cf13d21fe686df639181bd3d52bdf66a96575e8366ae2",
+        "android_obj_bytes": 18695776,
+        "aarch64_bin_sha256": "d3375568882f62329850942dc9852ec80e25bc20ef643dff4c61144e9801f67b",
+        "aarch64_bin_bytes": 15929184,
+        "guest_sha256": "7480f7cb7110af0f45b6e04b50f8d1fb2c6392cf911cb3a28c516ef1b725823e",
+        "guest_bytes": 52280
+      },
+      "subtests": [
+        {
+          "case": "default_file",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "bit_exact": true,
+          "x86_ms": 2.17,
+          "qemu_aarch64_ms": 159.33
+        },
+        {
+          "case": "lines_only",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "bit_exact": true,
+          "x86_ms": 0.97,
+          "qemu_aarch64_ms": 151.18
+        },
+        {
+          "case": "words_bytes",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "bit_exact": true,
+          "x86_ms": 0.97,
+          "qemu_aarch64_ms": 158.31
+        },
+        {
+          "case": "stdin_count",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "bit_exact": true,
+          "x86_ms": 1.03,
+          "qemu_aarch64_ms": 151.54
+        }
+      ],
+      "passed": true
+    },
+    {
+      "name": "mt_p0_stress",
+      "origin": "v4_p0_concurrency_stress (stripped -O2 -pthread)",
+      "category": "linux_elf64_multithreaded",
+      "compile": {
+        "backend": "cranelift",
+        "blocks": 100,
+        "cache_hit": false,
+        "dispatch_entries": 99,
+        "format": "elf64-dynamic",
+        "ok": true,
+        "opt": {
+          "constants_folded": 0,
+          "dead_effects_removed": 0,
+          "dead_flags_removed": 0,
+          "enabled": false,
+          "unreachable_blocks_removed": 0
+        },
+        "pic_jump_tables": 0,
+        "recovered_seeds": 8,
+        "regions": 1,
+        "target": "aarch64-linux-musl",
+        "unimplemented_pcs": [],
+        "compile_ms": 653.2,
+        "android_obj_ok": true,
+        "android_obj_sha256": "c27f82fe674e0849a98c5c34036bcd658615f1220c6cea0cd498192c025f439d",
+        "android_obj_bytes": 44952,
+        "aarch64_bin_sha256": "ae4885ebba07703e4a69fd8b55f6c77a1bc7dbc8753f573831b97d0dbc56c8db",
+        "aarch64_bin_bytes": 2114960,
+        "guest_sha256": "831ca984790facfc8ffe55ba3abdc92231037bfad1c402dc8c07d4db618f87cc",
+        "guest_bytes": 14552
+      },
+      "subtests": [
+        {
+          "case": "mt_run_1",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "bit_exact": true,
+          "x86_ms": 2.92,
+          "qemu_aarch64_ms": 266.77,
+          "stdout": "P0_STRESS SELF=1 ERRNO=1 TLS=1 HEAP=1 REUSE=1 ATOMIC=256 CAS=256 JOIN=4089"
+        },
+        {
+          "case": "mt_run_2",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "bit_exact": true,
+          "x86_ms": 2.92,
+          "qemu_aarch64_ms": 252.08,
+          "stdout": "P0_STRESS SELF=1 ERRNO=1 TLS=1 HEAP=1 REUSE=1 ATOMIC=256 CAS=256 JOIN=4089"
+        },
+        {
+          "case": "mt_run_3",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "bit_exact": true,
+          "x86_ms": 2.92,
+          "qemu_aarch64_ms": 264.82,
+          "stdout": "P0_STRESS SELF=1 ERRNO=1 TLS=1 HEAP=1 REUSE=1 ATOMIC=256 CAS=256 JOIN=4089"
+        }
+      ],
+      "passed": true
+    },
+    {
+      "name": "win_crt_app",
+      "origin": "mingw_w64_standard_crt_pe32_plus (malloc+memcpy+qsort+printf+free)",
+      "category": "windows_pe32_plus_standard_crt",
+      "compile": {
+        "backend": "cranelift",
+        "blocks": 26175,
+        "cache_hit": false,
+        "dispatch_entries": 26175,
+        "format": "pe32+",
+        "ok": true,
+        "opt": {
+          "constants_folded": 0,
+          "dead_effects_removed": 0,
+          "dead_flags_removed": 0,
+          "enabled": false,
+          "unreachable_blocks_removed": 0
+        },
+        "pic_jump_tables": 0,
+        "recovered_seeds": 0,
+        "regions": 112,
+        "target": "aarch64-linux-musl",
+        "unimplemented_pcs": [],
+        "compile_ms": 7962.9,
+        "android_obj_ok": true,
+        "android_obj_sha256": "a3a67aa769a703400bb0c3567e91819ecae2bf0c30a72d469ce02c41533e686d",
+        "android_obj_bytes": 22304080,
+        "aarch64_bin_sha256": "9b875f2db811912af2ab388d83559aa48ad87a23f6e74a6e3c7c4d254ff8536f",
+        "aarch64_bin_bytes": 18980096,
+        "guest_sha256": "d2e4e535229ec7583aa4ca1d50458076043b55709317869ebd42f1700136df8b",
+        "guest_bytes": 39936
+      },
+      "subtests": [
+        {
+          "case": "default_exec",
+          "arm64_rc": 0,
+          "expected_match": true,
+          "stdout": "WIN_CRT_OK: 1 3 7 13 42 55 88 99",
+          "qemu_aarch64_ms": 185.7
+        }
+      ],
+      "passed": true
+    },
+    {
+      "name": "upstream_sdl2_star",
+      "origin": "upstream_github_binary (jakebesworth/SDL2-Game@5ea5b29e)",
+      "category": "linux_elf64_sdl2_graphical_game",
+      "compile": {
+        "backend": "cranelift",
+        "blocks": 468,
+        "cache_hit": false,
+        "dispatch_entries": 467,
+        "format": "elf64-dynamic",
+        "ok": true,
+        "opt": {
+          "constants_folded": 0,
+          "dead_effects_removed": 0,
+          "dead_flags_removed": 0,
+          "enabled": false,
+          "unreachable_blocks_removed": 0
+        },
+        "pic_jump_tables": 0,
+        "recovered_seeds": 27,
+        "regions": 4,
+        "target": "aarch64-linux-musl",
+        "unimplemented_pcs": [],
+        "compile_ms": 606.7,
+        "android_obj_ok": true,
+        "android_obj_sha256": "c8e9a64e8025be6811efa902b315dfad77f329c8860c78a1cebaa8542b69823c",
+        "android_obj_bytes": 270040,
+        "aarch64_bin_sha256": "05895b4048106383806005cb844edfe3acb69b94b07c310c374a4ce10426465e",
+        "aarch64_bin_bytes": 2324360,
+        "guest_sha256": "2f3913b0b6b0dd892351b106d51be25385f4aa50ef94a18df1d41be648ee7ed9",
+        "guest_bytes": 24056
+      },
+      "subtests": [
+        {
+          "case": "headless_12_frames",
+          "arm64_rc": 0,
+          "ppm_exists": true,
+          "ppm_bytes": 921615,
+          "ppm_sha256": "7f1276562f7e5adc772364a746b8a1f4c4a3795b483273e4384026a40ab642c6",
+          "qemu_aarch64_ms": 201.74
+        }
+      ],
+      "passed": true
+    },
+    {
+      "name": "sdl2_av_callback",
+      "origin": "v4_sdl2_graphics_audio_callback_test",
+      "category": "linux_elf64_sdl2_av",
+      "compile": {
+        "backend": "cranelift",
+        "blocks": 63,
+        "cache_hit": false,
+        "dispatch_entries": 63,
+        "format": "elf64-dynamic",
+        "ok": true,
+        "opt": {
+          "constants_folded": 0,
+          "dead_effects_removed": 0,
+          "dead_flags_removed": 0,
+          "enabled": false,
+          "unreachable_blocks_removed": 0
+        },
+        "pic_jump_tables": 0,
+        "recovered_seeds": 11,
+        "regions": 1,
+        "target": "aarch64-linux-musl",
+        "unimplemented_pcs": [],
+        "compile_ms": 571.7,
+        "android_obj_ok": true,
+        "android_obj_sha256": "a1519fb2e6aa471296a861facdb6ab9de54e066ff29d6e407b4e47cca2e0dad4",
+        "android_obj_bytes": 27264,
+        "aarch64_bin_sha256": "c22ef516cc4f1370318cef7d5312c6b309956d49a2a161534f8982fc3170b2d4",
+        "aarch64_bin_bytes": 2141184,
+        "guest_sha256": "82d1f6e84493ef540c02116f58062287cbf21e5776fe16735a423955838eea9e",
+        "guest_bytes": 16536
+      },
+      "subtests": [
+        {
+          "case": "headless_8_frames_audio_wav",
+          "arm64_rc": 0,
+          "stdout": "SDL2_AV_OK frames=9 samples=9216",
+          "stderr": "CANOPUS_SDL2_SUMMARY frames=9 draw_ops=18 nonblack=76800 distinct_hashes=9 first_hash=0x7f668821a2366025 last_hash=0xcf7ff0dbad1ea025 audio_bytes=18432",
+          "wav_valid_riff": true,
+          "wav_bytes": 18476,
+          "ppm_sha256": "e49948235db768ef9c3b898917901b84f19a58f7e6f731536ddf345497886a0c",
+          "qemu_aarch64_ms": 158.45
+        }
+      ],
+      "passed": true
+    },
+    {
+      "name": "aes_pclmul_fips197",
+      "origin": "v4_isa_aes_ni_pclmulqdq (gcc -O2 -maes -mpclmul)",
+      "category": "linux_elf64_isa_crypto",
+      "compile": {
+        "backend": "cranelift",
+        "blocks": 32,
+        "cache_hit": false,
+        "dispatch_entries": 32,
+        "format": "elf64-dynamic",
+        "ok": true,
+        "opt": {
+          "constants_folded": 0,
+          "dead_effects_removed": 0,
+          "dead_flags_removed": 0,
+          "enabled": false,
+          "unreachable_blocks_removed": 0
+        },
+        "pic_jump_tables": 0,
+        "recovered_seeds": 10,
+        "regions": 1,
+        "target": "aarch64-linux-musl",
+        "unimplemented_pcs": [],
+        "compile_ms": 560.1,
+        "android_obj_ok": true,
+        "android_obj_sha256": "42a5ba0d90ecc5bea0a040f86d0a64fed4f3859acb0bd462316a0a5d06a88de4",
+        "android_obj_bytes": 37632,
+        "aarch64_bin_sha256": "f751260814ce6e3c1c45ec290172b4cdac98b8879dbeb382ed72caf71a8474ff",
+        "aarch64_bin_bytes": 2107088,
+        "guest_sha256": "029d0ecfaba39bf3af77c0008dfe6e5ac25d1cb911522a0b6b8a192a701ff41d",
+        "guest_bytes": 15800
+      },
+      "subtests": [
+        {
+          "case": "fips197_aes128_and_pclmul",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "bit_exact": true,
+          "stdout": "AES_CT=3925841d02dc09fbdc118597196a0b32 DEC_OK=1 PCLMUL=050b0628018302a0072b040803a30080",
+          "x86_ms": 0.67,
+          "qemu_aarch64_ms": 140.24
+        }
+      ],
+      "passed": true
+    },
+    {
+      "name": "x87_80bit_softfloat",
+      "origin": "v4_isa_x87_softfloat (gcc -O2 -mfpmath=387)",
+      "category": "linux_elf64_isa_x87",
+      "compile": {
+        "backend": "cranelift",
+        "blocks": 30,
+        "cache_hit": false,
+        "dispatch_entries": 30,
+        "format": "elf64-dynamic",
+        "ok": true,
+        "opt": {
+          "constants_folded": 0,
+          "dead_effects_removed": 0,
+          "dead_flags_removed": 0,
+          "enabled": false,
+          "unreachable_blocks_removed": 0
+        },
+        "pic_jump_tables": 0,
+        "recovered_seeds": 10,
+        "regions": 1,
+        "target": "aarch64-linux-musl",
+        "unimplemented_pcs": [],
+        "compile_ms": 555.9,
+        "android_obj_ok": true,
+        "android_obj_sha256": "ffddbf82f64df6ad09e1e3814bca440d6892132595875312f5d618d41999dfff",
+        "android_obj_bytes": 21208,
+        "aarch64_bin_sha256": "8d3d13b5d31a4ec850500e525ecc87336bcb4614247bd814169d54d9ca8e499b",
+        "aarch64_bin_bytes": 2092472,
+        "guest_sha256": "e3ba7c4e195a46b1faba753d21510d662439633053c0e6d039cbcc67869ca527",
+        "guest_bytes": 16048
+      },
+      "subtests": [
+        {
+          "case": "x87_80bit_arith_trig_fcomi",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "bit_exact": true,
+          "stdout": "EXT80=1 DIFF=0.975782 D=3.000000 I64=-123456789012300 TRIG=1.866025 PI1=4.141593 ACC=15.000000",
+          "x86_ms": 1.78,
+          "qemu_aarch64_ms": 140.98
+        }
+      ],
+      "passed": true
+    },
+    {
+      "name": "win32_d3d11_game",
+      "origin": "mingw_w64_pe32_plus_d3d11_winmm_game (D3D11 COM + WndProc + WinMM WAV + Input)",
+      "category": "windows_pe32_plus_d3d11_game",
+      "compile": {
+        "backend": "cranelift",
+        "blocks": 28688,
+        "cache_hit": false,
+        "dispatch_entries": 28688,
+        "format": "pe32+",
+        "ok": true,
+        "opt": {
+          "constants_folded": 0,
+          "dead_effects_removed": 0,
+          "dead_flags_removed": 0,
+          "enabled": false,
+          "unreachable_blocks_removed": 0
+        },
+        "pic_jump_tables": 0,
+        "recovered_seeds": 0,
+        "regions": 123,
+        "target": "aarch64-linux-musl",
+        "unimplemented_pcs": [],
+        "compile_ms": 6379.5,
+        "android_obj_ok": true,
+        "android_obj_sha256": "1e5ace716a7f3bc1de5dc7122029a87c4a7702ecdbbfeaa22030b3a73dcbc19c",
+        "android_obj_bytes": 24087456,
+        "aarch64_bin_sha256": "976cc41516f614bea74eeac8b49ee99865095398127a7975308994cb1d9ab492",
+        "aarch64_bin_bytes": 20445080,
+        "guest_sha256": "a2e5e747d94b4ea77f8d7b7962bceeddc9eca1b5e2d11d4523822de6f461bce6",
+        "guest_bytes": 613200
+      },
+      "subtests": [
+        {
+          "case": "headless_10_frames_d3d11_audio_input",
+          "arm64_rc": 0,
+          "stdout": "WIN32_D3D11_GAME_OK: create=1 frames=10 keydown=5 move=8 fired=1 px=0.36 audio=4096",
+          "frames_distinct": true,
+          "frame01_sha256": "93557d5603327c79378f8e780faa97954de5eec055f31c902f9c507df103bc14",
+          "frame10_sha256": "39a08c6a100c96bfb3a4df7ba4925d6d973effd5603f3a7c0173677e17bc3d4d",
+          "wav_valid_riff": true,
+          "wav_bytes": 8236,
+          "qemu_aarch64_ms": 297.56
+        }
+      ],
+      "passed": true
+    }
+  ]
+}

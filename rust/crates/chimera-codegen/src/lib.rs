@@ -2,8 +2,9 @@
 //!
 //! - **Active default backend (`cranelift_backend`)**: lowers `chimera_ir::Program`
 //!   to Cranelift IR and emits genuine native AArch64 ELF `.o` machine code via
-//!   `cranelift-object`, then links with `cranelift_rt` into a static Linux ARM64
-//!   ELF or 16 KiB-aligned Android ARM64 PIE.
+//!   `cranelift-object`, with scalable Tarjan-SCC region-based modular compilation
+//!   (`region`) and flat `.data.rel.ro` O(log N) PC dispatch, then links with
+//!   `cranelift_rt` into a static Linux ARM64 ELF or 16 KiB-aligned Android ARM64 PIE.
 //! - **Legacy reference backend (`legacy_asm`)**: preserved handwritten AArch64
 //!   assembly emitter (`emit_aarch64`), selectable only via explicit opt-in
 //!   (`--backend legacy-asm`); never used as a silent fallback.
@@ -12,6 +13,7 @@
 pub mod cranelift_backend;
 pub mod cranelift_rt;
 pub mod legacy_asm;
+pub mod region;
 mod runtime;
 mod startup;
 
@@ -20,3 +22,4 @@ pub use cranelift_backend::{
     CraneliftConfig, LinkOptions,
 };
 pub use legacy_asm::emit_aarch64;
+pub use region::{partition_program, tarjan_scc, CompilationRegion, RegionPlan};

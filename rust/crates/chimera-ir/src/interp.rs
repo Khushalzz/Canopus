@@ -333,6 +333,38 @@ pub fn evaluate(program: &Program, options: &EvalOptions) -> Result<EvalResult, 
                             stdin_cursor += remaining;
                             remaining as u64
                         }
+                        "linux_raw" => {
+                            let nr = vals.first().copied().unwrap_or(0);
+                            let a0 = vals.get(1).copied().unwrap_or(0);
+                            let a1 = vals.get(2).copied().unwrap_or(0);
+                            let a2 = vals.get(3).copied().unwrap_or(0);
+                            match nr {
+                                1 => {
+                                    if a0 != 1 && a0 != 2 {
+                                        (-9i64) as u64
+                                    } else {
+                                        let data = state.memory.read(a1, a2, key.pc)?;
+                                        if a0 == 1 {
+                                            out.extend_from_slice(&data);
+                                        } else {
+                                            err.extend_from_slice(&data);
+                                        }
+                                        a2
+                                    }
+                                }
+                                0 => {
+                                    let remaining =
+                                        (stdin_buf.len() - stdin_cursor).min(a2 as usize);
+                                    let chunk =
+                                        stdin_buf[stdin_cursor..stdin_cursor + remaining].to_vec();
+                                    state.memory.write(a1, &chunk, key.pc)?;
+                                    stdin_cursor += remaining;
+                                    remaining as u64
+                                }
+                                60 | 231 => return Ok((a0 & 0xff) as u8),
+                                _ => return Ok((a0 & 0xff) as u8),
+                            }
+                        }
                         other => {
                             return Err(Fault::Unsupported(format!(
                                 "linux runtime syscall service {other:?}"
@@ -985,6 +1017,11 @@ fn apply_effect(
             let val = u64::from(u16::from_le_bytes([a[2 * lane], a[2 * lane + 1]]));
             let width = bits_of(out.ty)?;
             frame.temps.insert(out.id, val & mask(width));
+        }
+        Effect::X87Op { out, .. } => {
+            if let Some(o) = out {
+                frame.temps.insert(o.id, 0);
+            }
         }
         Effect::VPmovmskb { out, src } => {
             let a = vatom(src, frame)?;

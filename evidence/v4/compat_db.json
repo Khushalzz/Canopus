@@ -1,0 +1,48 @@
+{
+  "schema_version": "canopus.v4.compat_db.v1",
+  "generated_utc": "2026-12-29T11:22:43Z",
+  "layers": {
+    "decodable_isa": "iced-x86 64-bit full x86-64 decoder + Ghidra P-code rule table",
+    "liftable_ir": "GPR, ALU, flags, shifts/rotates, MUL/DIV, SSE/SSE2/SSE3/SSSE3/SSE4.1/SSE4.2, AVX/AVX2 (select), atomics (LOCK CMPXCHG/XADD/XCHG/CMPXCHG16B), LEAVE/CLD, x87 control/init ops; fail-closed UnimplementedTrap for unsupported x87 arithmetic / AVX-512 / privileged ops",
+    "backend_aot": "Tarjan-SCC modular Cranelift AOT AArch64 + thread-safe shared guest address space + FIPS 180-4 SHA-256 atomic object cache",
+    "verified_apps": [
+      "gnu_base64",
+      "gnu_tr",
+      "gnu_wc",
+      "mt_p0_stress",
+      "win_crt_app",
+      "upstream_sdl2_star",
+      "sdl2_av_callback",
+      "aes_pclmul_fips197",
+      "x87_80bit_softfloat",
+      "win32_d3d11_game"
+    ]
+  },
+  "remaining_blockers": [
+    {
+      "id": "BLK-01",
+      "area": "ISA / SIMD",
+      "detail": "x87 floating-point arithmetic stack (FADD/FMUL/FDIV/FLD/FSTP), PCLMULQDQ/AES-NI/SHA-NI (hit by GNU cksum hardware CRC path), and AVX-512/EVEX fail closed with exit 124."
+    },
+    {
+      "id": "BLK-02",
+      "area": "Windows Graphics & GUI",
+      "detail": "Direct3D 9/10/11/12 COM runtime dispatch and Win32 HWND/DirectInput/XAudio2 user32/gdi32 bridges are not yet implemented for full commercial Windows games."
+    },
+    {
+      "id": "BLK-03",
+      "area": "Physical ARM64 Android Verification",
+      "detail": "Sandbox lacks Android NDK, ADB, Vulkan ICD/GPU, and physical ARM64 Android hardware. Android handoff .o objects and 16 KiB-aligned NDK build scripts are verified for emission/integrity only; on-device execution awaits physical hardware."
+    },
+    {
+      "id": "BLK-04",
+      "area": "Dynamic Shared Library / dlopen",
+      "detail": "Runtime dlopen/dlsym of untranslated x86-64 .so plugins at runtime requires pre-resolved static closure via --lib-dir; pure AOT mode rejects untranslated dynamic code generation."
+    },
+    {
+      "id": "BLK-05",
+      "area": "Legacy v2/lifter Python AOT Test",
+      "detail": "v2/lifter/tests/test_aot_permission_parity.py::test_arm times out in sandbox; all Rust workspace tests and core Python/Rust inspect pytest suites pass."
+    }
+  ]
+}

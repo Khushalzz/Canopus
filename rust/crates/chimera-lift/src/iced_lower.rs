@@ -9,7 +9,9 @@
 use crate::pcode_rules::{gpr_info, is_x87_instruction, vec_reg_info, PcodeRuleTable};
 use chimera_ir::ir::VValue;
 use chimera_ir::{Atom, Effect, Ty, Value};
-use iced_x86::{Decoder, DecoderOptions, EncodingKind, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{
+    Decoder, DecoderOptions, EncodingKind, Instruction, MemorySize, Mnemonic, OpKind, Register,
+};
 
 /// Outcome of lowering a single instruction via `iced-x86`.
 pub enum IcedLowerOutcome {
@@ -115,6 +117,25 @@ impl<'a> LowerCtx<'a> {
             name: name.to_string(),
             src: val,
         });
+    }
+
+    fn emit_eq(&mut self, width: u8, lhs: Atom, rhs: Atom) -> Atom {
+        let diff = self.fresh(Ty::Bits(width));
+        let zf = self.fresh(Ty::Bool);
+        self.effects.push(Effect::Alu {
+            out: diff,
+            alu: "sub".into(),
+            lhs,
+            rhs,
+            flags: vec![("zero".into(), zf)],
+        });
+        Self::atom(zf)
+    }
+
+    fn emit_select(&mut self, width: u8, cond: Atom, yes: Atom, no: Atom) -> Atom {
+        let out = self.fresh(Ty::Bits(width));
+        self.effects.push(Effect::Select { out, cond, yes, no });
+        Self::atom(out)
     }
 
     fn emit_alu(&mut self, op: &str, width: u8, lhs: Atom, rhs: Atom) -> Atom {
@@ -464,8 +485,420 @@ pub fn try_lower_iced(
     // Consult shared Ghidra P-code rule table for provenance & opt-in gates.
     let _rule = PcodeRuleTable::global().lookup_iced(&insn);
 
-    // Fail closed on x87 (opt-in only) and AVX-512 / EVEX / XOP.
+    // Architectural x87 80-bit FPU stack lowering (backed by soft-float binary128 + exact 80-bit tbyte).
     if is_x87_instruction(&insn) {
+        let st_idx = |r: Register| -> Option<u8> {
+            match r {
+                Register::ST0 => Some(0),
+                Register::ST1 => Some(1),
+                Register::ST2 => Some(2),
+                Register::ST3 => Some(3),
+                Register::ST4 => Some(4),
+                Register::ST5 => Some(5),
+                Register::ST6 => Some(6),
+                Register::ST7 => Some(7),
+                _ => None,
+            }
+        };
+        let mem_bytes = |ins: &Instruction| -> u8 {
+            match ins.memory_size() {
+                MemorySize::Int16 | MemorySize::UInt16 => 2,
+                MemorySize::Float32 | MemorySize::Int32 | MemorySize::UInt32 => 4,
+                MemorySize::Float64 | MemorySize::Int64 | MemorySize::UInt64 => 8,
+                MemorySize::Float80 => 10,
+                _ => 8,
+            }
+        };
+        let emit_x87 = |ctx: &mut LowerCtx<'_>,
+                        kind: &str,
+                        addr: Option<Atom>,
+                        msz: u8,
+                        ridx: u8,
+                        out: Option<Value>| {
+            ctx.effects.push(Effect::X87Op {
+                kind: kind.into(),
+                addr,
+                mem_size: msz,
+                reg_idx: ridx,
+                out,
+            });
+        };
+        let op0_is_mem = insn.op_count() >= 1 && insn.op_kind(0) == OpKind::Memory;
+        let op0_st = if insn.op_count() >= 1 && insn.op_kind(0) == OpKind::Register {
+            st_idx(insn.op0_register())
+        } else {
+            None
+        };
+        let op1_st = if insn.op_count() >= 2 && insn.op_kind(1) == OpKind::Register {
+            st_idx(insn.op1_register())
+        } else {
+            None
+        };
+        let msz = mem_bytes(&insn);
+        let mn = insn.mnemonic();
+        let handled = match mn {
+            Mnemonic::Fninit | Mnemonic::Finit => {
+                emit_x87(ctx, "fninit", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Wait | Mnemonic::Fnop => true,
+            Mnemonic::Fnclex | Mnemonic::Fclex => {
+                emit_x87(ctx, "fnclex", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fldcw if op0_is_mem => {
+                if let Some(a) = ctx.emit_mem_addr(&insn) {
+                    emit_x87(ctx, "fldcw", Some(a), 2, 0, None);
+                    true
+                } else {
+                    false
+                }
+            }
+            Mnemonic::Fnstcw | Mnemonic::Fstcw if op0_is_mem => {
+                if let Some(a) = ctx.emit_mem_addr(&insn) {
+                    emit_x87(ctx, "fnstcw", Some(a), 2, 0, None);
+                    true
+                } else {
+                    false
+                }
+            }
+            Mnemonic::Fnstsw | Mnemonic::Fstsw => {
+                if op0_is_mem {
+                    if let Some(a) = ctx.emit_mem_addr(&insn) {
+                        emit_x87(ctx, "fnstsw_mem", Some(a), 2, 0, None);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    let out = ctx.fresh(Ty::Bits(64));
+                    emit_x87(ctx, "fnstsw_ax", None, 0, 0, Some(out));
+                    ctx.write_gpr(Register::AX, LowerCtx::atom(out)).is_some()
+                }
+            }
+            Mnemonic::Ffree => {
+                emit_x87(ctx, "ffree", None, 0, op0_st.unwrap_or(0), None);
+                true
+            }
+            Mnemonic::Fld => {
+                if op0_is_mem {
+                    if let Some(a) = ctx.emit_mem_addr(&insn) {
+                        emit_x87(ctx, "fld_mem", Some(a), msz, 0, None);
+                        true
+                    } else {
+                        false
+                    }
+                } else if let Some(i) = op0_st {
+                    emit_x87(ctx, "fld_st", None, 0, i, None);
+                    true
+                } else {
+                    false
+                }
+            }
+            Mnemonic::Fild if op0_is_mem => {
+                if let Some(a) = ctx.emit_mem_addr(&insn) {
+                    emit_x87(ctx, "fild", Some(a), msz, 0, None);
+                    true
+                } else {
+                    false
+                }
+            }
+            Mnemonic::Fldz => {
+                emit_x87(ctx, "fldz", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fld1 => {
+                emit_x87(ctx, "fld1", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fldpi => {
+                emit_x87(ctx, "fldpi", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fldl2e => {
+                emit_x87(ctx, "fldl2e", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fldl2t => {
+                emit_x87(ctx, "fldl2t", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fldlg2 => {
+                emit_x87(ctx, "fldlg2", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fldln2 => {
+                emit_x87(ctx, "fldln2", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fst | Mnemonic::Fstp => {
+                let pop = mn == Mnemonic::Fstp;
+                if op0_is_mem {
+                    if let Some(a) = ctx.emit_mem_addr(&insn) {
+                        emit_x87(
+                            ctx,
+                            if pop { "fstp_mem" } else { "fst_mem" },
+                            Some(a),
+                            msz,
+                            0,
+                            None,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                } else if let Some(i) = op0_st {
+                    emit_x87(
+                        ctx,
+                        if pop { "fstp_st" } else { "fst_st" },
+                        None,
+                        0,
+                        i,
+                        None,
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            Mnemonic::Fist | Mnemonic::Fistp | Mnemonic::Fisttp if op0_is_mem => {
+                let op = match mn {
+                    Mnemonic::Fist => "fist",
+                    Mnemonic::Fistp => "fistp",
+                    _ => "fisttp",
+                };
+                if let Some(a) = ctx.emit_mem_addr(&insn) {
+                    emit_x87(ctx, op, Some(a), msz, 0, None);
+                    true
+                } else {
+                    false
+                }
+            }
+            Mnemonic::Fadd
+            | Mnemonic::Faddp
+            | Mnemonic::Fsub
+            | Mnemonic::Fsubp
+            | Mnemonic::Fsubr
+            | Mnemonic::Fsubrp
+            | Mnemonic::Fmul
+            | Mnemonic::Fmulp
+            | Mnemonic::Fdiv
+            | Mnemonic::Fdivp
+            | Mnemonic::Fdivr
+            | Mnemonic::Fdivrp => {
+                let base = match mn {
+                    Mnemonic::Fadd | Mnemonic::Faddp => "fadd",
+                    Mnemonic::Fsub | Mnemonic::Fsubp => "fsub",
+                    Mnemonic::Fsubr | Mnemonic::Fsubrp => "fsubr",
+                    Mnemonic::Fmul | Mnemonic::Fmulp => "fmul",
+                    Mnemonic::Fdiv | Mnemonic::Fdivp => "fdiv",
+                    _ => "fdivr",
+                };
+                let pop = matches!(
+                    mn,
+                    Mnemonic::Faddp
+                        | Mnemonic::Fsubp
+                        | Mnemonic::Fsubrp
+                        | Mnemonic::Fmulp
+                        | Mnemonic::Fdivp
+                        | Mnemonic::Fdivrp
+                );
+                if op0_is_mem {
+                    if let Some(a) = ctx.emit_mem_addr(&insn) {
+                        emit_x87(ctx, &format!("{base}_mem"), Some(a), msz, 0, None);
+                        true
+                    } else {
+                        false
+                    }
+                } else if pop {
+                    let i = op0_st.unwrap_or(1);
+                    emit_x87(ctx, &format!("{base}p"), None, 0, i, None);
+                    true
+                } else if op0_st == Some(0) {
+                    emit_x87(
+                        ctx,
+                        &format!("{base}_st0_sti"),
+                        None,
+                        0,
+                        op1_st.unwrap_or(1),
+                        None,
+                    );
+                    true
+                } else if let Some(i) = op0_st {
+                    emit_x87(ctx, &format!("{base}_sti_st0"), None, 0, i, None);
+                    true
+                } else {
+                    false
+                }
+            }
+            Mnemonic::Fiadd
+            | Mnemonic::Fisub
+            | Mnemonic::Fisubr
+            | Mnemonic::Fimul
+            | Mnemonic::Fidiv
+            | Mnemonic::Fidivr
+                if op0_is_mem =>
+            {
+                let op = match mn {
+                    Mnemonic::Fiadd => "fiadd",
+                    Mnemonic::Fisub => "fisub",
+                    Mnemonic::Fisubr => "fisubr",
+                    Mnemonic::Fimul => "fimul",
+                    Mnemonic::Fidiv => "fidiv",
+                    _ => "fidivr",
+                };
+                if let Some(a) = ctx.emit_mem_addr(&insn) {
+                    emit_x87(ctx, op, Some(a), msz, 0, None);
+                    true
+                } else {
+                    false
+                }
+            }
+            Mnemonic::Fchs => {
+                emit_x87(ctx, "fchs", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fabs => {
+                emit_x87(ctx, "fabs", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fsqrt => {
+                emit_x87(ctx, "fsqrt", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fsin => {
+                emit_x87(ctx, "fsin", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fcos => {
+                emit_x87(ctx, "fcos", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fsincos => {
+                emit_x87(ctx, "fsincos", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fptan => {
+                emit_x87(ctx, "fptan", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fpatan => {
+                emit_x87(ctx, "fpatan", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Frndint => {
+                emit_x87(ctx, "frndint", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fscale => {
+                emit_x87(ctx, "fscale", None, 0, 0, None);
+                true
+            }
+            Mnemonic::F2xm1 => {
+                emit_x87(ctx, "f2xm1", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fyl2x => {
+                emit_x87(ctx, "fyl2x", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fprem => {
+                emit_x87(ctx, "fprem", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fprem1 => {
+                emit_x87(ctx, "fprem1", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fxch => {
+                let i = if op0_st == Some(0) {
+                    op1_st.unwrap_or(1)
+                } else {
+                    op0_st.unwrap_or(1)
+                };
+                emit_x87(ctx, "fxch", None, 0, i, None);
+                true
+            }
+            Mnemonic::Fcom | Mnemonic::Fcomp | Mnemonic::Fucom | Mnemonic::Fucomp => {
+                let pop = matches!(mn, Mnemonic::Fcomp | Mnemonic::Fucomp);
+                if op0_is_mem {
+                    if let Some(a) = ctx.emit_mem_addr(&insn) {
+                        emit_x87(
+                            ctx,
+                            if pop { "fcomp_mem" } else { "fcom_mem" },
+                            Some(a),
+                            msz,
+                            0,
+                            None,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    let i = if op0_st == Some(0) {
+                        op1_st.unwrap_or(1)
+                    } else {
+                        op0_st.unwrap_or(1)
+                    };
+                    emit_x87(
+                        ctx,
+                        if pop { "fcomp_st" } else { "fcom_st" },
+                        None,
+                        0,
+                        i,
+                        None,
+                    );
+                    true
+                }
+            }
+            Mnemonic::Fcompp | Mnemonic::Fucompp => {
+                emit_x87(ctx, "fcompp", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fcomi | Mnemonic::Fcomip | Mnemonic::Fucomi | Mnemonic::Fucomip => {
+                let pop = matches!(mn, Mnemonic::Fcomip | Mnemonic::Fucomip);
+                let i = if op0_st == Some(0) {
+                    op1_st.unwrap_or(1)
+                } else {
+                    op0_st.unwrap_or(1)
+                };
+                let packed = ctx.fresh(Ty::Bits(64));
+                emit_x87(
+                    ctx,
+                    if pop { "fcomip" } else { "fcomi" },
+                    None,
+                    0,
+                    i,
+                    Some(packed),
+                );
+                let pa = LowerCtx::atom(packed);
+                let zf_b = ctx.emit_alu("and", 64, pa.clone(), Atom::int(1, 64));
+                let zf = ctx.emit_eq(64, zf_b, Atom::int(1, 64));
+                let pf_b = ctx.emit_alu("and", 64, pa.clone(), Atom::int(2, 64));
+                let pf = ctx.emit_eq(64, pf_b, Atom::int(2, 64));
+                let cf_b = ctx.emit_alu("and", 64, pa, Atom::int(4, 64));
+                let cf = ctx.emit_eq(64, cf_b, Atom::int(4, 64));
+                ctx.write_flag("ZF", Some(zf));
+                ctx.write_flag("PF", Some(pf));
+                ctx.write_flag("CF", Some(cf));
+                ctx.write_flag("OF", Some(Atom::bool(false)));
+                ctx.write_flag("SF", Some(Atom::bool(false)));
+                true
+            }
+            Mnemonic::Ftst => {
+                emit_x87(ctx, "ftst", None, 0, 0, None);
+                true
+            }
+            Mnemonic::Fxam => {
+                emit_x87(ctx, "fxam", None, 0, 0, None);
+                true
+            }
+            _ => false,
+        };
+        if handled {
+            return IcedLowerOutcome::Continue { next_pc };
+        }
         return IcedLowerOutcome::Unsupported {
             len: insn.len(),
             text: format!("x87:{desc}"),
@@ -486,8 +919,53 @@ pub fn try_lower_iced(
 
     // 1. NOP / ENDBR64 / Fences / PAUSE
     match mnem {
-        Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 => {
+        Mnemonic::Nop
+        | Mnemonic::Endbr64
+        | Mnemonic::Endbr32
+        | Mnemonic::Cld
+        | Mnemonic::Fninit
+        | Mnemonic::Finit
+        | Mnemonic::Wait
+        | Mnemonic::Fnclex
+        | Mnemonic::Fclex => {
             return IcedLowerOutcome::Continue { next_pc };
+        }
+        Mnemonic::Leave => {
+            if let Some(rbp) = ctx.read_gpr(Register::RBP) {
+                if ctx.write_gpr(Register::RSP, rbp.clone()).is_some() {
+                    let saved_rbp = ctx.fresh(Ty::Bits(64));
+                    ctx.effects.push(Effect::Load {
+                        out: saved_rbp,
+                        addr: rbp.clone(),
+                    });
+                    let new_rsp = ctx.emit_alu("add", 64, rbp, Atom::int(8, 64));
+                    if ctx.write_gpr(Register::RSP, new_rsp).is_some()
+                        && ctx
+                            .write_gpr(Register::RBP, LowerCtx::atom(saved_rbp))
+                            .is_some()
+                    {
+                        return IcedLowerOutcome::Continue { next_pc };
+                    }
+                }
+            }
+        }
+        Mnemonic::Fnstcw | Mnemonic::Fstcw => {
+            if ctx
+                .write_scalar_op(&insn, 0, Atom::int(0x037F, 16))
+                .is_some()
+            {
+                return IcedLowerOutcome::Continue { next_pc };
+            }
+        }
+        Mnemonic::Fldcw => {
+            if ctx.read_scalar_op(&insn, 0, 16).is_some() {
+                return IcedLowerOutcome::Continue { next_pc };
+            }
+        }
+        Mnemonic::Fnstsw | Mnemonic::Fstsw => {
+            if ctx.write_scalar_op(&insn, 0, Atom::int(0, 16)).is_some() {
+                return IcedLowerOutcome::Continue { next_pc };
+            }
         }
         Mnemonic::Ret => {
             return IcedLowerOutcome::Ret;
@@ -808,6 +1286,141 @@ pub fn try_lower_iced(
                 }
             }
         }
+        Mnemonic::Rol | Mnemonic::Ror => {
+            if let Some(w) = LowerCtx::scalar_op_width(&insn, 0) {
+                if let Some(src) = ctx.read_scalar_op(&insn, 0, w) {
+                    let mask = u64::from(w - 1);
+                    let cnt_raw = match insn.op_kind(1) {
+                        OpKind::Immediate8 => Some(Atom::int(u64::from(insn.immediate8()), w)),
+                        OpKind::Register => Some(ctx.read_gpr_by_name("rcx", w)),
+                        _ => None,
+                    };
+                    if let Some(cnt_r) = cnt_raw {
+                        let cnt = ctx.emit_alu("and", w, cnt_r, Atom::int(mask, w));
+                        let inv = ctx.emit_alu("sub", w, Atom::int(u64::from(w), w), cnt.clone());
+                        let inv_m = ctx.emit_alu("and", w, inv, Atom::int(mask, w));
+                        let res = if mnem == Mnemonic::Rol {
+                            let l = ctx.emit_alu("shl", w, src.clone(), cnt.clone());
+                            let r = ctx.emit_alu("lshr", w, src.clone(), inv_m);
+                            let rot = ctx.emit_alu("or", w, l, r);
+                            let is_zero = ctx.emit_eq(w, cnt, Atom::int(0, w));
+                            ctx.emit_select(w, is_zero, src, rot)
+                        } else {
+                            let r = ctx.emit_alu("lshr", w, src.clone(), cnt.clone());
+                            let l = ctx.emit_alu("shl", w, src.clone(), inv_m);
+                            let rot = ctx.emit_alu("or", w, r, l);
+                            let is_zero = ctx.emit_eq(w, cnt, Atom::int(0, w));
+                            ctx.emit_select(w, is_zero, src, rot)
+                        };
+                        if ctx.write_scalar_op(&insn, 0, res).is_some() {
+                            return IcedLowerOutcome::Continue { next_pc };
+                        }
+                    }
+                }
+            }
+        }
+        Mnemonic::Bsf | Mnemonic::Bsr => {
+            if let Some(w) = LowerCtx::scalar_op_width(&insn, 0) {
+                if let (Some(dst_old), Some(src)) = (
+                    ctx.read_scalar_op(&insn, 0, w),
+                    ctx.read_scalar_op(&insn, 1, w),
+                ) {
+                    let is_zero = ctx.emit_eq(w, src.clone(), Atom::int(0, w));
+                    ctx.write_flag("ZF", Some(is_zero.clone()));
+                    let out = ctx.fresh(Ty::Bits(w));
+                    ctx.effects.push(Effect::BitOp {
+                        out,
+                        bit_op: if mnem == Mnemonic::Bsf {
+                            "ctz".into()
+                        } else {
+                            "clz".into()
+                        },
+                        src,
+                    });
+                    let computed = if mnem == Mnemonic::Bsf {
+                        LowerCtx::atom(out)
+                    } else {
+                        ctx.emit_alu(
+                            "sub",
+                            w,
+                            Atom::int(u64::from(w - 1), w),
+                            LowerCtx::atom(out),
+                        )
+                    };
+                    let res = ctx.emit_select(w, is_zero, dst_old, computed);
+                    if ctx.write_scalar_op(&insn, 0, res).is_some() {
+                        return IcedLowerOutcome::Continue { next_pc };
+                    }
+                }
+            }
+        }
+        Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => {
+            if let Some(w) = LowerCtx::scalar_op_width(&insn, 0) {
+                if let Some(src) = ctx.read_scalar_op(&insn, 0, w) {
+                    let bit_raw = match insn.op_kind(1) {
+                        OpKind::Immediate8 => Some(Atom::int(u64::from(insn.immediate8()), w)),
+                        OpKind::Register => ctx.read_scalar_op(&insn, 1, w),
+                        _ => None,
+                    };
+                    if let Some(br) = bit_raw {
+                        let bit_idx = ctx.emit_alu("and", w, br, Atom::int(u64::from(w - 1), w));
+                        let shifted = ctx.emit_alu("lshr", w, src.clone(), bit_idx.clone());
+                        let bit_val = ctx.emit_alu("and", w, shifted, Atom::int(1, w));
+                        let is_one = ctx.emit_eq(w, bit_val, Atom::int(1, w));
+                        ctx.write_flag("CF", Some(is_one));
+                        if mnem != Mnemonic::Bt {
+                            let mask = ctx.emit_alu("shl", w, Atom::int(1, w), bit_idx);
+                            let updated = match mnem {
+                                Mnemonic::Bts => ctx.emit_alu("or", w, src, mask),
+                                Mnemonic::Btc => ctx.emit_alu("xor", w, src, mask),
+                                _ => {
+                                    let all1 = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+                                    let nmask = ctx.emit_alu("xor", w, mask, Atom::int(all1, w));
+                                    ctx.emit_alu("and", w, src, nmask)
+                                }
+                            };
+                            if ctx.write_scalar_op(&insn, 0, updated).is_some() {
+                                return IcedLowerOutcome::Continue { next_pc };
+                            }
+                        } else {
+                            return IcedLowerOutcome::Continue { next_pc };
+                        }
+                    }
+                }
+            }
+        }
+        Mnemonic::Inc | Mnemonic::Dec => {
+            if let Some(w) = LowerCtx::scalar_op_width(&insn, 0) {
+                if let Some(src) = ctx.read_scalar_op(&insn, 0, w) {
+                    let out = ctx.fresh(Ty::Bits(w));
+                    let zf = ctx.fresh(Ty::Bool);
+                    let sf = ctx.fresh(Ty::Bool);
+                    let pf = ctx.fresh(Ty::Bool);
+                    let of = ctx.fresh(Ty::Bool);
+                    let alu = if mnem == Mnemonic::Inc { "add" } else { "sub" };
+                    ctx.effects.push(Effect::Alu {
+                        out,
+                        alu: alu.into(),
+                        lhs: src,
+                        rhs: Atom::int(1, w),
+                        flags: vec![
+                            ("zero".into(), zf),
+                            ("sign".into(), sf),
+                            ("parity".into(), pf),
+                            ("overflow".into(), of),
+                        ],
+                    });
+                    // INC/DEC preserve CF per x86-64 ISA
+                    ctx.write_flag("ZF", Some(LowerCtx::atom(zf)));
+                    ctx.write_flag("SF", Some(LowerCtx::atom(sf)));
+                    ctx.write_flag("PF", Some(LowerCtx::atom(pf)));
+                    ctx.write_flag("OF", Some(LowerCtx::atom(of)));
+                    if ctx.write_scalar_op(&insn, 0, LowerCtx::atom(out)).is_some() {
+                        return IcedLowerOutcome::Continue { next_pc };
+                    }
+                }
+            }
+        }
         Mnemonic::Mulx => {
             if let Some(w) = LowerCtx::scalar_op_width(&insn, 0) {
                 let rdx = ctx.read_gpr_by_name("rdx", w);
@@ -992,6 +1605,88 @@ pub fn try_lower_iced(
             }
         }
     }
+    if insn.has_lock_prefix()
+        && insn.op_kind(0) == OpKind::Memory
+        && matches!(
+            mnem,
+            Mnemonic::Add
+                | Mnemonic::Sub
+                | Mnemonic::And
+                | Mnemonic::Or
+                | Mnemonic::Xor
+                | Mnemonic::Inc
+                | Mnemonic::Dec
+        )
+    {
+        if let Some(w) = LowerCtx::scalar_op_width(&insn, 0) {
+            let rmw_op = match mnem {
+                Mnemonic::Add | Mnemonic::Inc => "add",
+                Mnemonic::Sub | Mnemonic::Dec => "sub",
+                Mnemonic::And => "and",
+                Mnemonic::Or => "or",
+                _ => "xor",
+            };
+            let src_opt = if matches!(mnem, Mnemonic::Inc | Mnemonic::Dec) {
+                Some(Atom::int(1, w))
+            } else {
+                ctx.read_scalar_op(&insn, 1, w)
+            };
+            if let (Some(addr), Some(src)) = (ctx.emit_mem_addr(&insn), src_opt) {
+                let old = ctx.fresh(Ty::Bits(w));
+                ctx.effects.push(Effect::AtomicRmw {
+                    out: old,
+                    rmw_op: rmw_op.into(),
+                    addr,
+                    src: src.clone(),
+                });
+                // Compute architectural flags from (old op src)
+                let res = ctx.fresh(Ty::Bits(w));
+                let zf = ctx.fresh(Ty::Bool);
+                let sf = ctx.fresh(Ty::Bool);
+                let pf = ctx.fresh(Ty::Bool);
+                let mut flags = vec![
+                    ("zero".into(), zf),
+                    ("sign".into(), sf),
+                    ("parity".into(), pf),
+                ];
+                let cf_v = if matches!(mnem, Mnemonic::Add | Mnemonic::Sub) {
+                    let cf = ctx.fresh(Ty::Bool);
+                    let of = ctx.fresh(Ty::Bool);
+                    flags.push((
+                        if mnem == Mnemonic::Add {
+                            "carry"
+                        } else {
+                            "borrow"
+                        }
+                        .into(),
+                        cf,
+                    ));
+                    flags.push(("overflow".into(), of));
+                    Some((cf, of))
+                } else {
+                    None
+                };
+                ctx.effects.push(Effect::Alu {
+                    out: res,
+                    alu: rmw_op.into(),
+                    lhs: LowerCtx::atom(old),
+                    rhs: src,
+                    flags,
+                });
+                ctx.write_flag("ZF", Some(LowerCtx::atom(zf)));
+                ctx.write_flag("SF", Some(LowerCtx::atom(sf)));
+                ctx.write_flag("PF", Some(LowerCtx::atom(pf)));
+                if let Some((cf, of)) = cf_v {
+                    ctx.write_flag("CF", Some(LowerCtx::atom(cf)));
+                    ctx.write_flag("OF", Some(LowerCtx::atom(of)));
+                } else if matches!(mnem, Mnemonic::And | Mnemonic::Or | Mnemonic::Xor) {
+                    ctx.write_flag("CF", Some(Atom::bool(false)));
+                    ctx.write_flag("OF", Some(Atom::bool(false)));
+                }
+                return IcedLowerOutcome::Continue { next_pc };
+            }
+        }
+    }
     if mnem == Mnemonic::Xadd && insn.op_count() == 2 {
         if let Some(w) = LowerCtx::scalar_op_width(&insn, 0) {
             if insn.op_kind(0) == OpKind::Memory {
@@ -1043,10 +1738,14 @@ pub fn try_lower_iced(
         mnem,
         Mnemonic::Movaps
             | Mnemonic::Movups
+            | Mnemonic::Movapd
+            | Mnemonic::Movupd
             | Mnemonic::Movdqa
             | Mnemonic::Movdqu
             | Mnemonic::Vmovaps
             | Mnemonic::Vmovups
+            | Mnemonic::Vmovapd
+            | Mnemonic::Vmovupd
             | Mnemonic::Vmovdqa
             | Mnemonic::Vmovdqu
     ) && insn.op_count() == 2
@@ -1217,8 +1916,457 @@ pub fn try_lower_iced(
         }
     }
 
+    // 9d-v3. Packed integer shifts by immediate or vector count (PSLLW/D/Q, PSRLW/D/Q, PSRAW/D + VEX)
+    if let Some((sop, elem_bits)) = match mnem {
+        Mnemonic::Psllw | Mnemonic::Vpsllw => Some(("shl", 16u8)),
+        Mnemonic::Pslld | Mnemonic::Vpslld => Some(("shl", 32u8)),
+        Mnemonic::Psllq | Mnemonic::Vpsllq => Some(("shl", 64u8)),
+        Mnemonic::Psrlw | Mnemonic::Vpsrlw => Some(("lshr", 16u8)),
+        Mnemonic::Psrld | Mnemonic::Vpsrld => Some(("lshr", 32u8)),
+        Mnemonic::Psrlq | Mnemonic::Vpsrlq => Some(("lshr", 64u8)),
+        Mnemonic::Psraw | Mnemonic::Vpsraw => Some(("ashr", 16u8)),
+        Mnemonic::Psrad | Mnemonic::Vpsrad => Some(("ashr", 32u8)),
+        _ => None,
+    } {
+        let (src_idx, cnt_idx) = if insn.op_count() == 3 { (1, 2) } else { (0, 1) };
+        if insn.op_kind(cnt_idx) == OpKind::Immediate8 {
+            if let Some(src) = ctx.read_vec_op(&insn, src_idx, vec_width) {
+                let out = ctx.vfresh();
+                ctx.effects.push(Effect::VIntShift {
+                    out,
+                    sop: sop.into(),
+                    elem_bits,
+                    width: vec_width,
+                    src,
+                    count: Atom::int(u64::from(insn.immediate8()), 64),
+                });
+                if ctx.write_vec_op(&insn, 0, out, vec_width, is_vex).is_some() {
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
+        }
+    }
+
     // 9e. Shuffles & Broadcasts (PSHUFD/VPSHUFD, PSHUFB/VPSHUFB, VPBROADCASTD/Q, VPERM2I128)
     match mnem {
+        Mnemonic::Packuswb
+        | Mnemonic::Vpackuswb
+        | Mnemonic::Packsswb
+        | Mnemonic::Vpacksswb
+        | Mnemonic::Packssdw
+        | Mnemonic::Vpackssdw
+        | Mnemonic::Packusdw
+        | Mnemonic::Vpackusdw
+        | Mnemonic::Punpcklbw
+        | Mnemonic::Vpunpcklbw
+        | Mnemonic::Punpcklwd
+        | Mnemonic::Vpunpcklwd
+        | Mnemonic::Punpckldq
+        | Mnemonic::Vpunpckldq
+        | Mnemonic::Unpcklps
+        | Mnemonic::Vunpcklps
+        | Mnemonic::Punpcklqdq
+        | Mnemonic::Vpunpcklqdq
+        | Mnemonic::Unpcklpd
+        | Mnemonic::Vunpcklpd
+        | Mnemonic::Punpckhbw
+        | Mnemonic::Vpunpckhbw
+        | Mnemonic::Punpckhwd
+        | Mnemonic::Vpunpckhwd
+        | Mnemonic::Punpckhdq
+        | Mnemonic::Vpunpckhdq
+        | Mnemonic::Unpckhps
+        | Mnemonic::Vunpckhps
+        | Mnemonic::Punpckhqdq
+        | Mnemonic::Vpunpckhqdq
+        | Mnemonic::Unpckhpd
+        | Mnemonic::Vunpckhpd
+        | Mnemonic::Movlhps
+        | Mnemonic::Vmovlhps
+        | Mnemonic::Movhlps
+        | Mnemonic::Vmovhlps => {
+            let (li, ri) = if insn.op_count() == 3 { (1, 2) } else { (0, 1) };
+            let kind = match mnem {
+                Mnemonic::Packuswb | Mnemonic::Vpackuswb => "packuswb",
+                Mnemonic::Packsswb | Mnemonic::Vpacksswb => "packsswb",
+                Mnemonic::Packssdw | Mnemonic::Vpackssdw => "packssdw",
+                Mnemonic::Packusdw | Mnemonic::Vpackusdw => "packusdw",
+                Mnemonic::Punpcklbw | Mnemonic::Vpunpcklbw => "punpcklbw",
+                Mnemonic::Punpcklwd | Mnemonic::Vpunpcklwd => "punpcklwd",
+                Mnemonic::Punpckldq
+                | Mnemonic::Vpunpckldq
+                | Mnemonic::Unpcklps
+                | Mnemonic::Vunpcklps => "punpckldq",
+                Mnemonic::Punpcklqdq
+                | Mnemonic::Vpunpcklqdq
+                | Mnemonic::Unpcklpd
+                | Mnemonic::Vunpcklpd => "punpcklqdq",
+                Mnemonic::Punpckhbw | Mnemonic::Vpunpckhbw => "punpckhbw",
+                Mnemonic::Punpckhwd | Mnemonic::Vpunpckhwd => "punpckhwd",
+                Mnemonic::Punpckhdq
+                | Mnemonic::Vpunpckhdq
+                | Mnemonic::Unpckhps
+                | Mnemonic::Vunpckhps => "punpckhdq",
+                Mnemonic::Punpckhqdq
+                | Mnemonic::Vpunpckhqdq
+                | Mnemonic::Unpckhpd
+                | Mnemonic::Vunpckhpd => "punpckhqdq",
+                Mnemonic::Movlhps | Mnemonic::Vmovlhps => "movlhps",
+                _ => "movhlps",
+            };
+            if let (Some(l), Some(r)) = (
+                ctx.read_vec_op(&insn, li, vec_width),
+                ctx.read_vec_op(&insn, ri, vec_width),
+            ) {
+                let out = ctx.vfresh();
+                ctx.effects.push(Effect::VShuffle {
+                    out,
+                    kind: kind.into(),
+                    width: vec_width,
+                    lhs: l,
+                    rhs: r,
+                    imm8: 0,
+                });
+                if ctx.write_vec_op(&insn, 0, out, vec_width, is_vex).is_some() {
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
+        }
+        Mnemonic::Pextrw | Mnemonic::Vpextrw => {
+            if insn.op_kind(0) == OpKind::Register {
+                if let Some(src) = ctx.read_vec_op(&insn, 1, 128) {
+                    let out = ctx.fresh(Ty::Bits(64));
+                    ctx.effects.push(Effect::VPextrW {
+                        out,
+                        src,
+                        imm8: insn.immediate8() & 7,
+                    });
+                    if ctx
+                        .write_gpr(
+                            insn.op0_register(),
+                            Atom::Value {
+                                id: out.id,
+                                ty: out.ty,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return IcedLowerOutcome::Continue { next_pc };
+                    }
+                }
+            }
+        }
+        Mnemonic::Vextracti128 | Mnemonic::Vextractf128 => {
+            if let Some(src) = ctx.read_vec_op(&insn, 1, 256) {
+                let imm = insn.immediate8() & 1;
+                let out = ctx.vfresh();
+                // perm2i128 with imm8 = 0x80 | imm places lane `imm` in low 128 bits and zeros high 128 bits.
+                ctx.effects.push(Effect::VShuffle {
+                    out,
+                    kind: "perm2i128".into(),
+                    width: 256,
+                    lhs: src,
+                    rhs: src,
+                    imm8: 0x80 | imm,
+                });
+                if ctx.write_vec_op(&insn, 0, out, 128, true).is_some() {
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
+        }
+        Mnemonic::Psadbw
+        | Mnemonic::Vpsadbw
+        | Mnemonic::Aesenc
+        | Mnemonic::Vaesenc
+        | Mnemonic::Aesenclast
+        | Mnemonic::Vaesenclast
+        | Mnemonic::Aesdec
+        | Mnemonic::Vaesdec
+        | Mnemonic::Aesdeclast
+        | Mnemonic::Vaesdeclast => {
+            let (li, ri) = if insn.op_count() == 3 { (1, 2) } else { (0, 1) };
+            let kind = match mnem {
+                Mnemonic::Psadbw | Mnemonic::Vpsadbw => "psadbw",
+                Mnemonic::Aesenc | Mnemonic::Vaesenc => "aesenc",
+                Mnemonic::Aesenclast | Mnemonic::Vaesenclast => "aesenclast",
+                Mnemonic::Aesdec | Mnemonic::Vaesdec => "aesdec",
+                _ => "aesdeclast",
+            };
+            if let (Some(l), Some(r)) = (
+                ctx.read_vec_op(&insn, li, vec_width),
+                ctx.read_vec_op(&insn, ri, vec_width),
+            ) {
+                let out = ctx.vfresh();
+                ctx.effects.push(Effect::VShuffle {
+                    out,
+                    kind: kind.into(),
+                    width: vec_width,
+                    lhs: l,
+                    rhs: r,
+                    imm8: 0,
+                });
+                if ctx.write_vec_op(&insn, 0, out, vec_width, is_vex).is_some() {
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
+        }
+        Mnemonic::Aesimc
+        | Mnemonic::Vaesimc
+        | Mnemonic::Aeskeygenassist
+        | Mnemonic::Vaeskeygenassist => {
+            let kind = match mnem {
+                Mnemonic::Aesimc | Mnemonic::Vaesimc => "aesimc",
+                _ => "aeskeygenassist",
+            };
+            let imm8 = if matches!(mnem, Mnemonic::Aeskeygenassist | Mnemonic::Vaeskeygenassist) {
+                insn.immediate8()
+            } else {
+                0
+            };
+            if let Some(src) = ctx.read_vec_op(&insn, 1, vec_width) {
+                let out = ctx.vfresh();
+                ctx.effects.push(Effect::VShuffle {
+                    out,
+                    kind: kind.into(),
+                    width: vec_width,
+                    lhs: src,
+                    rhs: src,
+                    imm8,
+                });
+                if ctx.write_vec_op(&insn, 0, out, vec_width, is_vex).is_some() {
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
+        }
+        Mnemonic::Shufps
+        | Mnemonic::Vshufps
+        | Mnemonic::Shufpd
+        | Mnemonic::Vshufpd
+        | Mnemonic::Palignr
+        | Mnemonic::Vpalignr
+        | Mnemonic::Pclmulqdq
+        | Mnemonic::Vpclmulqdq => {
+            let (li, ri) = if insn.op_count() == 4 { (1, 2) } else { (0, 1) };
+            let kind = match mnem {
+                Mnemonic::Shufps | Mnemonic::Vshufps => "shufps",
+                Mnemonic::Shufpd | Mnemonic::Vshufpd => "shufpd",
+                Mnemonic::Pclmulqdq | Mnemonic::Vpclmulqdq => "pclmulqdq",
+                _ => "palignr",
+            };
+            if let (Some(l), Some(r)) = (
+                ctx.read_vec_op(&insn, li, vec_width),
+                ctx.read_vec_op(&insn, ri, vec_width),
+            ) {
+                let out = ctx.vfresh();
+                ctx.effects.push(Effect::VShuffle {
+                    out,
+                    kind: kind.into(),
+                    width: vec_width,
+                    lhs: l,
+                    rhs: r,
+                    imm8: insn.immediate8(),
+                });
+                if ctx.write_vec_op(&insn, 0, out, vec_width, is_vex).is_some() {
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
+        }
+        Mnemonic::Pshuflw
+        | Mnemonic::Vpshuflw
+        | Mnemonic::Pshufhw
+        | Mnemonic::Vpshufhw
+        | Mnemonic::Movddup
+        | Mnemonic::Vmovddup
+        | Mnemonic::Movsldup
+        | Mnemonic::Vmovsldup
+        | Mnemonic::Movshdup
+        | Mnemonic::Vmovshdup => {
+            let kind = match mnem {
+                Mnemonic::Pshuflw | Mnemonic::Vpshuflw => "pshuflw",
+                Mnemonic::Pshufhw | Mnemonic::Vpshufhw => "pshufhw",
+                Mnemonic::Movddup | Mnemonic::Vmovddup => "movddup",
+                Mnemonic::Movsldup | Mnemonic::Vmovsldup => "movsldup",
+                _ => "movshdup",
+            };
+            let imm8 = if matches!(
+                mnem,
+                Mnemonic::Pshuflw | Mnemonic::Vpshuflw | Mnemonic::Pshufhw | Mnemonic::Vpshufhw
+            ) {
+                insn.immediate8()
+            } else {
+                0
+            };
+            if let Some(src) = ctx.read_vec_op(&insn, 1, vec_width) {
+                let out = ctx.vfresh();
+                ctx.effects.push(Effect::VShuffle {
+                    out,
+                    kind: kind.into(),
+                    width: vec_width,
+                    lhs: src,
+                    rhs: src,
+                    imm8,
+                });
+                if ctx.write_vec_op(&insn, 0, out, vec_width, is_vex).is_some() {
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
+        }
+        Mnemonic::Psrldq | Mnemonic::Vpsrldq | Mnemonic::Pslldq | Mnemonic::Vpslldq => {
+            let src_idx = if insn.op_count() == 3 { 1 } else { 0 };
+            let kind = if matches!(mnem, Mnemonic::Psrldq | Mnemonic::Vpsrldq) {
+                "psrldq"
+            } else {
+                "pslldq"
+            };
+            if let Some(src) = ctx.read_vec_op(&insn, src_idx, vec_width) {
+                let out = ctx.vfresh();
+                ctx.effects.push(Effect::VShuffle {
+                    out,
+                    kind: kind.into(),
+                    width: vec_width,
+                    lhs: src,
+                    rhs: src,
+                    imm8: insn.immediate8(),
+                });
+                if ctx.write_vec_op(&insn, 0, out, vec_width, is_vex).is_some() {
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
+        }
+        Mnemonic::Pmuludq
+        | Mnemonic::Vpmuludq
+        | Mnemonic::Pmuldq
+        | Mnemonic::Vpmuldq
+        | Mnemonic::Pmulhw
+        | Mnemonic::Vpmulhw
+        | Mnemonic::Pmulhuw
+        | Mnemonic::Vpmulhuw
+        | Mnemonic::Pmaddwd
+        | Mnemonic::Vpmaddwd
+        | Mnemonic::Haddpd
+        | Mnemonic::Vhaddpd
+        | Mnemonic::Haddps
+        | Mnemonic::Vhaddps
+        | Mnemonic::Hsubpd
+        | Mnemonic::Vhsubpd
+        | Mnemonic::Hsubps
+        | Mnemonic::Vhsubps
+        | Mnemonic::Paddsb
+        | Mnemonic::Vpaddsb
+        | Mnemonic::Paddsw
+        | Mnemonic::Vpaddsw
+        | Mnemonic::Paddusb
+        | Mnemonic::Vpaddusb
+        | Mnemonic::Paddusw
+        | Mnemonic::Vpaddusw
+        | Mnemonic::Psubsb
+        | Mnemonic::Vpsubsb
+        | Mnemonic::Psubsw
+        | Mnemonic::Vpsubsw
+        | Mnemonic::Psubusb
+        | Mnemonic::Vpsubusb
+        | Mnemonic::Psubusw
+        | Mnemonic::Vpsubusw => {
+            let (li, ri) = if insn.op_count() == 3 { (1, 2) } else { (0, 1) };
+            let kind = match mnem {
+                Mnemonic::Pmuludq | Mnemonic::Vpmuludq => "pmuludq",
+                Mnemonic::Pmuldq | Mnemonic::Vpmuldq => "pmuldq",
+                Mnemonic::Pmulhw | Mnemonic::Vpmulhw => "pmulhw",
+                Mnemonic::Pmulhuw | Mnemonic::Vpmulhuw => "pmulhuw",
+                Mnemonic::Pmaddwd | Mnemonic::Vpmaddwd => "pmaddwd",
+                Mnemonic::Haddpd | Mnemonic::Vhaddpd => "haddpd",
+                Mnemonic::Haddps | Mnemonic::Vhaddps => "haddps",
+                Mnemonic::Hsubpd | Mnemonic::Vhsubpd => "hsubpd",
+                Mnemonic::Hsubps | Mnemonic::Vhsubps => "hsubps",
+                Mnemonic::Paddsb | Mnemonic::Vpaddsb => "paddsb",
+                Mnemonic::Paddsw | Mnemonic::Vpaddsw => "paddsw",
+                Mnemonic::Paddusb | Mnemonic::Vpaddusb => "paddusb",
+                Mnemonic::Paddusw | Mnemonic::Vpaddusw => "paddusw",
+                Mnemonic::Psubsb | Mnemonic::Vpsubsb => "psubsb",
+                Mnemonic::Psubsw | Mnemonic::Vpsubsw => "psubsw",
+                Mnemonic::Psubusb | Mnemonic::Vpsubusb => "psubusb",
+                _ => "psubusw",
+            };
+            if let (Some(l), Some(r)) = (
+                ctx.read_vec_op(&insn, li, vec_width),
+                ctx.read_vec_op(&insn, ri, vec_width),
+            ) {
+                let out = ctx.vfresh();
+                ctx.effects.push(Effect::VShuffle {
+                    out,
+                    kind: kind.into(),
+                    width: vec_width,
+                    lhs: l,
+                    rhs: r,
+                    imm8: 0,
+                });
+                if ctx.write_vec_op(&insn, 0, out, vec_width, is_vex).is_some() {
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
+        }
+        Mnemonic::Cvtdq2pd
+        | Mnemonic::Vcvtdq2pd
+        | Mnemonic::Cvtdq2ps
+        | Mnemonic::Vcvtdq2ps
+        | Mnemonic::Cvtpd2dq
+        | Mnemonic::Vcvtpd2dq
+        | Mnemonic::Cvttpd2dq
+        | Mnemonic::Vcvttpd2dq
+        | Mnemonic::Cvtps2dq
+        | Mnemonic::Vcvtps2dq
+        | Mnemonic::Cvttps2dq
+        | Mnemonic::Vcvttps2dq
+        | Mnemonic::Cvtps2pd
+        | Mnemonic::Vcvtps2pd
+        | Mnemonic::Cvtpd2ps
+        | Mnemonic::Vcvtpd2ps => {
+            let kind = match mnem {
+                Mnemonic::Cvtdq2pd | Mnemonic::Vcvtdq2pd => "cvtdq2pd",
+                Mnemonic::Cvtdq2ps | Mnemonic::Vcvtdq2ps => "cvtdq2ps",
+                Mnemonic::Cvtpd2dq | Mnemonic::Vcvtpd2dq => "cvtpd2dq",
+                Mnemonic::Cvttpd2dq | Mnemonic::Vcvttpd2dq => "cvttpd2dq",
+                Mnemonic::Cvtps2dq | Mnemonic::Vcvtps2dq => "cvtps2dq",
+                Mnemonic::Cvttps2dq | Mnemonic::Vcvttps2dq => "cvttps2dq",
+                Mnemonic::Cvtps2pd | Mnemonic::Vcvtps2pd => "cvtps2pd",
+                _ => "cvtpd2ps",
+            };
+            let src_w = if matches!(
+                mnem,
+                Mnemonic::Cvtdq2pd | Mnemonic::Vcvtdq2pd | Mnemonic::Cvtps2pd | Mnemonic::Vcvtps2pd
+            ) {
+                128
+            } else {
+                vec_width
+            };
+            let dst_w = if matches!(
+                mnem,
+                Mnemonic::Cvtpd2dq
+                    | Mnemonic::Vcvtpd2dq
+                    | Mnemonic::Cvttpd2dq
+                    | Mnemonic::Vcvttpd2dq
+                    | Mnemonic::Cvtpd2ps
+                    | Mnemonic::Vcvtpd2ps
+            ) {
+                128
+            } else {
+                vec_width
+            };
+            if let Some(src) = ctx.read_vec_op(&insn, 1, src_w) {
+                let out = ctx.vfresh();
+                ctx.effects.push(Effect::VShuffle {
+                    out,
+                    kind: kind.into(),
+                    width: vec_width,
+                    lhs: src,
+                    rhs: src,
+                    imm8: 0,
+                });
+                if ctx.write_vec_op(&insn, 0, out, dst_w, is_vex).is_some() {
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
+        }
         Mnemonic::Pshufd | Mnemonic::Vpshufd => {
             if let Some(src) = ctx.read_vec_op(&insn, 1, vec_width) {
                 let imm8 = insn.immediate8();

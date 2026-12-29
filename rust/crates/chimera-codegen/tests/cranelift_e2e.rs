@@ -4,7 +4,10 @@
 //! and compared directly against the `chimera-ir` interpreter oracle.
 
 use chimera_codegen::{compile_aarch64_object, link_aarch64_binary, CraneliftConfig};
-use chimera_ir::{evaluate, EvalOptions, Program, Segment};
+use chimera_ir::{
+    evaluate, Atom, Block, Effect, EvalOptions, Key, Program, RegDecl, Segment, Stack, Terminator,
+    Ty, Value,
+};
 use chimera_lift::{lift_image, BinaryFormat, LiftConfig, LoadedImage};
 use chimera_opt::optimize_program;
 use std::path::{Path, PathBuf};
@@ -335,6 +338,7 @@ fn cranelift_android_pic_object_emits_valid_aarch64_elf() {
     let cfg = CraneliftConfig {
         android: true,
         opt_level: "speed",
+        ..Default::default()
     };
     let artifact =
         compile_aarch64_object(&lifted.program, &cfg).expect("compile Android PIC object");
@@ -401,4 +405,316 @@ fn cranelift_e2e_scalar_f32_imul_idiv_rep_stos_matches_interpreter() {
 
     let (native_status, _) = compile_link_and_run_aarch64("star_ops", &lifted.program);
     assert_eq!(native_status, i32::from(oracle.status));
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Linux ELF execution requires qemu-user"
+)]
+fn cranelift_e2e_multi_region_modular_execution_matches_interpreter() {
+    // 10-block program with loop + cross-region jumps compiled with region_budget = 2
+    // so multiple independent Cranelift region functions + `.Lchimera_pc_table` O(log N)
+    // binary-search trampoline are exercised end-to-end on AArch64 under QEMU.
+    let mut blocks = Vec::new();
+    // Block 0: rax = 0, rcx = 10 -> goto block 1
+    blocks.push(Block {
+        key: Key {
+            pc: 0x401000,
+            context: vec![],
+        },
+        effects: vec![
+            Effect::WriteReg {
+                reg: "rax".into(),
+                src: Atom::int(0, 64),
+                policy: "replace".into(),
+                lsb: 0,
+            },
+            Effect::WriteReg {
+                reg: "rcx".into(),
+                src: Atom::int(10, 64),
+                policy: "replace".into(),
+                lsb: 0,
+            },
+        ],
+        terminator: Terminator::Goto {
+            target: Key {
+                pc: 0x401010,
+                context: vec![],
+            },
+        },
+    });
+    // Blocks 1..=8: chain across regions adding 1..=8 to rax via loop
+    for i in 1u64..=8 {
+        let pc = 0x401000 + i * 0x10;
+        let next_pc = 0x401000 + (i + 1) * 0x10;
+        blocks.push(Block {
+            key: Key {
+                pc,
+                context: vec![],
+            },
+            effects: vec![
+                Effect::ReadReg {
+                    out: Value {
+                        id: 0,
+                        ty: Ty::Bits(64),
+                    },
+                    reg: "rax".into(),
+                    lsb: 0,
+                },
+                Effect::Alu {
+                    out: Value {
+                        id: 1,
+                        ty: Ty::Bits(64),
+                    },
+                    alu: "add".into(),
+                    lhs: Atom::Value {
+                        id: 0,
+                        ty: Ty::Bits(64),
+                    },
+                    rhs: Atom::int(i, 64),
+                    flags: vec![],
+                },
+                Effect::WriteReg {
+                    reg: "rax".into(),
+                    src: Atom::Value {
+                        id: 1,
+                        ty: Ty::Bits(64),
+                    },
+                    policy: "replace".into(),
+                    lsb: 0,
+                },
+            ],
+            terminator: Terminator::Goto {
+                target: Key {
+                    pc: next_pc,
+                    context: vec![],
+                },
+            },
+        });
+    }
+    // Block 9: decrement rcx, if rcx != 0 loop back to block 1, else exit(rax)
+    blocks.push(Block {
+        key: Key {
+            pc: 0x401090,
+            context: vec![],
+        },
+        effects: vec![
+            Effect::ReadReg {
+                out: Value {
+                    id: 0,
+                    ty: Ty::Bits(64),
+                },
+                reg: "rcx".into(),
+                lsb: 0,
+            },
+            Effect::Alu {
+                out: Value {
+                    id: 1,
+                    ty: Ty::Bits(64),
+                },
+                alu: "sub".into(),
+                lhs: Atom::Value {
+                    id: 0,
+                    ty: Ty::Bits(64),
+                },
+                rhs: Atom::int(1, 64),
+                flags: vec![(
+                    "zero".into(),
+                    Value {
+                        id: 2,
+                        ty: Ty::Bool,
+                    },
+                )],
+            },
+            Effect::WriteReg {
+                reg: "rcx".into(),
+                src: Atom::Value {
+                    id: 1,
+                    ty: Ty::Bits(64),
+                },
+                policy: "replace".into(),
+                lsb: 0,
+            },
+        ],
+        terminator: Terminator::Branch {
+            cond: Atom::Value {
+                id: 2,
+                ty: Ty::Bool,
+            },
+            yes: Key {
+                pc: 0x4010a0,
+                context: vec![],
+            },
+            no: Key {
+                pc: 0x401010,
+                context: vec![],
+            },
+        },
+    });
+    // Block 10: exit(rax & 0xff) -> 10 * 36 = 360 -> 360 & 0xff = 104
+    blocks.push(Block {
+        key: Key {
+            pc: 0x4010a0,
+            context: vec![],
+        },
+        effects: vec![Effect::ReadReg {
+            out: Value {
+                id: 0,
+                ty: Ty::Bits(64),
+            },
+            reg: "rax".into(),
+            lsb: 0,
+        }],
+        terminator: Terminator::Exit {
+            status: Atom::Value {
+                id: 0,
+                ty: Ty::Bits(64),
+            },
+        },
+    });
+
+    let prog = Program {
+        entry: Key {
+            pc: 0x401000,
+            context: vec![],
+        },
+        registers: vec![
+            RegDecl {
+                name: "rax".into(),
+                width: 64,
+            },
+            RegDecl {
+                name: "rcx".into(),
+                width: 64,
+            },
+            RegDecl {
+                name: "rsp".into(),
+                width: 64,
+            },
+        ],
+        initial_regs: vec![("rsp".into(), 0x7fff_f000_ff00, u64::MAX)],
+        initial_flags: vec![],
+        vector_registers: vec![],
+        initial_vectors: vec![],
+        segments: vec![],
+        stack: Some(Stack {
+            base: 0x7fff_f000_0000,
+            size: 0x10000,
+            initial: vec![],
+        }),
+        blocks,
+        linux_runtime: false,
+        process_entry: None,
+        permitted_dirs: vec![],
+        external_stubs: vec![],
+        guest_imports: vec![],
+        init_array: vec![],
+    };
+
+    let oracle = evaluate(&prog, &EvalOptions::default()).expect("interp oracle");
+    assert_eq!(oracle.status, 104);
+
+    let cfg = CraneliftConfig {
+        android: false,
+        opt_level: "speed",
+        region_budget: 2,
+    };
+    let artifact = compile_aarch64_object(&prog, &cfg).expect("compile multi-region");
+    assert!(
+        artifact.region_count >= 5,
+        "expected >= 5 regions, got {}",
+        artifact.region_count
+    );
+    assert_aarch64_elf(&artifact.object_bytes, 1);
+
+    let zig = find_zig_cc().expect("zig/aarch64 compiler required");
+    let out_bin = std::env::temp_dir().join("chimera_v3_multi_region_e2e");
+    link_aarch64_binary(&artifact, &out_bin, &zig, false).expect("link multi-region");
+    let out = Command::new("qemu-aarch64")
+        .arg(&out_bin)
+        .output()
+        .expect("run qemu-aarch64");
+    let _ = std::fs::remove_file(&out_bin);
+    assert_eq!(out.status.code(), Some(104));
+}
+
+#[test]
+fn cranelift_scalability_10k_blocks_modular_aot() {
+    let n = 10_000usize;
+    let mut blocks = Vec::with_capacity(n);
+    for i in 0..n {
+        let pc = 0x401000 + (i as u64) * 4;
+        let term = if i + 1 < n {
+            Terminator::Goto {
+                target: Key {
+                    pc: pc + 4,
+                    context: vec![],
+                },
+            }
+        } else {
+            Terminator::Exit {
+                status: Atom::int(42, 64),
+            }
+        };
+        blocks.push(Block {
+            key: Key {
+                pc,
+                context: vec![],
+            },
+            effects: vec![],
+            terminator: term,
+        });
+    }
+    let prog = Program {
+        entry: Key {
+            pc: 0x401000,
+            context: vec![],
+        },
+        registers: vec![
+            RegDecl {
+                name: "rax".into(),
+                width: 64,
+            },
+            RegDecl {
+                name: "rsp".into(),
+                width: 64,
+            },
+        ],
+        initial_regs: vec![("rsp".into(), 0x7fff_f000_ff00, u64::MAX)],
+        initial_flags: vec![],
+        vector_registers: vec![],
+        initial_vectors: vec![],
+        segments: vec![],
+        stack: Some(Stack {
+            base: 0x7fff_f000_0000,
+            size: 0x10000,
+            initial: vec![],
+        }),
+        blocks,
+        linux_runtime: false,
+        process_entry: None,
+        permitted_dirs: vec![],
+        external_stubs: vec![],
+        guest_imports: vec![],
+        init_array: vec![],
+    };
+
+    let t0 = std::time::Instant::now();
+    let cfg = CraneliftConfig {
+        android: false,
+        opt_level: "none",
+        region_budget: 256,
+    };
+    let artifact = compile_aarch64_object(&prog, &cfg).expect("compile 10k modular blocks");
+    let elapsed = t0.elapsed();
+    assert_eq!(artifact.block_count, 10_000);
+    assert!(artifact.region_count >= 39);
+    assert_aarch64_elf(&artifact.object_bytes, 1);
+    eprintln!(
+        "[V3 scalability] 10,000 blocks -> {} regions, {} bytes .o in {:?}",
+        artifact.region_count,
+        artifact.object_bytes.len(),
+        elapsed
+    );
 }

@@ -1,0 +1,19 @@
+test_flag_oracle (tests.test_ir.BitvectorIRTests.test_flag_oracle) ... ok
+test_logic_unary (tests.test_ir.BitvectorIRTests.test_logic_unary) ... ok
+test_reject_malformed (tests.test_ir.BitvectorIRTests.test_reject_malformed) ... ok
+test_shift_mask (tests.test_ir.BitvectorIRTests.test_shift_mask) ... ok
+test_wrap_zero_extend (tests.test_ir.BitvectorIRTests.test_wrap_zero_extend) ... ok
+test_read_file_and_bss_boundary (tests.test_elf.TestElf.test_read_file_and_bss_boundary) ... ok
+test_reject_invalid_bounds (tests.test_elf.TestElf.test_reject_invalid_bounds) ... ok
+test_reject_unsupported_and_truncated (tests.test_elf.TestElf.test_reject_unsupported_and_truncated) ... ok
+test_constant_fold (tests.test_flag_optimization.TestFlagOptimization.test_constant_fold) ... ok
+test_faulting_flag_read_retained (tests.test_flag_optimization.TestFlagOptimization.test_faulting_flag_read_retained) ... ok
+test_live_and_real_proof (tests.test_flag_optimization.TestFlagOptimization.test_live_and_real_proof) ... ok
+test_loop (tests.test_flag_optimization.TestFlagOptimization.test_loop) ... ok
+test_proof_gate (tests.test_flag_optimization.TestFlagOptimization.test_proof_gate) ... ok
+test_admitted_and_rejected (tests.test_inspect.InspectTests.test_admitted_and_rejected) ... ok
+
+----------------------------------------------------------------------
+Ran 14 tests in 0.593s
+
+OK

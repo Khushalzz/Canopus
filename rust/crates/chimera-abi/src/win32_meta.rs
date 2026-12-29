@@ -833,6 +833,13 @@ impl Win32MetaRegistry {
             &[("XAudio2Create", &[P, U32, U32], Some(U32), T30, false)];
         reg.register_batch("xaudio2_9.dll", XAUDIO2);
 
+        const D3D12: &[RawMetaEntry] =
+            &[("D3D12CreateDevice", &[P, U32, P, P], Some(U32), T30, false)];
+        reg.register_batch("d3d12.dll", D3D12);
+
+        const XINPUT: &[RawMetaEntry] = &[("XInputGetState", &[U32, P], Some(U32), T30, false)];
+        reg.register_batch("xinput1_4.dll", XINPUT);
+
         reg
     }
 }

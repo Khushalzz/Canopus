@@ -736,6 +736,9 @@ sub x1, x1, x4",
                 self.line(format!("umov w0, v0.h[{lane}]"));
                 self.save(*out, 0)?;
             }
+            Effect::X87Op { .. } => {
+                return Err("x87_op requires Cranelift backend".to_string());
+            }
             Effect::VPmovmskb { out, src } => {
                 self.vread(*src, 0)?;
                 self.vconst(

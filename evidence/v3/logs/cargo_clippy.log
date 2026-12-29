@@ -1,0 +1,4 @@
+    Checking chimera-cli v2.5.0 (/working_dir/c_ec311ed6c35c2d0d/Canopus/rust/crates/chimera-cli)
+    Checking chimera-codegen v0.2.0 (/working_dir/c_ec311ed6c35c2d0d/Canopus/rust/crates/chimera-codegen)
+    Checking chimera-lift v2.5.0 (/working_dir/c_ec311ed6c35c2d0d/Canopus/rust/crates/chimera-lift)
+    Finished `dev` profile [unoptimized] target(s) in 2.19s

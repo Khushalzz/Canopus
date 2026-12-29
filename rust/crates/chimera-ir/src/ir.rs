@@ -489,6 +489,19 @@ pub enum Effect {
     /// Extract 16-bit word lane zero-extended to GPR (`pextrw r32/r64, xmm, imm8`).
     #[serde(rename = "v_pextr_w")]
     VPextrW { out: Value, src: VValue, imm8: u8 },
+    /// Architectural x87 FPU stack operation (backed by soft-float binary128 + exact 80-bit tbyte pack/unpack).
+    #[serde(rename = "x87_op")]
+    X87Op {
+        kind: String,
+        #[serde(default)]
+        addr: Option<Atom>,
+        #[serde(default)]
+        mem_size: u8,
+        #[serde(default)]
+        reg_idx: u8,
+        #[serde(default)]
+        out: Option<Value>,
+    },
     /// Extract MSB of each of 16 bytes into a 16-bit scalar mask (`pmovmskb`).
     #[serde(rename = "v_pmovmskb")]
     VPmovmskb {

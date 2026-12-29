@@ -972,7 +972,26 @@ static int dispatch_kernel32(ChimeraVm *vm, const char *sym, uint64_t rsp, uint6
         win64_ret_u64(vm, 1);
         return 1;
     }
-    if (strcmp(sym, "VirtualProtect") == 0) {
+    if (strcmp(sym, "VirtualQuery") == 0) {
+        uint64_t addr = win64_arg_u64(vm, rsp, 0, pc);
+        uint64_t buf_va = win64_arg_u64(vm, rsp, 1, pc);
+        uint64_t len = win64_arg_u64(vm, rsp, 2, pc);
+        if (buf_va != 0 && len >= 48) {
+            uint64_t base = addr & ~0xFFFULL;
+            chimera_rt_store(vm, buf_va + 0,  8, base, pc);          /* BaseAddress */
+            chimera_rt_store(vm, buf_va + 8,  8, base, pc);          /* AllocationBase */
+            chimera_rt_store(vm, buf_va + 16, 4, 0x40ULL, pc);       /* PAGE_EXECUTE_READWRITE */
+            chimera_rt_store(vm, buf_va + 24, 8, 0x10000ULL, pc);    /* RegionSize */
+            chimera_rt_store(vm, buf_va + 32, 4, 0x1000ULL, pc);     /* MEM_COMMIT */
+            chimera_rt_store(vm, buf_va + 36, 4, 0x40ULL, pc);       /* Protect */
+            chimera_rt_store(vm, buf_va + 40, 4, 0x1000000ULL, pc);  /* MEM_IMAGE */
+            win64_ret_u64(vm, 48ULL);
+        } else {
+            win64_ret_u64(vm, 0ULL);
+        }
+        return 1;
+    }
+        if (strcmp(sym, "VirtualProtect") == 0) {
         uint64_t old_prot_va = win64_arg_u64(vm, rsp, 3, pc);
         if (old_prot_va) {
             uint8_t *op = chimera_rt_host_ptr(vm, old_prot_va, 4, 1, pc);
@@ -1453,7 +1472,62 @@ static int dispatch_crt(ChimeraVm *vm, const char *sym, uint64_t rsp, uint64_t p
         win64_ret_u64(vm, (uint64_t)(int64_t)(int32_t)rc);
         return 1;
     }
-    if (strcmp(sym, "__set_app_type") == 0 || strcmp(sym, "__setusermatherr") == 0 ||
+    if (strcmp(sym, "__getmainargs") == 0) {
+        uint64_t p_argc = win64_arg_u64(vm, rsp, 0, pc);
+        uint64_t p_argv = win64_arg_u64(vm, rsp, 1, pc);
+        uint64_t p_env  = win64_arg_u64(vm, rsp, 2, pc);
+        uint64_t argv0_va = chimera_rt_alloc_arena(vm, 32, 8);
+        uint64_t argv_va  = chimera_rt_alloc_arena(vm, 32, 8);
+        uint64_t env_va   = chimera_rt_alloc_arena(vm, 16, 8);
+        const char *prog = "guest.exe";
+        for (size_t i = 0; i <= strlen(prog); i++) {
+            chimera_rt_store(vm, argv0_va + i, 1, (uint8_t)prog[i], pc);
+        }
+        chimera_rt_store(vm, argv_va, 8, argv0_va, pc);
+        chimera_rt_store(vm, argv_va + 8, 8, 0ULL, pc);
+        chimera_rt_store(vm, env_va, 8, 0ULL, pc);
+        if (p_argc) chimera_rt_store(vm, p_argc, 4, 1ULL, pc);
+        if (p_argv) chimera_rt_store(vm, p_argv, 8, argv_va, pc);
+        if (p_env)  chimera_rt_store(vm, p_env,  8, env_va, pc);
+        win64_ret_u64(vm, 0ULL);
+        return 1;
+    }
+    if (strcmp(sym, "___lc_codepage_func") == 0) {
+        win64_ret_u64(vm, 65001ULL); /* UTF-8 */
+        return 1;
+    }
+    if (strcmp(sym, "___mb_cur_max_func") == 0) {
+        win64_ret_u64(vm, 1ULL);
+        return 1;
+    }
+    if (strcmp(sym, "signal") == 0) {
+        win64_ret_u64(vm, 0ULL);
+        return 1;
+    }
+    if (strcmp(sym, "_amsg_exit") == 0) {
+        vm->exit_requested = 1;
+        vm->exit_code = (int64_t)win64_arg_u64(vm, rsp, 0, pc);
+        win64_ret_u64(vm, 0ULL);
+        return 1;
+    }
+    if (strcmp(sym, "localeconv") == 0) {
+        static uint64_t g_lconv_va = 0;
+        if (!g_lconv_va) {
+            g_lconv_va = chimera_rt_alloc_arena(vm, 128, 8);
+            uint64_t dot_va = chimera_rt_alloc_arena(vm, 8, 8);
+            uint64_t emp_va = chimera_rt_alloc_arena(vm, 8, 8);
+            chimera_rt_store(vm, dot_va, 1, '.', pc);
+            chimera_rt_store(vm, dot_va + 1, 1, 0, pc);
+            chimera_rt_store(vm, emp_va, 1, 0, pc);
+            chimera_rt_store(vm, g_lconv_va, 8, dot_va, pc);
+            for (uint64_t off = 8; off < 80; off += 8) {
+                chimera_rt_store(vm, g_lconv_va + off, 8, emp_va, pc);
+            }
+        }
+        win64_ret_u64(vm, g_lconv_va);
+        return 1;
+    }
+        if (strcmp(sym, "__set_app_type") == 0 || strcmp(sym, "__setusermatherr") == 0 ||
         strcmp(sym, "_lock") == 0 || strcmp(sym, "_unlock") == 0) {
         win64_ret_u64(vm, 0);
         return 1;
@@ -1728,6 +1802,11 @@ int chimera_host_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
         handled = dispatch_kernel32(vm, stub->symbol, rsp, pc);
     } else if (is_crt_dll(stub->library)) {
         handled = dispatch_crt(vm, stub->symbol, rsp, pc);
+    } else {
+        extern int chimera_win32_dispatch_media(ChimeraVm *vm, const char *dll, const char *sym, uint64_t rsp, uint64_t pc) __attribute__((weak));
+        if (chimera_win32_dispatch_media) {
+            handled = chimera_win32_dispatch_media(vm, stub->library, stub->symbol, rsp, pc);
+        }
     }
     if (!handled) {
         return 0;

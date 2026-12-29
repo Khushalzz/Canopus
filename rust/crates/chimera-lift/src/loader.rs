@@ -157,7 +157,7 @@ pub fn load_binary(bytes: &[u8]) -> Result<LoadedImage, LoadError> {
             let mut imports = Vec::new();
             let mut stub_map = BTreeMap::new();
             for (idx, imp) in pe.imports.iter().enumerate() {
-                let iat_va = image_base.saturating_add(imp.rva as u64);
+                let iat_va = image_base.saturating_add(imp.offset as u64);
                 let stub_va = WIN32_STUB_BASE + (idx as u64) * WIN32_STUB_STRIDE;
                 if stub_va >= chimera_abi::WIN32_DYNAMIC_STUB_BASE {
                     return Err(LoadError::Unsupported(

@@ -219,6 +219,7 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                     let a2 = read_x(&mut gb, 2, 64, false);
                     let a3 = read_x(&mut gb, 3, 64, false);
                     let a4 = read_x(&mut gb, 4, 64, false);
+                    let a5 = read_x(&mut gb, 5, 64, false);
                     let next_key = Key {
                         pc: next_pc,
                         context: key.context.clone(),
@@ -228,7 +229,7 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                     }
                     break Terminator::Syscall {
                         service: "linux_raw_generic".into(),
-                        args: vec![nr, a0, a1, a2, a3, a4],
+                        args: vec![nr, a0, a1, a2, a3, a4, a5],
                         result_reg: "x0".into(),
                         next: next_key,
                         set_regs: Vec::new(),
@@ -1179,7 +1180,11 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
         initial_vectors: Vec::new(),
         linux_runtime: cfg.linux_runtime,
         // Linux guests start with a real argc/argv/envp/auxv process stack.
-        process_entry: image.phdr.map(|p| ProcessEntry { phdr: Some(p) }),
+        process_entry: if cfg.linux_runtime && image.phdr.is_some() {
+            Some(ProcessEntry { phdr: image.phdr })
+        } else {
+            None
+        },
         permitted_dirs: vec![],
         external_stubs: vec![],
         guest_imports: vec![],

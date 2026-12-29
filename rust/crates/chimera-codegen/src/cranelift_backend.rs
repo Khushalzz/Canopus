@@ -295,7 +295,7 @@ fn declare_rt_funcs(module: &mut ObjectModule) -> Result<RtFuncs, String> {
         )?,
         syscall: decl(
             "chimera_rt_syscall",
-            &[i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t],
+            &[i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t],
             Some(i64t),
         )?,
         dispatch_stub: decl("chimera_rt_dispatch_stub", &[i64t, i64t, i64t], Some(i64t))?,
@@ -479,7 +479,12 @@ pub fn compile_native_object(
     let main_id = module
         .declare_function("chimera_guest_enter", Linkage::Export, &main_sig)
         .map_err(|e| format!("declare chimera_guest_enter: {e}"))?;
-    let rax_idx = reg_map.get("rax").copied().unwrap_or(0);
+    let rax_idx = reg_map
+        .get("rax")
+        .or_else(|| reg_map.get("x0"))
+        .or_else(|| reg_map.get("a0"))
+        .copied()
+        .unwrap_or(0);
 
     let mut ctx = module.make_context();
     let mut fb_ctx = FunctionBuilderContext::new();
@@ -2665,10 +2670,10 @@ where
             } => {
                 let sid = syscall_id(service)
                     .ok_or_else(|| format!("unsupported Cranelift syscall {service}"))?;
-                let mut call_args = Vec::with_capacity(9);
+                let mut call_args = Vec::with_capacity(10);
                 call_args.push(vm_ptr);
                 call_args.push(b.ins().iconst(types::I64, sid as i64));
-                for i in 0..6 {
+                for i in 0..7 {
                     if let Some(a) = args.get(i) {
                         call_args.push(resolve_atom(b, &temps, a)?);
                     } else {

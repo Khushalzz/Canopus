@@ -978,6 +978,7 @@ fn lift_x86_64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, Lift
                         let a2 = bb.read_reg(Reg64::Rdx, 64);
                         let a3 = bb.read_reg(Reg64::R10, 64);
                         let a4 = bb.read_reg(Reg64::R8, 64);
+                        let a5 = bb.read_reg(Reg64::R9, 64);
                         let next_key = Key {
                             pc: next_pc,
                             context: key.context.clone(),
@@ -987,7 +988,7 @@ fn lift_x86_64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, Lift
                         }
                         break Terminator::Syscall {
                             service: "linux_raw".into(),
-                            args: vec![nr, a0, a1, a2, a3, a4],
+                            args: vec![nr, a0, a1, a2, a3, a4, a5],
                             result_reg: "rax".into(),
                             set_regs: Vec::new(),
                             undef_regs: Vec::new(),
@@ -1037,9 +1038,142 @@ fn lift_x86_64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, Lift
                     // Handle `rep stos{b,d,q}` as a clean self-looping block (check full `bytes` window
                     // because `x86_decode` may return only a 1-byte Unknown slice on `0xF3` prefix).
                     let _ = raw;
+                    // Handle `rep movs{b,w,d,q}` (musl/glibc memcpy) as a self-looping block.
+                    if let Some((stride, len)) = match bytes {
+                        [0xF3, 0x48, 0xA5, ..] => Some((8u64, 3u64)),
+                        [0xF3, 0xA5, ..] => Some((4u64, 2u64)),
+                        [0xF3, 0x66, 0xA5, ..] | [0x66, 0xF3, 0xA5, ..] => Some((2u64, 3u64)),
+                        [0xF3, 0xA4, ..] => Some((1u64, 2u64)),
+                        _ => None,
+                    } {
+                        if !bb.effects.is_empty() {
+                            let cont = Key {
+                                pc,
+                                context: key.context.clone(),
+                            };
+                            if visited.insert(cont.clone()) {
+                                queue.push_back(cont.clone());
+                            }
+                            break Terminator::Goto { target: cont };
+                        }
+                        let loop_key = Key {
+                            pc: pc.wrapping_add(0xF000_0000_0000_0000),
+                            context: key.context.clone(),
+                        };
+                        let done_key = Key {
+                            pc: pc + len,
+                            context: key.context.clone(),
+                        };
+                        if visited.insert(done_key.clone()) {
+                            queue.push_back(done_key.clone());
+                        }
+                        let rcx = bb.read_reg(Reg64::Rcx, 64);
+                        let zf = bb.fresh(Ty::Bool);
+                        let dummy = bb.fresh(Ty::Bits(64));
+                        bb.effects.push(Effect::Alu {
+                            out: dummy,
+                            alu: "or".into(),
+                            lhs: rcx,
+                            rhs: Atom::int(0, 64),
+                            flags: vec![("zero".into(), zf)],
+                        });
+                        let mut lbb = BlockBuilder::new();
+                        let lrcx = lbb.read_reg(Reg64::Rcx, 64);
+                        let lrsi = lbb.read_reg(Reg64::Rsi, 64);
+                        let lrdi = lbb.read_reg(Reg64::Rdi, 64);
+                        let lval = lbb.fresh(Ty::Bits((stride * 8) as u8));
+                        lbb.effects.push(Effect::Load {
+                            out: lval,
+                            addr: lrsi,
+                        });
+                        lbb.effects.push(Effect::Store {
+                            addr: lrdi,
+                            src: BlockBuilder::atom(lval),
+                        });
+                        let nrsi = lbb.fresh(Ty::Bits(64));
+                        lbb.effects.push(Effect::Alu {
+                            out: nrsi,
+                            alu: "add".into(),
+                            lhs: lrsi,
+                            rhs: Atom::int(stride, 64),
+                            flags: vec![],
+                        });
+                        lbb.write_reg(Reg64::Rsi, BlockBuilder::atom(nrsi), 64);
+                        let nrdi = lbb.fresh(Ty::Bits(64));
+                        lbb.effects.push(Effect::Alu {
+                            out: nrdi,
+                            alu: "add".into(),
+                            lhs: lrdi,
+                            rhs: Atom::int(stride, 64),
+                            flags: vec![],
+                        });
+                        lbb.write_reg(Reg64::Rdi, BlockBuilder::atom(nrdi), 64);
+                        let nrcx = lbb.fresh(Ty::Bits(64));
+                        lbb.effects.push(Effect::Alu {
+                            out: nrcx,
+                            alu: "sub".into(),
+                            lhs: lrcx,
+                            rhs: Atom::int(1, 64),
+                            flags: vec![],
+                        });
+                        lbb.write_reg(Reg64::Rcx, BlockBuilder::atom(nrcx), 64);
+                        blocks.push(Block {
+                            key: loop_key.clone(),
+                            effects: lbb.effects,
+                            terminator: Terminator::Goto {
+                                target: key.clone(),
+                            },
+                        });
+                        break Terminator::Branch {
+                            cond: BlockBuilder::atom(zf),
+                            yes: done_key,
+                            no: loop_key,
+                        };
+                    }
+                    // Handle single-step `movs{b,w,d,q}` without REP prefix.
+                    if let Some((stride, len)) = match bytes {
+                        [0x48, 0xA5, ..] => Some((8u64, 2u64)),
+                        [0xA5, ..] => Some((4u64, 1u64)),
+                        [0x66, 0xA5, ..] => Some((2u64, 2u64)),
+                        [0xA4, ..] => Some((1u64, 1u64)),
+                        _ => None,
+                    } {
+                        let lrsi = bb.read_reg(Reg64::Rsi, 64);
+                        let lrdi = bb.read_reg(Reg64::Rdi, 64);
+                        let lval = bb.fresh(Ty::Bits((stride * 8) as u8));
+                        bb.effects.push(Effect::Load {
+                            out: lval,
+                            addr: lrsi,
+                        });
+                        bb.effects.push(Effect::Store {
+                            addr: lrdi,
+                            src: BlockBuilder::atom(lval),
+                        });
+                        let nrsi = bb.fresh(Ty::Bits(64));
+                        bb.effects.push(Effect::Alu {
+                            out: nrsi,
+                            alu: "add".into(),
+                            lhs: lrsi,
+                            rhs: Atom::int(stride, 64),
+                            flags: vec![],
+                        });
+                        bb.write_reg(Reg64::Rsi, BlockBuilder::atom(nrsi), 64);
+                        let nrdi = bb.fresh(Ty::Bits(64));
+                        bb.effects.push(Effect::Alu {
+                            out: nrdi,
+                            alu: "add".into(),
+                            lhs: lrdi,
+                            rhs: Atom::int(stride, 64),
+                            flags: vec![],
+                        });
+                        bb.write_reg(Reg64::Rdi, BlockBuilder::atom(nrdi), 64);
+                        pc += len;
+                        continue;
+                    }
                     if let Some((stride, len)) = match bytes {
                         [0xF3, 0x48, 0xAB, ..] => Some((8u64, 3u64)),
                         [0xF3, 0xAB, ..] => Some((4u64, 2u64)),
+                        [0xF3, 0x66, 0xAB, ..] | [0x66, 0xF3, 0xAB, ..] => Some((2u64, 3u64)),
                         [0xF3, 0xAA, ..] => Some((1u64, 2u64)),
                         _ => None,
                     } {
@@ -1247,7 +1381,9 @@ fn lift_x86_64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, Lift
         // Linux x86-64 guests start with a real argc/argv/envp/auxv process
         // stack; PE32+ guests keep the Win32 synthetic-stack path instead.
         process_entry: match image.format {
-            crate::loader::BinaryFormat::Elf64X86_64 => {
+            crate::loader::BinaryFormat::Elf64X86_64
+                if cfg.linux_runtime && image.phdr.is_some() =>
+            {
                 Some(chimera_ir::ProcessEntry { phdr: image.phdr })
             }
             _ => None,

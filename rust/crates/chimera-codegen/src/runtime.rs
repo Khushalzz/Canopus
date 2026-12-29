@@ -12,7 +12,7 @@ pub fn arity(service: &str) -> Option<usize> {
         "openat" | "rt_sigaction" | "rt_sigprocmask" => Some(4),
         "mmap_anon" => Some(6),
         // Raw Linux syscall bridge (legacy asm path): nr + 5 argument registers.
-        "linux_raw" => Some(6),
+        "linux_raw" => Some(7),
         _ => None,
     }
 }

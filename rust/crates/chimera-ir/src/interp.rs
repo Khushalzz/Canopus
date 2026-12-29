@@ -22,6 +22,8 @@ pub struct EvalOptions {
     pub output_limit: usize,
     /// Optional deterministic stdin buffer for `read` services.
     pub stdin: Option<Vec<u8>>,
+    /// Optional guest argv materialized when `program.process_entry` is set.
+    pub argv: Vec<String>,
 }
 
 impl Default for EvalOptions {
@@ -30,6 +32,7 @@ impl Default for EvalOptions {
             max_steps: 1_000_000,
             output_limit: 4 * 1024 * 1024,
             stdin: None,
+            argv: Vec::new(),
         }
     }
 }
@@ -56,13 +59,98 @@ struct Frame {
     key: Key,
 }
 
-/// Execute a validated program deterministically.
-pub fn evaluate(program: &Program, options: &EvalOptions) -> Result<EvalResult, Fault> {
-    if program.process_entry.is_some() {
-        return Err(Fault::Unsupported(
-            "materialize runtime argv before interpretation".into(),
+fn materialize_process_entry_stack(
+    memory: &mut GuestMemory,
+    stack: &crate::ir::Stack,
+    pe: &crate::ir::ProcessEntry,
+    argv: &[String],
+    entry_pc: u64,
+) -> Result<u64, Fault> {
+    let args: Vec<&str> = if argv.is_empty() {
+        vec!["guest"]
+    } else {
+        argv.iter().map(String::as_str).collect()
+    };
+    if args.len() > 128 {
+        return Err(Fault::Unsupported("process_entry argc > 128".into()));
+    }
+    let mut off = stack.size;
+    let mut gargv = Vec::with_capacity(args.len());
+    for arg in &args {
+        let mut bytes = arg.as_bytes().to_vec();
+        bytes.push(0);
+        let len = bytes.len() as u64;
+        if len > off || len > 16384 {
+            return Err(Fault::InvalidIr(
+                "process_entry argv overflows guest stack".into(),
+            ));
+        }
+        off -= len;
+        let va = stack.base + off;
+        memory.write(va, &bytes, entry_pc)?;
+        gargv.push(va);
+    }
+    if off < 16 {
+        return Err(Fault::InvalidIr(
+            "process_entry random bytes overflow guest stack".into(),
         ));
     }
+    off -= 16;
+    let mut rand_bytes = [0u8; 16];
+    for (i, b) in rand_bytes.iter_mut().enumerate() {
+        *b = 0xA5u8 ^ ((i as u8).wrapping_mul(17));
+    }
+    let rand_ptr = stack.base + off;
+    memory.write(rand_ptr, &rand_bytes, entry_pc)?;
+
+    let mut aux: Vec<(u64, u64)> = vec![
+        (6, 4096),     // AT_PAGESZ
+        (9, entry_pc), // AT_ENTRY
+        (11, 1000),    // AT_UID
+        (12, 1000),    // AT_EUID
+        (13, 1000),    // AT_GID
+        (14, 1000),    // AT_EGID
+        (17, 100),     // AT_CLKTCK
+        (23, 0),       // AT_SECURE
+    ];
+    if let Some((addr, stride, count)) = pe.phdr {
+        aux.extend([(3, addr), (4, stride), (5, count)]);
+    }
+    aux.push((25, rand_ptr)); // AT_RANDOM
+    aux.push((31, gargv[0])); // AT_EXECFN
+    aux.push((0, 0)); // AT_NULL
+
+    let frame_words = 1 + gargv.len() + 1 + 1 + aux.len() * 2;
+    let frame_bytes = (frame_words as u64) * 8;
+    if frame_bytes > off {
+        return Err(Fault::InvalidIr(
+            "process_entry auxv frame overflows guest stack".into(),
+        ));
+    }
+    off = (off - frame_bytes) & !15u64;
+    let guest_sp = stack.base + off;
+    let mut cursor = guest_sp;
+    memory.write_le(cursor, 8, gargv.len() as u64, entry_pc)?;
+    cursor += 8;
+    for ptr in &gargv {
+        memory.write_le(cursor, 8, *ptr, entry_pc)?;
+        cursor += 8;
+    }
+    memory.write_le(cursor, 8, 0, entry_pc)?; // argv NULL
+    cursor += 8;
+    memory.write_le(cursor, 8, 0, entry_pc)?; // envp NULL
+    cursor += 8;
+    for (tag, val) in aux {
+        memory.write_le(cursor, 8, tag, entry_pc)?;
+        cursor += 8;
+        memory.write_le(cursor, 8, val, entry_pc)?;
+        cursor += 8;
+    }
+    Ok(guest_sp)
+}
+
+/// Execute a validated program deterministically.
+pub fn evaluate(program: &Program, options: &EvalOptions) -> Result<EvalResult, Fault> {
     let registers: Vec<(String, u8)> = program
         .registers
         .iter()
@@ -75,15 +163,42 @@ pub fn evaluate(program: &Program, options: &EvalOptions) -> Result<EvalResult, 
         .collect();
     let stack = program.stack.as_ref().map(|s| (s.base, s.size));
     let mut memory = GuestMemory::new(&segments, stack)?;
-    if let Some(stack) = &program.stack {
-        memory.init_stack_top(&stack.initial, program.entry.pc)?;
-    }
+    let process_sp = if let Some(pe) = &program.process_entry {
+        let stk = program
+            .stack
+            .as_ref()
+            .ok_or_else(|| Fault::InvalidIr("process_entry requires a guest stack".into()))?;
+        Some(materialize_process_entry_stack(
+            &mut memory,
+            stk,
+            pe,
+            &options.argv,
+            program.entry.pc,
+        )?)
+    } else {
+        if let Some(stack) = &program.stack {
+            memory.init_stack_top(&stack.initial, program.entry.pc)?;
+        }
+        None
+    };
     let mut state = ArchState::new(
         &registers,
         &program.initial_regs,
         &program.initial_flags,
         memory,
     );
+    if let Some(sp_val) = process_sp {
+        let sp_reg = if registers.iter().any(|(n, _)| n == "rsp") {
+            Some("rsp")
+        } else if registers.iter().any(|(n, _)| n == "sp") {
+            Some("sp")
+        } else {
+            None
+        };
+        if let Some(reg_name) = sp_reg {
+            state.write_reg(reg_name, sp_val, 64, WritePolicy::Replace, 0)?;
+        }
+    }
     let blocks: BTreeMap<Key, usize> = program
         .blocks
         .iter()

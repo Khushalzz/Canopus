@@ -741,6 +741,7 @@ uint64_t chimera_rt_cmpxchg(ChimeraVm *vm, uint64_t addr, uint64_t expected, uin
 
 void chimera_rt_cmpxchg128(ChimeraVm *vm, uint64_t addr, uint64_t exp_lo, uint64_t exp_hi, uint64_t des_lo, uint64_t des_hi, uint64_t pc, uint64_t *out3) {
     if (addr & 15ULL) chimera_rt_fault(125, pc, "unaligned cmpxchg16b");
+    pthread_mutex_lock(&g_chimera_mem_lock);
     uint64_t cur_lo = chimera_rt_load(vm, addr, 8, pc);
     uint64_t cur_hi = chimera_rt_load(vm, addr + 8, 8, pc);
     if (cur_lo == exp_lo && cur_hi == exp_hi) {
@@ -752,6 +753,7 @@ void chimera_rt_cmpxchg128(ChimeraVm *vm, uint64_t addr, uint64_t exp_lo, uint64
     }
     out3[0] = cur_lo;
     out3[1] = cur_hi;
+    pthread_mutex_unlock(&g_chimera_mem_lock);
 }
 
 /* Vector 128/256-bit legalized helpers */
@@ -1723,15 +1725,16 @@ static int64_t chimera_do_open(ChimeraVm *vm, uint64_t path_addr, uint64_t flags
     return (int64_t)(slot + 3);
 }
 
-int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t pc) {
-    (void)a4; (void)a5;
+int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t pc) {
+    (void)a4; (void)a5; (void)a6;
     switch (svc_id) {
         case 1: { /* write(fd, buf, len) */
-            if (a0 != 1 && a0 != 2) return -9;
+            int hfd = chimera_host_fd(vm, a0);
+            if (hfd < 0 || hfd == 0) return -9;
             if (a2 == 0) return 0;
-            if (a2 > 0x400000ULL || vm->output_bytes + a2 > 0x400000ULL) return -12;
+            if (a2 > 0x400000ULL || vm->output_bytes + a2 > 0x10000000ULL) return -12;
             uint8_t *p = chimera_map_checked(vm, a1, a2, 0, pc);
-            ssize_t w = write((int)a0, p, (size_t)a2);
+            ssize_t w = write(hfd, p, (size_t)a2);
             if (w < 0) return -(int64_t)errno;
             vm->output_bytes += (uint64_t)w;
             return (int64_t)w;
@@ -1744,13 +1747,13 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
             ssize_t r = read(hfd, p, (size_t)a2);
             return r < 0 ? -(int64_t)errno : (int64_t)r;
         }
-        case 3: { /* mmap_anon */
+        case 3: { /* mmap(addr=a0, len=a1, prot=a2, flags=a3, fd=a4, off=a5) */
             if (a1 == 0 || a1 > CHIMERA_ARENA_SIZE) return -22;
+            if (a3 != 0 && (a3 & 0x20ULL) == 0) return -38;
+            if (a5 != 0) return -22;
             uint64_t sz = (a1 + 4095ULL) & ~4095ULL;
-            if (vm->arena_used + sz > CHIMERA_ARENA_SIZE) return -12;
-            if (!vm->arena_mem) vm->arena_mem = (uint8_t *)calloc(1, CHIMERA_ARENA_SIZE);
-            uint64_t res = CHIMERA_ARENA_BASE + vm->arena_used;
-            vm->arena_used += sz;
+            uint64_t res = chimera_rt_alloc_arena(vm, sz, 4096);
+            if (res == 0) return -12;
             return (int64_t)res;
         }
         case 4: { /* arch_prctl */
@@ -1872,16 +1875,14 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
             return 0;
         }
         case 19: { /* brk(addr) */
+            const uint64_t brk_cap = 16U * 1024U * 1024U;
             if (vm->brk_base == 0) {
-                if (!vm->arena_mem) vm->arena_mem = (uint8_t *)calloc(1, CHIMERA_ARENA_SIZE);
-                /* Reserve 2 MiB slice from arena for brk heap */
-                uint64_t slice = 2U * 1024U * 1024U;
-                if (vm->arena_used + slice > CHIMERA_ARENA_SIZE) return 0;
-                vm->brk_base = CHIMERA_ARENA_BASE + vm->arena_used;
-                vm->brk_cur = vm->brk_base;
-                vm->arena_used += slice;
+                uint64_t base = chimera_rt_alloc_arena(vm, brk_cap, 4096);
+                if (base == 0) return -12;
+                vm->brk_base = base;
+                vm->brk_cur = base;
             }
-            if (a0 >= vm->brk_base && a0 <= vm->brk_base + 2U * 1024U * 1024U) {
+            if (a0 >= vm->brk_base && a0 <= vm->brk_base + brk_cap) {
                 vm->brk_cur = a0;
             }
             return (int64_t)vm->brk_cur;
@@ -1893,32 +1894,82 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
             chimera_rt_store(vm, a1 + 8, 8, (uint64_t)(int64_t)ts.tv_nsec, pc);
             return 0;
         }
-        case 21: { /* linux_raw(nr=a0, rdi=a1, rsi=a2, rdx=a3, r10=a4, r8=a5) */
+        case 21: { /* linux_raw(nr=a0, rdi=a1, rsi=a2, rdx=a3, r10=a4, r8=a5, r9=a6) */
             switch (a0) {
-                case 0: return chimera_rt_syscall(vm, 2, a1, a2, a3, 0, 0, 0, pc); /* read */
-                case 1: return chimera_rt_syscall(vm, 1, a1, a2, a3, 0, 0, 0, pc); /* write */
-                case 9: return chimera_rt_syscall(vm, 3, a1, a2, a3, a4, a5, 0, pc); /* mmap */
-                case 11: return 0; /* munmap */
-                case 12: return chimera_rt_syscall(vm, 19, a1, 0, 0, 0, 0, 0, pc); /* brk */
+                case 0: return chimera_rt_syscall(vm, 2, a1, a2, a3, 0, 0, 0, 0, pc); /* read */
+                case 1: return chimera_rt_syscall(vm, 1, a1, a2, a3, 0, 0, 0, 0, pc); /* write */
+                case 2: return chimera_rt_syscall(vm, 15, a1, a2, a3, 0, 0, 0, 0, pc); /* open */
+                case 3: return chimera_rt_syscall(vm, 17, a1, 0, 0, 0, 0, 0, 0, pc); /* close */
+                case 5: return chimera_rt_syscall(vm, 18, a1, a2, 0, 0, 0, 0, 0, pc); /* fstat */
+                case 7: return chimera_rt_syscall(vm, 11, a1, a2, a3, 0, 0, 0, 0, pc); /* poll */
+                case 8: return chimera_rt_syscall(vm, 10, a1, a2, a3, 0, 0, 0, 0, pc); /* lseek */
+                case 9: return chimera_rt_syscall(vm, 3, a1, a2, a3, a4, a5, a6, 0, pc); /* mmap */
+                case 10: { /* mprotect */
+                    if ((a1 & 4095ULL) != 0) return -22;
+                    if (a2 > 0) (void)chimera_map_checked(vm, a1, a2, 0, pc);
+                    return 0;
+                }
+                case 11: { /* munmap */
+                    if ((a1 & 4095ULL) != 0 || a2 == 0) return -22;
+                    (void)chimera_map_checked(vm, a1, a2, 0, pc);
+                    return 0;
+                }
+                case 12: return chimera_rt_syscall(vm, 19, a1, 0, 0, 0, 0, 0, 0, pc); /* brk */
+                case 13: { /* rt_sigaction */
+                    if (a1 == 0 || a1 > 64 || a4 != 8) return -22;
+                    if (a3 != 0) { uint8_t *o = chimera_map_checked(vm, a3, 32, 1, pc); memset(o, 0, 32); }
+                    return 0;
+                }
+                case 14: { /* rt_sigprocmask */
+                    if (a4 != 8) return -22;
+                    if (a3 != 0) { uint8_t *o = chimera_map_checked(vm, a3, 8, 1, pc); memset(o, 0, 8); }
+                    return 0;
+                }
+                case 16: return chimera_rt_syscall(vm, 9, a1, a2, a3, 0, 0, 0, 0, pc); /* ioctl */
+                case 19: return chimera_rt_syscall(vm, 8, a1, a2, a3, 0, 0, 0, 0, pc); /* readv */
+                case 20: return chimera_rt_syscall(vm, 7, a1, a2, a3, 0, 0, 0, 0, pc); /* writev */
                 case 39: return 1; /* getpid */
                 case 60: case 231: _exit((int)(a1 & 0xffULL)); /* exit / exit_group */
-                case 158: return chimera_rt_syscall(vm, 4, a1, a2, 0, 0, 0, 0, pc); /* arch_prctl */
+                case 102: case 104: case 107: case 108: return 1000; /* getuid/getgid/geteuid/getegid */
+                case 158: return chimera_rt_syscall(vm, 4, a1, a2, 0, 0, 0, 0, 0, pc); /* arch_prctl */
+                case 186: return 1; /* gettid */
+                case 202: { /* futex */
+                    uint32_t op = (uint32_t)(a2 & 0x7fULL);
+                    if ((a1 & 3ULL) != 0) return -22;
+                    if (op == 0) {
+                        uint32_t cur = (uint32_t)chimera_rt_load(vm, a1, 4, pc);
+                        if (cur != (uint32_t)a3) return -11;
+                        return -38;
+                    }
+                    if (op == 1) return 0;
+                    return -38;
+                }
+                case 204: return chimera_rt_syscall(vm, 12, a1, a2, a3, 0, 0, 0, 0, pc); /* sched_getaffinity */
                 case 218: return 1; /* set_tid_address */
-                default: _exit((int)(a1 & 0xffULL)); /* legacy micro-test exit(rdi) fallback */
+                case 228: return chimera_rt_syscall(vm, 20, a1, a2, 0, 0, 0, 0, 0, pc); /* clock_gettime */
+                case 257: return chimera_rt_syscall(vm, 16, a1, a2, a3, a4, 0, 0, 0, pc); /* openat */
+                case 273: return (a2 == 24) ? 0 : -22; /* set_robust_list */
+                case 318: { /* getrandom */
+                    if (a2 > 0x10000ULL) return -22;
+                    uint8_t *out = chimera_map_checked(vm, a1, a2, 1, pc);
+                    for (uint64_t i = 0; i < a2; i++) out[i] = (uint8_t)((0x5Au + i * 31u) & 0xffu);
+                    return (int64_t)a2;
+                }
+                default: return -38; /* ENOSYS: fail closed, never exit silently */
             }
         }
-        case 22: { /* linux_raw_generic(nr=a0, a0=a1..a4=a5): asm-generic Linux syscall bridge
+        case 22: { /* linux_raw_generic(nr=a0, a0=a1..a5=a6): asm-generic Linux syscall bridge
                       shared by AArch64 and RV64 guests. Guest syscall identities are
                       translated here and never leak to the host kernel. */
             switch (a0) {
-                case 63: return chimera_rt_syscall(vm, 2, a1, a2, a3, 0, 0, 0, pc); /* read */
-                case 64: return chimera_rt_syscall(vm, 1, a1, a2, a3, 0, 0, 0, pc); /* write */
-                case 65: return chimera_rt_syscall(vm, 8, a1, a2, a3, 0, 0, 0, pc); /* readv */
-                case 66: return chimera_rt_syscall(vm, 7, a1, a2, a3, 0, 0, 0, pc); /* writev */
-                case 56: return chimera_rt_syscall(vm, 16, a1, a2, a3, a4, 0, 0, pc); /* openat */
-                case 57: return chimera_rt_syscall(vm, 17, a1, 0, 0, 0, 0, 0, pc); /* close */
-                case 62: return chimera_rt_syscall(vm, 10, a1, a2, a3, 0, 0, 0, pc); /* lseek */
-                case 29: return chimera_rt_syscall(vm, 9, a1, a2, a3, 0, 0, 0, pc); /* ioctl */
+                case 63: return chimera_rt_syscall(vm, 2, a1, a2, a3, 0, 0, 0, 0, pc); /* read */
+                case 64: return chimera_rt_syscall(vm, 1, a1, a2, a3, 0, 0, 0, 0, pc); /* write */
+                case 65: return chimera_rt_syscall(vm, 8, a1, a2, a3, 0, 0, 0, 0, pc); /* readv */
+                case 66: return chimera_rt_syscall(vm, 7, a1, a2, a3, 0, 0, 0, 0, pc); /* writev */
+                case 56: return chimera_rt_syscall(vm, 16, a1, a2, a3, a4, 0, 0, 0, pc); /* openat */
+                case 57: return chimera_rt_syscall(vm, 17, a1, 0, 0, 0, 0, 0, 0, pc); /* close */
+                case 62: return chimera_rt_syscall(vm, 10, a1, a2, a3, 0, 0, 0, 0, pc); /* lseek */
+                case 29: return chimera_rt_syscall(vm, 9, a1, a2, a3, 0, 0, 0, 0, pc); /* ioctl */
                 case 80: { /* fstat(fd, statbuf): asm-generic 64-bit struct stat (128 bytes) */
                     int hfd = chimera_host_fd(vm, a1);
                     if (hfd < 0) return -9;
@@ -1952,18 +2003,53 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
                     memcpy(out + 112, &ctn, 8);
                     return 0;
                 }
-                case 222: return chimera_rt_syscall(vm, 3, a1, a2, a3, a4, a5, 0, pc); /* mmap */
-                case 215: case 226: return 0; /* munmap / mprotect */
-                case 214: return chimera_rt_syscall(vm, 19, a1, 0, 0, 0, 0, 0, pc); /* brk */
+                case 222: return chimera_rt_syscall(vm, 3, a1, a2, a3, a4, a5, a6, 0, pc); /* mmap */
+                case 215: { /* munmap */
+                    if ((a1 & 4095ULL) != 0 || a2 == 0) return -22;
+                    (void)chimera_map_checked(vm, a1, a2, 0, pc);
+                    return 0;
+                }
+                case 226: { /* mprotect */
+                    if ((a1 & 4095ULL) != 0) return -22;
+                    if (a2 > 0) (void)chimera_map_checked(vm, a1, a2, 0, pc);
+                    return 0;
+                }
+                case 214: return chimera_rt_syscall(vm, 19, a1, 0, 0, 0, 0, 0, 0, pc); /* brk */
                 case 96: return 1; /* set_tid_address */
                 case 172: return 1; /* getpid */
+                case 174: case 175: case 176: case 177: return 1000; /* getuid/geteuid/getgid/getegid */
                 case 178: return 1; /* gettid */
                 case 93: case 94: _exit((int)(a1 & 0xffULL)); /* exit / exit_group */
-                case 113: return chimera_rt_syscall(vm, 20, a1, a2, 0, 0, 0, 0, pc); /* clock_gettime */
-                case 122: return chimera_rt_syscall(vm, 12, a1, a2, a3, 0, 0, 0, pc); /* sched_getaffinity */
-                case 98: return 0; /* futex (single-threaded) */
-                case 134: case 135: return 0; /* rt_sigaction / rt_sigprocmask */
-                case 99: return 0; /* set_robust_list */
+                case 113: return chimera_rt_syscall(vm, 20, a1, a2, 0, 0, 0, 0, 0, pc); /* clock_gettime */
+                case 122: return chimera_rt_syscall(vm, 12, a1, a2, a3, 0, 0, 0, 0, pc); /* sched_getaffinity */
+                case 98: { /* futex */
+                    uint32_t op = (uint32_t)(a2 & 0x7fULL);
+                    if ((a1 & 3ULL) != 0) return -22;
+                    if (op == 0) {
+                        uint32_t cur = (uint32_t)chimera_rt_load(vm, a1, 4, pc);
+                        if (cur != (uint32_t)a3) return -11;
+                        return -38;
+                    }
+                    if (op == 1) return 0;
+                    return -38;
+                }
+                case 134: { /* rt_sigaction */
+                    if (a1 == 0 || a1 > 64 || a4 != 8) return -22;
+                    if (a3 != 0) { uint8_t *o = chimera_map_checked(vm, a3, 32, 1, pc); memset(o, 0, 32); }
+                    return 0;
+                }
+                case 135: { /* rt_sigprocmask */
+                    if (a4 != 8) return -22;
+                    if (a3 != 0) { uint8_t *o = chimera_map_checked(vm, a3, 8, 1, pc); memset(o, 0, 8); }
+                    return 0;
+                }
+                case 99: return (a2 == 24) ? 0 : -22; /* set_robust_list */
+                case 278: { /* getrandom */
+                    if (a2 > 0x10000ULL) return -22;
+                    uint8_t *out = chimera_map_checked(vm, a1, a2, 1, pc);
+                    for (uint64_t i = 0; i < a2; i++) out[i] = (uint8_t)((0x5Au + i * 31u) & 0xffu);
+                    return (int64_t)a2;
+                }
                 default: return -38; /* ENOSYS: fail closed, never exit silently */
             }
         }
@@ -2083,7 +2169,16 @@ int canopus_guest_run(int argc, char **argv, void *bridge_ctx) {
         reg_map.get("rsp").or_else(|| reg_map.get("sp")),
     ) {
         if let Some(pe) = &program.process_entry {
-            let mut aux: Vec<(u64, u64)> = vec![(6, 4096), (9, program.entry.pc)];
+            let mut aux: Vec<(u64, u64)> = vec![
+                (6, 4096),
+                (9, program.entry.pc),
+                (11, 1000),
+                (12, 1000),
+                (13, 1000),
+                (14, 1000),
+                (17, 100),
+                (23, 0),
+            ];
             if let Some((addr, stride, count)) = pe.phdr {
                 aux.extend([(3, addr), (4, stride), (5, count)]);
             }

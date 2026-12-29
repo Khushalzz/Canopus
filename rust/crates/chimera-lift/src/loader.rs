@@ -234,7 +234,7 @@ pub fn load_binary(bytes: &[u8]) -> Result<LoadedImage, LoadError> {
                 image_base,
                 segments,
                 imports,
-                stub_map: BTreeMap::new(),
+                stub_map,
                 phdr: None,
             })
         }

@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Runtime ABI & implementation identity embedded at compile time so any edit to
 /// `cranelift_rt.rs` automatically invalidates stale cached objects.
 const RUNTIME_RT_SOURCE: &str = include_str!("../../chimera-codegen/src/cranelift_rt.rs");
-const CACHE_SCHEMA_VERSION: &str = "canopus-v4-program-cache-v2";
+const CACHE_SCHEMA_VERSION: &str = "canopus-v4-program-cache-v3";
 const IR_SCHEMA_VERSION: &str = "chimera-ir-v2.5";
 
 /// Minimal FIPS 180-4 SHA-256 implementation (zero external crate churn under `--locked`).
@@ -168,6 +168,8 @@ pub struct CacheKeyInputs<'a> {
     pub raw_binary: &'a [u8],
     pub program: &'a Program,
     pub target: &'a str,
+    /// Guest ISA identity (x86_64, aarch64, riscv64, x86_64-pe).
+    pub guest_isa: &'a str,
     pub do_opt: bool,
     pub region_budget: usize,
     pub lift_mode: &'a str,
@@ -205,6 +207,7 @@ pub fn compute_cache_key(inputs: &CacheKeyInputs<'_>) -> String {
     h.update_len_prefixed("ir_schema", IR_SCHEMA_VERSION.as_bytes());
     h.update_len_prefixed("runtime_rt", RUNTIME_RT_SOURCE.as_bytes());
     h.update_len_prefixed("target", inputs.target.as_bytes());
+    h.update_len_prefixed("guest_isa", inputs.guest_isa.as_bytes());
     let flags = format!(
         "opt={}|rb={}|lm={}|rs={}|dyn={}|traps={}|maxb={}",
         inputs.do_opt,
@@ -358,6 +361,7 @@ mod tests {
             raw_binary: b"elf-bytes",
             program: &prog,
             target: "aarch64-linux-musl",
+            guest_isa: "x86_64",
             do_opt: true,
             region_budget: 256,
             lift_mode: "recursive",
@@ -376,6 +380,7 @@ mod tests {
             raw_binary: b"elf-bytes",
             program: &prog,
             target: "aarch64-linux-musl",
+            guest_isa: "x86_64",
             do_opt: true,
             region_budget: 256,
             lift_mode: "recursive",
@@ -394,6 +399,7 @@ mod tests {
             raw_binary: b"elf-bytes",
             program: &prog,
             target: "aarch64-linux-android",
+            guest_isa: "x86_64",
             do_opt: true,
             region_budget: 256,
             lift_mode: "recursive",

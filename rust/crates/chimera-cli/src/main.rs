@@ -389,6 +389,12 @@ fn run() -> Result<(), String> {
                     raw_binary: &raw,
                     program: &program,
                     target: &target,
+                    guest_isa: match image.format {
+                        chimera_lift::BinaryFormat::Elf64X86_64 => "x86_64",
+                        chimera_lift::BinaryFormat::Elf64Aarch64 => "aarch64",
+                        chimera_lift::BinaryFormat::Elf64Riscv64 => "riscv64",
+                        chimera_lift::BinaryFormat::Pe32PlusX86_64 => "x86_64-pe",
+                    },
                     do_opt,
                     region_budget,
                     lift_mode: lift_mode_str,

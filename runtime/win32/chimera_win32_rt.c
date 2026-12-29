@@ -85,7 +85,7 @@ extern uint64_t chimera_rt_shadow_pop(ChimeraVm *vm, uint64_t expected_sp, uint6
 #define WIN32_RT_CTX_MAGIC           0x57333243U /* "W32C" */
 #define WIN32_MAX_FILES              256U
 #define WIN32_IOB_SLOT_SIZE          48U /* matches x64 msvcrt _iobuf size */
-#define WIN32_HEAP_SLAB_SIZE         (64U * 1024U * 1024U)
+#define WIN32_HEAP_SLAB_SIZE         (256U * 1024U * 1024U)
 #define WIN32_HEAP_TAG               0x5748U
 #define WIN32_TEB_TAG                0x5754U
 #define WIN32_PEB_TAG                0x5750U
@@ -121,6 +121,7 @@ typedef struct {
     int32_t  fmode_val;
     int32_t  commode_val;
     int32_t  argc_val;
+    uint64_t argv_ptr;
     uint64_t argv_ptrs[4];
     uint64_t environ_ptrs[2];
     uint64_t acmdln_ptr;
@@ -138,6 +139,8 @@ typedef struct {
     uint32_t         _magic_pad;
     uint8_t          teb[WIN32_TEB_SIZE] __attribute__((aligned(16)));
     uint8_t          peb[WIN32_PEB_SIZE] __attribute__((aligned(16)));
+    uint64_t         static_tls_ptrs[64] __attribute__((aligned(16)));
+    uint8_t          static_tls_block[8192] __attribute__((aligned(16)));
     Win32CrtGlobals  crt;
     uint8_t         *heap_slab;
     uint64_t         heap_slab_size;
@@ -705,6 +708,10 @@ void chimera_host_init_globals(ChimeraVm *vm) {
     write_u64_le(ctx->teb + WIN32_TEB_OFF_SELF, teb_va);
     write_u64_le(ctx->teb + WIN32_TEB_OFF_PID, pid);
     write_u64_le(ctx->teb + WIN32_TEB_OFF_TID, pid + 4ULL);
+    write_u64_le(ctx->teb + 0x58U, (uint64_t)(uintptr_t)ctx->static_tls_ptrs);
+    for (size_t i = 0; i < 64; i++) {
+        ctx->static_tls_ptrs[i] = (uint64_t)(uintptr_t)ctx->static_tls_block;
+    }
     write_u64_le(ctx->teb + WIN32_TEB_OFF_PEB, peb_va);
     write_u32_le(ctx->teb + WIN32_TEB_OFF_LAST_ERROR, WIN32_ERROR_SUCCESS);
 
@@ -720,6 +727,7 @@ void chimera_host_init_globals(ChimeraVm *vm) {
     strncpy(ctx->crt.module_path, "C:\\canopus.exe", sizeof(ctx->crt.module_path) - 1);
     ctx->crt.acmdln_ptr = (uint64_t)(uintptr_t)ctx->crt.cmdline_a;
     ctx->crt.argc_val = 1;
+    ctx->crt.argv_ptr = (uint64_t)(uintptr_t)ctx->crt.argv_ptrs;
     ctx->crt.argv_ptrs[0] = (uint64_t)(uintptr_t)ctx->crt.cmdline_a;
     ctx->crt.argv_ptrs[1] = 0;
     ctx->crt.environ_ptrs[0] = 0;
@@ -734,6 +742,10 @@ void chimera_host_init_globals(ChimeraVm *vm) {
     vm->gs_base = teb_va;
     chimera_rt_register_host_region(vm, teb_va, WIN32_TEB_SIZE, CHIMERA_PF_R | CHIMERA_PF_W, WIN32_TEB_TAG);
     chimera_rt_register_host_region(vm, peb_va, WIN32_PEB_SIZE, CHIMERA_PF_R | CHIMERA_PF_W, WIN32_PEB_TAG);
+    chimera_rt_register_host_region(vm, (uint64_t)(uintptr_t)ctx->static_tls_ptrs, sizeof(ctx->static_tls_ptrs),
+                                    CHIMERA_PF_R | CHIMERA_PF_W, WIN32_TEB_TAG);
+    chimera_rt_register_host_region(vm, (uint64_t)(uintptr_t)ctx->static_tls_block, sizeof(ctx->static_tls_block),
+                                    CHIMERA_PF_R | CHIMERA_PF_W, WIN32_TEB_TAG);
     chimera_rt_register_host_region(vm, (uint64_t)(uintptr_t)&ctx->crt, sizeof(ctx->crt),
                                     CHIMERA_PF_R | CHIMERA_PF_W, WIN32_CRT_TAG);
     chimera_rt_register_host_region(vm, (uint64_t)(uintptr_t)&ctx->files[0], sizeof(ctx->files),
@@ -1423,7 +1435,6 @@ static int dispatch_crt(ChimeraVm *vm, const char *sym, uint64_t rsp, uint64_t p
         return 1;
     }
     if (strcmp(sym, "_errno") == 0) {
-        ctx->crt.errno_val = errno;
         win64_ret_u64(vm, (uint64_t)(uintptr_t)&ctx->crt.errno_val);
         return 1;
     }
@@ -1454,7 +1465,7 @@ static int dispatch_crt(ChimeraVm *vm, const char *sym, uint64_t rsp, uint64_t p
         return 1;
     }
     if (strcmp(sym, "__p___argv") == 0) {
-        win64_ret_u64(vm, (uint64_t)(uintptr_t)ctx->crt.argv_ptrs);
+        win64_ret_u64(vm, (uint64_t)(uintptr_t)&ctx->crt.argv_ptr);
         return 1;
     }
     if (strcmp(sym, "__p__environ") == 0 || strcmp(sym, "__initenv") == 0) {

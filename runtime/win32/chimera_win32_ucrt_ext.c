@@ -405,11 +405,12 @@ static int ucrt_vscan_str(ChimeraVm *vm, const char *input, const char *fmt, uin
 
 static int dispatch_ws2_32(ChimeraVm *vm, const char *sym, uint64_t rsp, uint64_t pc) {
     if (strcmp(sym, "WSAStartup") == 0) {
+        uint16_t req_ver = (uint16_t)w64_arg(vm, rsp, 0, pc);
         uint64_t data_va = w64_arg(vm, rsp, 1, pc);
         if (data_va) {
             uint8_t *p = chimera_rt_host_ptr(vm, data_va, 408, 1, pc);
             memset(p, 0, 408);
-            wr_u16(p + 0, 0x0202);
+            wr_u16(p + 0, req_ver ? req_ver : 0x0202);
             wr_u16(p + 2, 0x0202);
             strncpy((char *)(p + 4), "Canopus WinSock 2.2", 256);
         }
@@ -943,7 +944,21 @@ static int dispatch_crt_ext(ChimeraVm *vm, const char *sym, uint64_t rsp, uint64
     if (strcmp(sym, "_getcwd") == 0) {
         uint64_t buf_va = w64_arg(vm, rsp, 0, pc);
         int maxlen = (int32_t)w64_arg(vm, rsp, 1, pc);
-        const char *cwd = "C:\\";
+        char cwd[PATH_MAX];
+        strcpy(cwd, "C:\\");
+        char host_cwd[PATH_MAX];
+        const char *root = chimera_win32_drive_root(vm);
+        if (getcwd(host_cwd, sizeof(host_cwd)) && root && root[0]) {
+            size_t rlen = strlen(root);
+            if (strncmp(host_cwd, root, rlen) == 0 && (host_cwd[rlen] == '/' || host_cwd[rlen] == '\0')) {
+                const char *sub = host_cwd + rlen;
+                while (*sub == '/') sub++;
+                if (*sub) {
+                    snprintf(cwd, sizeof(cwd), "C:\\%s", sub);
+                    for (char *q = cwd; *q; q++) if (*q == '/') *q = '\\';
+                }
+            }
+        }
         size_t len = strlen(cwd) + 1U;
         if (buf_va == 0) {
             size_t alloc_n = (maxlen > (int)len) ? (size_t)maxlen : len;

@@ -314,8 +314,8 @@ fn run() -> Result<(), String> {
 
     let mut pic_jump_tables = 0usize;
     let mut recovered_seed_count = 0usize;
-    if recover_seeds && !is_pe {
-        let rec = discover_cfg_seeds(&image, Some(&raw), 4096);
+    if recover_seeds {
+        let rec = discover_cfg_seeds(&image, if is_pe { None } else { Some(&raw) }, 4096);
         pic_jump_tables = rec.pic_jump_tables_found;
         recovered_seed_count = rec.seeds.len();
         extra_seeds.extend(rec.seeds);

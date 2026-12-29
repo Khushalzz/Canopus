@@ -44,8 +44,8 @@ _Static_assert(offsetof(SDL_Surface, format) == 8, "SDL_Surface.format offset mi
 _Static_assert(sizeof(SDL_AudioSpec) == 32, "SDL_AudioSpec must be 32 bytes");
 _Static_assert(SDL_NUM_SCANCODES == 512, "SDL_NUM_SCANCODES expected to be 512");
 
-#define CHIMERA_SDL2_MAX_SURFACES  256U
-#define CHIMERA_SDL2_MAX_RWOPS     64U
+#define CHIMERA_SDL2_MAX_SURFACES  4096U
+#define CHIMERA_SDL2_MAX_RWOPS     256U
 #define CHIMERA_SDL2_MAX_HOSTALLOC 256U
 #define CHIMERA_SDL2_MAX_AUDIO     8U
 #define CHIMERA_SDL2_MAX_EFFECTS   32U

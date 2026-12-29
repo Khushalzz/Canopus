@@ -514,7 +514,7 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
             }
 
             // TBZ / TBNZ
-            if insn & 0x7f00_0000 == 0x3600_0000 {
+            if insn & 0x7e00_0000 == 0x3600_0000 {
                 let b5 = ((insn >> 31) & 1) << 5;
                 let b40 = (insn >> 19) & 0x1f;
                 let bit = b5 | b40;
@@ -785,16 +785,39 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                 let b = read_x(&mut gb, rm, bits, false);
                 let r = match opcode {
                     2 | 3 => {
+                        let signed = opcode == 3;
+                        let int_min = 1u64 << (bits - 1);
+                        let all_ones = if bits == 64 { u64::MAX } else { 0xffff_ffff };
+                        let is_zero = gb.alu_flags("sub", b, Atom::int(0, bits), bits).zero;
+                        let is_ovf = if signed {
+                            let a_min = gb.alu_flags("sub", a, Atom::int(int_min, bits), bits).zero;
+                            let b_m1 = gb.alu_flags("sub", b, Atom::int(all_ones, bits), bits).zero;
+                            gb.bool_and(a_min, b_m1)
+                        } else {
+                            Atom::bool(false)
+                        };
+                        let special = gb.bool_or(is_zero, is_ovf);
+                        let safe_b = gb.select(special, Atom::int(1, bits), b);
+                        let high = if signed {
+                            gb.alu("ashr", a, Atom::int((bits - 1) as u64, bits), bits)
+                        } else {
+                            Atom::int(0, bits)
+                        };
                         let out = gb.fresh(chimera_ir::Ty::Bits(bits));
                         gb.effects.push(Effect::Div {
                             out,
                             lhs: a,
-                            high: Atom::int(0, bits),
-                            rhs: b,
-                            signed: opcode == 3,
+                            high,
+                            rhs: safe_b,
+                            signed,
                             remainder: false,
                         });
-                        Gb::atom(out)
+                        let with_ovf = if signed {
+                            gb.select(is_ovf, Atom::int(int_min, bits), Gb::atom(out))
+                        } else {
+                            Gb::atom(out)
+                        };
+                        gb.select(is_zero, Atom::int(0, bits), with_ovf)
                     }
                     8..=11 => {
                         let mask = (bits as u64) - 1;
@@ -904,7 +927,7 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
             }
 
             // Data-processing (2 source): UDIV/SDIV/LSLV/LSRV/ASRV/RORV
-            if insn & 0x3b20_0c00 == 0x3820_0800 {
+            if insn & 0x3f20_0c00 == 0x3820_0800 {
                 let size = (insn >> 30) & 3;
                 let opc = (insn >> 22) & 3;
                 let rm = ((insn >> 16) & 31) as u8;
@@ -1143,7 +1166,7 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
             }
 
             // Load/store register (unsigned immediate)
-            if insn & 0x3b00_0000 == 0x3900_0000 {
+            if insn & 0x3f00_0000 == 0x3900_0000 {
                 let size = (insn >> 30) & 3;
                 let opc = (insn >> 22) & 3;
                 let imm12 = ((insn >> 10) & 0xfff) as u64;
@@ -1170,9 +1193,9 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
             }
 
             // Load/store register (unscaled / pre-index / post-index immediate)
-            if insn & 0x3b20_0c00 == 0x3800_0000
-                || insn & 0x3b20_0c00 == 0x3800_0400
-                || insn & 0x3b20_0c00 == 0x3800_0c00
+            if insn & 0x3f20_0c00 == 0x3800_0000
+                || insn & 0x3f20_0c00 == 0x3800_0400
+                || insn & 0x3f20_0c00 == 0x3800_0c00
             {
                 let size = (insn >> 30) & 3;
                 let opc = (insn >> 22) & 3;
@@ -1211,7 +1234,7 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
             }
 
             // Load register (literal)
-            if insn & 0x3b00_0000 == 0x1800_0000 {
+            if insn & 0x3f00_0000 == 0x1800_0000 {
                 let opc = (insn >> 30) & 3;
                 let rt = (insn & 31) as u8;
                 let imm = sext(((insn >> 5) & 0x7ffff) as u64, 19) << 2;
@@ -1742,7 +1765,7 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
             }
 
             // SIMD/FP LDP / STP (S, D, Q pairs)
-            if (insn >> 27) & 7 == 5 && (insn >> 26) & 1 == 1 {
+            if (insn >> 25) & 0x1f == 0x16 {
                 let opc = (insn >> 30) & 3;
                 let mode = (insn >> 23) & 3;
                 let is_load = (insn >> 22) & 1 == 1;
@@ -1824,6 +1847,191 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                     pc = next_pc;
                     continue;
                 }
+            }
+
+            // AdvSIMD scalar FCVTZS Sd/Dd, Sn/Dn (float -> signed int in FP reg)
+            if insn & 0x7fbf_fc00 == 0x5ea1_b800 {
+                let sz = (insn >> 22) & 1; // 0 = f32->i32, 1 = f64->i64
+                let rn = ((insn >> 5) & 31) as u8;
+                let rd = (insn & 31) as u8;
+                let fv = read_v(&mut gb, &mut next_vtmp, rn);
+                if sz == 1 {
+                    let iv = gb.fresh(Ty::Bits(64));
+                    gb.effects.push(Effect::VF64ToInt {
+                        out: iv,
+                        src: fv,
+                        trunc: true,
+                    });
+                    let iv_a = Gb::atom(iv);
+                    let lo32 = gb.resize(iv_a, 32);
+                    let hi64 = gb.alu("lshr", iv_a, Atom::int(32, 64), 64);
+                    let hi32 = gb.resize(hi64, 32);
+                    let vlo = vfresh(&mut gb, &mut next_vtmp);
+                    gb.effects.push(Effect::VMovD {
+                        out: vlo,
+                        src: lo32,
+                    });
+                    let vhi = vfresh(&mut gb, &mut next_vtmp);
+                    gb.effects.push(Effect::VMovD {
+                        out: vhi,
+                        src: hi32,
+                    });
+                    let out = vfresh(&mut gb, &mut next_vtmp);
+                    gb.effects.push(Effect::VShuffle {
+                        out,
+                        lhs: vlo,
+                        rhs: vhi,
+                        kind: "punpckldq".into(),
+                        imm8: 0,
+                        width: 128,
+                    });
+                    write_v(&mut gb, rd, out);
+                } else {
+                    let iv = gb.fresh(Ty::Bits(32));
+                    gb.effects.push(Effect::VF32ToInt {
+                        out: iv,
+                        src: fv,
+                        trunc: true,
+                    });
+                    let out = vfresh(&mut gb, &mut next_vtmp);
+                    gb.effects.push(Effect::VMovD {
+                        out,
+                        src: Gb::atom(iv),
+                    });
+                    write_v(&mut gb, rd, out);
+                }
+                pc = next_pc;
+                continue;
+            }
+
+            // Scalar FP immediate: FMOV Sd/Dd, #imm8 (expanded 8-bit IEEE-754 float)
+            if insn & 0x5f20_1fe0 == 0x1e20_1000 {
+                let ftype = (insn >> 22) & 3;
+                let imm8 = (insn >> 13) & 0xff;
+                let rd = (insn & 31) as u8;
+                if ftype == 0 || ftype == 1 {
+                    let sign = ((imm8 >> 7) & 1) as u64;
+                    let exp_b = ((imm8 >> 6) & 1) as u64;
+                    let exp_lo = ((imm8 >> 4) & 3) as u64;
+                    let frac = (imm8 & 0xf) as u64;
+                    let mut bytes = [0u8; 16];
+                    if ftype == 1 {
+                        let exp =
+                            ((1 - exp_b) << 10) | (if exp_b != 0 { 0x3fc } else { 0 }) | exp_lo;
+                        let bits = (sign << 63) | (exp << 52) | (frac << 48);
+                        bytes[..8].copy_from_slice(&bits.to_le_bytes());
+                    } else {
+                        let exp = ((1 - exp_b) << 7) | (if exp_b != 0 { 0x7c } else { 0 }) | exp_lo;
+                        let bits = ((sign << 31) | (exp << 23) | (frac << 19)) as u32;
+                        bytes[..4].copy_from_slice(&bits.to_le_bytes());
+                    }
+                    let out = vfresh(&mut gb, &mut next_vtmp);
+                    gb.effects.push(Effect::VConst {
+                        out,
+                        data: bytes.to_vec(),
+                    });
+                    write_v(&mut gb, rd, out);
+                    pc = next_pc;
+                    continue;
+                }
+            }
+
+            // Scalar FP data-processing (3 sources): FMADD/FMSUB/FNMADD/FNMSUB
+            if insn & 0x5f20_0000 == 0x1f00_0000 {
+                let ftype = (insn >> 22) & 3;
+                let o1 = (insn >> 21) & 1;
+                let rm = ((insn >> 16) & 31) as u8;
+                let o0 = (insn >> 15) & 1;
+                let ra = ((insn >> 10) & 31) as u8;
+                let rn = ((insn >> 5) & 31) as u8;
+                let rd = (insn & 31) as u8;
+                if ftype == 0 || ftype == 1 {
+                    let vn = read_v(&mut gb, &mut next_vtmp, rn);
+                    let vm = read_v(&mut gb, &mut next_vtmp, rm);
+                    let va = read_v(&mut gb, &mut next_vtmp, ra);
+                    let prod = vfresh(&mut gb, &mut next_vtmp);
+                    if ftype == 1 {
+                        gb.effects.push(Effect::VF64Bin {
+                            out: prod,
+                            fop: "mul".into(),
+                            lhs: vn,
+                            rhs: vm,
+                        });
+                    } else {
+                        gb.effects.push(Effect::VF32Bin {
+                            out: prod,
+                            fop: "mul".into(),
+                            lhs: vn,
+                            rhs: vm,
+                        });
+                    }
+                    let lhs_a = if o1 == 1 {
+                        let mut bytes = [0u8; 16];
+                        if ftype == 1 {
+                            bytes[..8].copy_from_slice(&0x8000_0000_0000_0000u64.to_le_bytes());
+                        } else {
+                            bytes[..4].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+                        }
+                        let mask_v = vfresh(&mut gb, &mut next_vtmp);
+                        gb.effects.push(Effect::VConst {
+                            out: mask_v,
+                            data: bytes.to_vec(),
+                        });
+                        let neg_a = vfresh(&mut gb, &mut next_vtmp);
+                        gb.effects.push(Effect::VXor {
+                            out: neg_a,
+                            lhs: va,
+                            rhs: mask_v,
+                        });
+                        neg_a
+                    } else {
+                        va
+                    };
+                    let fop = if (o1 ^ o0) == 0 { "add" } else { "sub" };
+                    let out = vfresh(&mut gb, &mut next_vtmp);
+                    if ftype == 1 {
+                        gb.effects.push(Effect::VF64Bin {
+                            out,
+                            fop: fop.into(),
+                            lhs: lhs_a,
+                            rhs: prod,
+                        });
+                    } else {
+                        gb.effects.push(Effect::VF32Bin {
+                            out,
+                            fop: fop.into(),
+                            lhs: lhs_a,
+                            rhs: prod,
+                        });
+                    }
+                    write_v(&mut gb, rd, out);
+                    pc = next_pc;
+                    continue;
+                }
+            }
+
+            // Scalar AdvSIMD modified immediate: MOVI Dd, #imm64 (0x2f00_e400)
+            if insn & 0xfff8_fc00 == 0x2f00_e400 {
+                let abc = (insn >> 16) & 7;
+                let defgh = (insn >> 5) & 0x1f;
+                let imm8 = ((abc << 5) | defgh) as u8;
+                let rd = (insn & 31) as u8;
+                let mut val: u64 = 0;
+                for bit in 0..8 {
+                    if (imm8 >> bit) & 1 != 0 {
+                        val |= 0xffu64 << (bit * 8);
+                    }
+                }
+                let mut bytes = [0u8; 16];
+                bytes[..8].copy_from_slice(&val.to_le_bytes());
+                let out = vfresh(&mut gb, &mut next_vtmp);
+                gb.effects.push(Effect::VConst {
+                    out,
+                    data: bytes.to_vec(),
+                });
+                write_v(&mut gb, rd, out);
+                pc = next_pc;
+                continue;
             }
 
             // Scalar FP data-processing (2 source): FADD/FSUB/FMUL/FDIV/FMAX/FMIN

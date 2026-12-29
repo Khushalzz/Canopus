@@ -1632,16 +1632,125 @@ pub fn try_lower_iced(
                 }
             }
         }
+        Mnemonic::Pextrw | Mnemonic::Vpextrw => {
+            if insn.op_kind(0) == OpKind::Register {
+                if let Some(src) = ctx.read_vec_op(&insn, 1, 128) {
+                    let out = ctx.fresh(Ty::Bits(64));
+                    ctx.effects.push(Effect::VPextrW {
+                        out: out.clone(),
+                        src,
+                        imm8: insn.immediate8() & 7,
+                    });
+                    if ctx
+                        .write_gpr(
+                            insn.op0_register(),
+                            Atom::Value {
+                                id: out.id,
+                                ty: out.ty,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return IcedLowerOutcome::Continue { next_pc };
+                    }
+                }
+            }
+        }
+        Mnemonic::Vextracti128 | Mnemonic::Vextractf128 => {
+            if let Some(src) = ctx.read_vec_op(&insn, 1, 256) {
+                let imm = insn.immediate8() & 1;
+                let out = ctx.vfresh();
+                // perm2i128 with imm8 = 0x80 | imm places lane `imm` in low 128 bits and zeros high 128 bits.
+                ctx.effects.push(Effect::VShuffle {
+                    out,
+                    kind: "perm2i128".into(),
+                    width: 256,
+                    lhs: src,
+                    rhs: src,
+                    imm8: 0x80 | imm,
+                });
+                if ctx.write_vec_op(&insn, 0, out, 128, true).is_some() {
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
+        }
+        Mnemonic::Psadbw
+        | Mnemonic::Vpsadbw
+        | Mnemonic::Aesenc
+        | Mnemonic::Vaesenc
+        | Mnemonic::Aesenclast
+        | Mnemonic::Vaesenclast
+        | Mnemonic::Aesdec
+        | Mnemonic::Vaesdec
+        | Mnemonic::Aesdeclast
+        | Mnemonic::Vaesdeclast => {
+            let (li, ri) = if insn.op_count() == 3 { (1, 2) } else { (0, 1) };
+            let kind = match mnem {
+                Mnemonic::Psadbw | Mnemonic::Vpsadbw => "psadbw",
+                Mnemonic::Aesenc | Mnemonic::Vaesenc => "aesenc",
+                Mnemonic::Aesenclast | Mnemonic::Vaesenclast => "aesenclast",
+                Mnemonic::Aesdec | Mnemonic::Vaesdec => "aesdec",
+                _ => "aesdeclast",
+            };
+            if let (Some(l), Some(r)) = (
+                ctx.read_vec_op(&insn, li, vec_width),
+                ctx.read_vec_op(&insn, ri, vec_width),
+            ) {
+                let out = ctx.vfresh();
+                ctx.effects.push(Effect::VShuffle {
+                    out,
+                    kind: kind.into(),
+                    width: vec_width,
+                    lhs: l,
+                    rhs: r,
+                    imm8: 0,
+                });
+                if ctx.write_vec_op(&insn, 0, out, vec_width, is_vex).is_some() {
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
+        }
+        Mnemonic::Aesimc
+        | Mnemonic::Vaesimc
+        | Mnemonic::Aeskeygenassist
+        | Mnemonic::Vaeskeygenassist => {
+            let kind = match mnem {
+                Mnemonic::Aesimc | Mnemonic::Vaesimc => "aesimc",
+                _ => "aeskeygenassist",
+            };
+            let imm8 = if matches!(mnem, Mnemonic::Aeskeygenassist | Mnemonic::Vaeskeygenassist) {
+                insn.immediate8()
+            } else {
+                0
+            };
+            if let Some(src) = ctx.read_vec_op(&insn, 1, vec_width) {
+                let out = ctx.vfresh();
+                ctx.effects.push(Effect::VShuffle {
+                    out,
+                    kind: kind.into(),
+                    width: vec_width,
+                    lhs: src,
+                    rhs: src,
+                    imm8,
+                });
+                if ctx.write_vec_op(&insn, 0, out, vec_width, is_vex).is_some() {
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
+        }
         Mnemonic::Shufps
         | Mnemonic::Vshufps
         | Mnemonic::Shufpd
         | Mnemonic::Vshufpd
         | Mnemonic::Palignr
-        | Mnemonic::Vpalignr => {
+        | Mnemonic::Vpalignr
+        | Mnemonic::Pclmulqdq
+        | Mnemonic::Vpclmulqdq => {
             let (li, ri) = if insn.op_count() == 4 { (1, 2) } else { (0, 1) };
             let kind = match mnem {
                 Mnemonic::Shufps | Mnemonic::Vshufps => "shufps",
                 Mnemonic::Shufpd | Mnemonic::Vshufpd => "shufpd",
+                Mnemonic::Pclmulqdq | Mnemonic::Vpclmulqdq => "pclmulqdq",
                 _ => "palignr",
             };
             if let (Some(l), Some(r)) = (

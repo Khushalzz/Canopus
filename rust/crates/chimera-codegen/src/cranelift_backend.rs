@@ -2042,6 +2042,14 @@ where
                         "psubsw" => 51,
                         "psubusb" => 52,
                         "psubusw" => 53,
+                        "psadbw" => 54,
+                        "pclmulqdq" => 55,
+                        "aesenc" => 56,
+                        "aesenclast" => 57,
+                        "aesdec" => 58,
+                        "aesdeclast" => 59,
+                        "aesimc" => 60,
+                        "aeskeygenassist" => 61,
                         _ => return Err(format!("unsupported v_shuffle {kind}")),
                     };
                     let k_v = b.ins().iconst(types::I32, kc);

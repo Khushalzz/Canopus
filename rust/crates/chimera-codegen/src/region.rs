@@ -434,6 +434,7 @@ mod tests {
             external_stubs: Vec::new(),
             guest_imports: Vec::new(),
             init_array: Vec::new(),
+            initial_fs_base: 0,
         }
     }
 

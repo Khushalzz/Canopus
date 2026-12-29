@@ -54,6 +54,7 @@ const SHN_UNDEF: u16 = 0;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
+const PT_TLS: u32 = 7;
 
 // Dynamic tags.
 const DT_NULL: i64 = 0;
@@ -91,6 +92,9 @@ pub const R_X86_64_COPY: u32 = 5;
 pub const R_X86_64_GLOB_DAT: u32 = 6;
 pub const R_X86_64_JUMP_SLOT: u32 = 7;
 pub const R_X86_64_RELATIVE: u32 = 8;
+pub const R_X86_64_DTPMOD64: u32 = 16;
+pub const R_X86_64_DTPOFF64: u32 = 17;
+pub const R_X86_64_TPOFF64: u32 = 18;
 pub const R_X86_64_IRELATIVE: u32 = 37;
 
 // Symbol binding and type.
@@ -253,6 +257,8 @@ pub struct DynElfInfo {
     pub fini_array_sz: u64,
     pub init_array: Vec<u64>,
     pub fini_array: Vec<u64>,
+    /// Optional ELF PT_TLS template: (init_bytes, memsz, align).
+    pub tls_template: Option<(Vec<u8>, u64, u64)>,
     pub has_gnu_hash: bool,
     pub has_sysv_hash: bool,
     pub syms: Vec<ElfDynSym>,
@@ -339,6 +345,8 @@ pub struct ResolvedDynClosure {
     pub stub_map: BTreeMap<u64, (String, String)>,
     /// Map from PLT thunk guest VA to resolved native-bridge stub VA.
     pub plt_stub_map: BTreeMap<u64, u64>,
+    /// Initial Variant-II static TLS thread pointer (`fs_base`), or 0 if no PT_TLS.
+    pub initial_fs_base: u64,
 }
 
 /// Return true if `va` lies inside `[0x7100_0000, 0x7110_0000)`.
@@ -624,6 +632,7 @@ struct RawDynModule {
     ph_loads: Vec<(u64, u64, u64, u8, Vec<u8>)>, // (p_vaddr, p_memsz, p_align, flags, file_bytes)
     pt_dynamic: Option<(u64, u64)>,              // (p_offset, p_filesz)
     pt_interp: Option<(u64, u64)>,               // (p_offset, p_filesz)
+    pt_tls: Option<(Vec<u8>, u64, u64)>,         // (init_bytes, memsz, align)
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
@@ -812,6 +821,7 @@ fn parse_raw_elf64(bytes: &[u8]) -> Result<RawDynModule, DynElfError> {
     let mut ph_loads = Vec::new();
     let mut pt_dynamic = None;
     let mut pt_interp = None;
+    let mut pt_tls = None;
 
     for i in 0..e_phnum {
         let off = (e_phoff as usize)
@@ -855,6 +865,16 @@ fn parse_raw_elf64(bytes: &[u8]) -> Result<RawDynModule, DynElfError> {
             PT_INTERP => {
                 pt_interp = Some((p_offset, p_filesz));
             }
+            PT_TLS => {
+                let fend = p_offset
+                    .checked_add(p_filesz)
+                    .ok_or_else(|| DynElfError::InvalidElf("PT_TLS file range overflow".into()))?;
+                if fend as usize > bytes.len() {
+                    return Err(DynElfError::InvalidElf("PT_TLS exceeds file size".into()));
+                }
+                let tdata = bytes[p_offset as usize..fend as usize].to_vec();
+                pt_tls = Some((tdata, p_memsz, p_align.max(1)));
+            }
             _ => {}
         }
     }
@@ -871,6 +891,7 @@ fn parse_raw_elf64(bytes: &[u8]) -> Result<RawDynModule, DynElfError> {
         ph_loads,
         pt_dynamic,
         pt_interp,
+        pt_tls,
     })
 }
 
@@ -1277,6 +1298,7 @@ fn parse_dyn_info_with_bias(
         fini_array_sz,
         init_array,
         fini_array,
+        tls_template: raw.pt_tls.clone(),
         has_gnu_hash: gnu_hash.is_some(),
         has_sysv_hash: sysv_hash.is_some(),
         syms,
@@ -1725,6 +1747,55 @@ pub fn resolve_dyn_closure(
     };
 
     // Apply relocations across root and all guest .so modules.
+    // Build x86-64 Variant-II static TLS layout across all loaded modules with PT_TLS.
+    let mut tls_tp_offsets: Vec<Option<i64>> = vec![None; modules.len()];
+    let mut total_tls_size: u64 = 0;
+    for (idx, m) in modules.iter().enumerate() {
+        if let Some((_, memsz, align)) = &m.info.tls_template {
+            let al = (*align).max(1);
+            total_tls_size = (total_tls_size + *memsz + al - 1) & !(al - 1);
+            tls_tp_offsets[idx] = Some(-(total_tls_size as i64));
+        }
+    }
+    let mut static_tls_segment: Option<Segment> = None;
+    let mut initial_fs_base: u64 = 0;
+    if total_tls_size > 0 {
+        let tls_block_aligned = (total_tls_size + 0xfff) & !0xfff;
+        let max_mod_va = modules
+            .iter()
+            .map(|m| m.max_va)
+            .max()
+            .unwrap_or(0x4000_0000);
+        let tls_seg_va = ((max_mod_va + 0x10000) + 0xfff) & !0xfff;
+        let tp_va = tls_seg_va + tls_block_aligned;
+        let total_seg_len = (tls_block_aligned + 4096) as usize;
+        let mut buf = vec![0u8; total_seg_len];
+        for (idx, m) in modules.iter().enumerate() {
+            if let (Some(tp_off), Some((tdata, _, _))) = (tls_tp_offsets[idx], &m.info.tls_template)
+            {
+                let start = (tls_block_aligned as i64 + tp_off) as usize;
+                let end = start + tdata.len();
+                if end <= buf.len() {
+                    buf[start..end].copy_from_slice(tdata);
+                }
+            }
+        }
+        // Populate Variant-II TCB at tp_va: self-pointer (+0x00), stack canary (+0x28), pointer guard (+0x30).
+        let tcb_off = tls_block_aligned as usize;
+        buf[tcb_off..tcb_off + 8].copy_from_slice(&tp_va.to_le_bytes());
+        buf[tcb_off + 0x28..tcb_off + 0x30]
+            .copy_from_slice(&0x5A3C_9E1F_7B2D_4800u64.to_le_bytes());
+        buf[tcb_off + 0x30..tcb_off + 0x38]
+            .copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        static_tls_segment = Some(Segment {
+            vaddr: tls_seg_va,
+            memsz: total_seg_len as u64,
+            data: buf,
+            flags: 6, // PF_R | PF_W
+        });
+        initial_fs_base = tp_va;
+    }
+
     // We snapshot immutable segment slices from guest modules to satisfy R_X86_64_COPY cleanly.
     let copy_sources: Vec<Vec<Segment>> = modules.iter().map(|m| m.info.segments.clone()).collect();
 
@@ -1887,6 +1958,93 @@ pub fn resolve_dyn_closure(
                         &final_val.to_le_bytes(),
                     )?;
                 }
+                R_X86_64_TPOFF64 => {
+                    let sym_opt = modules[mod_idx].info.syms.get(rel.sym_idx).cloned();
+                    let (def_mod_idx, sym_val) =
+                        if let Some(sym) = sym_opt.as_ref().filter(|s| !s.name.is_empty()) {
+                            let mut found = None;
+                            for (mi, m) in modules.iter().enumerate() {
+                                if let Some(sdef) = m
+                                    .info
+                                    .syms
+                                    .iter()
+                                    .find(|s| s.name == sym.name && s.is_defined())
+                                {
+                                    found = Some((mi, sdef.value));
+                                    break;
+                                }
+                            }
+                            found.unwrap_or((mod_idx, sym.value))
+                        } else {
+                            (mod_idx, 0u64)
+                        };
+                    let tp_base = tls_tp_offsets
+                        .get(def_mod_idx)
+                        .and_then(|o| *o)
+                        .ok_or_else(|| {
+                            DynElfError::MalformedDynamic(format!(
+                                "R_X86_64_TPOFF64 in `{mod_name}` references module without PT_TLS"
+                            ))
+                        })?;
+                    let val = tp_base
+                        .wrapping_add(sym_val as i64)
+                        .wrapping_add(rel.addend) as u64;
+                    ensure_writable_and_write(
+                        &mut modules[mod_idx].info.segments,
+                        &mod_name,
+                        reloc_va,
+                        &val.to_le_bytes(),
+                    )?;
+                }
+                R_X86_64_DTPMOD64 => {
+                    let sym_opt = modules[mod_idx].info.syms.get(rel.sym_idx).cloned();
+                    let def_mod_idx =
+                        if let Some(sym) = sym_opt.as_ref().filter(|s| !s.name.is_empty()) {
+                            modules
+                                .iter()
+                                .position(|m| {
+                                    m.info
+                                        .syms
+                                        .iter()
+                                        .any(|s| s.name == sym.name && s.is_defined())
+                                })
+                                .unwrap_or(mod_idx)
+                        } else {
+                            mod_idx
+                        };
+                    let mod_id = (def_mod_idx as u64) + 1;
+                    ensure_writable_and_write(
+                        &mut modules[mod_idx].info.segments,
+                        &mod_name,
+                        reloc_va,
+                        &mod_id.to_le_bytes(),
+                    )?;
+                }
+                R_X86_64_DTPOFF64 => {
+                    let sym_opt = modules[mod_idx].info.syms.get(rel.sym_idx).cloned();
+                    let sym_val = if let Some(sym) = sym_opt.as_ref().filter(|s| !s.name.is_empty())
+                    {
+                        modules
+                            .iter()
+                            .find_map(|m| {
+                                m.info
+                                    .syms
+                                    .iter()
+                                    .find(|s| s.name == sym.name && s.is_defined())
+                                    .map(|s| s.value)
+                            })
+                            .unwrap_or(sym.value)
+                    } else {
+                        0u64
+                    };
+                    let val = (sym_val as i64).wrapping_add(rel.addend) as u64;
+                    ensure_writable_and_write(
+                        &mut modules[mod_idx].info.segments,
+                        &mod_name,
+                        reloc_va,
+                        &val.to_le_bytes(),
+                    )?;
+                }
                 R_X86_64_IRELATIVE => {
                     return Err(DynElfError::UnsupportedRelocation {
                         module: mod_name,
@@ -1926,6 +2084,9 @@ pub fn resolve_dyn_closure(
 
     for m in &modules {
         merged_segments.extend(m.info.segments.clone());
+    }
+    if let Some(tls_seg) = static_tls_segment {
+        merged_segments.push(tls_seg);
     }
     check_no_segment_overlap(&merged_segments)?;
 
@@ -1982,6 +2143,7 @@ pub fn resolve_dyn_closure(
         unresolved_weak,
         stub_map,
         plt_stub_map,
+        initial_fs_base,
     })
 }
 

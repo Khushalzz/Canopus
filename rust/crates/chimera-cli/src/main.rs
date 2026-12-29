@@ -195,7 +195,7 @@ fn run() -> Result<(), String> {
         "elf64-static"
     };
 
-    let (image, ext_stubs, guest_imports, init_array, loaded_seeds) = if is_pe {
+    let (image, ext_stubs, guest_imports, init_array, initial_fs_base, loaded_seeds) = if is_pe {
         let mut pe_opts = PeLoadOptions::default();
         if let Some(parent) = input.parent() {
             pe_opts.dll_search_dirs.push(parent.to_path_buf());
@@ -269,6 +269,7 @@ fn run() -> Result<(), String> {
             pe.external_stubs,
             Vec::new(),
             pe.init_array,
+            0u64,
             seeds.into_iter().collect::<Vec<_>>(),
         )
     } else if dynamic_elf {
@@ -314,6 +315,7 @@ fn run() -> Result<(), String> {
             resolved.external_stubs,
             resolved.guest_imports,
             resolved.init_array,
+            resolved.initial_fs_base,
             seeds.into_iter().collect::<Vec<_>>(),
         )
     } else {
@@ -322,6 +324,7 @@ fn run() -> Result<(), String> {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            0u64,
             Vec::new(),
         )
     };
@@ -375,6 +378,7 @@ fn run() -> Result<(), String> {
     lifted_program.external_stubs = ext_stubs;
     lifted_program.guest_imports = guest_imports;
     lifted_program.init_array = init_array;
+    lifted_program.initial_fs_base = initial_fs_base;
 
     let (program, opt_stats) = if do_opt {
         optimize_program(&lifted_program)

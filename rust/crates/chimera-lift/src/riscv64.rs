@@ -1688,6 +1688,7 @@ pub fn lift_riscv64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
         external_stubs: vec![],
         guest_imports: vec![],
         init_array: vec![],
+        initial_fs_base: 0,
     };
 
     Ok(LiftResult {

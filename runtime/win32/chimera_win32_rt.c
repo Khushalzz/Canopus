@@ -82,9 +82,10 @@ extern uint64_t chimera_rt_shadow_pop(ChimeraVm *vm, uint64_t expected_sp, uint6
 #define WIN32_MEM_RELEASE            0x00008000U
 #define WIN32_HEAP_ZERO_MEMORY       0x00000008U
 
-#define WIN32_MAX_FILES              64U
+#define WIN32_RT_CTX_MAGIC           0x57333243U /* "W32C" */
+#define WIN32_MAX_FILES              256U
 #define WIN32_IOB_SLOT_SIZE          48U /* matches x64 msvcrt _iobuf size */
-#define WIN32_HEAP_SLAB_SIZE         (16U * 1024U * 1024U)
+#define WIN32_HEAP_SLAB_SIZE         (64U * 1024U * 1024U)
 #define WIN32_HEAP_TAG               0x5748U
 #define WIN32_TEB_TAG                0x5754U
 #define WIN32_PEB_TAG                0x5750U
@@ -133,6 +134,8 @@ typedef struct {
 } Win32CrtGlobals;
 
 typedef struct {
+    uint32_t         magic;
+    uint32_t         _magic_pad;
     uint8_t          teb[WIN32_TEB_SIZE] __attribute__((aligned(16)));
     uint8_t          peb[WIN32_PEB_SIZE] __attribute__((aligned(16)));
     Win32CrtGlobals  crt;
@@ -152,7 +155,10 @@ static Win32RtCtx g_default_win32_ctx;
 
 static Win32RtCtx *win32_ctx(ChimeraVm *vm) {
     if (vm && vm->bridge_ctx) {
-        return (Win32RtCtx *)vm->bridge_ctx;
+        uint32_t m = *(const uint32_t *)vm->bridge_ctx;
+        if (m == WIN32_RT_CTX_MAGIC) {
+            return (Win32RtCtx *)vm->bridge_ctx;
+        }
     }
     return &g_default_win32_ctx;
 }
@@ -453,9 +459,7 @@ static uint64_t win32_alloc_file_slot(ChimeraVm *vm, FILE *fp) {
             ctx->files[i].fp = fp;
             ctx->files[i].is_std = 0;
             ctx->files[i].std_fd = -1;
-            uint64_t va = (uint64_t)(uintptr_t)&ctx->files[i];
-            chimera_rt_register_host_region(vm, va, sizeof(Win32FileSlot), CHIMERA_PF_R | CHIMERA_PF_W, WIN32_CRT_TAG);
-            return va;
+            return (uint64_t)(uintptr_t)&ctx->files[i];
         }
     }
     return 0;
@@ -498,7 +502,9 @@ static uint64_t win32_load_module(ChimeraVm *vm, const char *name) {
     if (!is_kernel_dll(name) && !is_crt_dll(name) &&
         !streq_ci(name, "user32.dll") && !streq_ci(name, "gdi32.dll") &&
         !streq_ci(name, "winmm.dll") && !streq_ci(name, "dxgi.dll") &&
-        !streq_ci(name, "d3d11.dll")) {
+        !streq_ci(name, "d3d11.dll") && !streq_ci(name, "sdl2.dll") &&
+        !streq_ci(name, "sdl2_mixer.dll") && !streq_ci(name, "ws2_32.dll") &&
+        !streq_ci(name, "advapi32.dll")) {
         win32_set_last_error(vm, WIN32_ERROR_MOD_NOT_FOUND);
         return 0;
     }
@@ -673,12 +679,20 @@ void chimera_host_init_globals(ChimeraVm *vm) {
     if (!vm) return;
     Win32RtCtx *ctx = win32_ctx(vm);
     memset(ctx, 0, sizeof(*ctx));
+    ctx->magic = WIN32_RT_CTX_MAGIC;
 
     const char *env_root = getenv("CHIMERA_WIN32_ROOT");
+    const char *asset_root = getenv("CANOPUS_ASSET_DIR");
     if (env_root && env_root[0] != '\0') {
         strncpy(ctx->drive_root, env_root, sizeof(ctx->drive_root) - 1);
+    } else if (asset_root && asset_root[0] != '\0') {
+        strncpy(ctx->drive_root, asset_root, sizeof(ctx->drive_root) - 1);
     } else {
         strncpy(ctx->drive_root, "/tmp/canopus-c", sizeof(ctx->drive_root) - 1);
+    }
+    size_t dr_len = strlen(ctx->drive_root);
+    while (dr_len > 1 && ctx->drive_root[dr_len - 1] == '/') {
+        ctx->drive_root[--dr_len] = '\0';
     }
 
     uint64_t teb_va = (uint64_t)(uintptr_t)ctx->teb;
@@ -721,6 +735,8 @@ void chimera_host_init_globals(ChimeraVm *vm) {
     chimera_rt_register_host_region(vm, teb_va, WIN32_TEB_SIZE, CHIMERA_PF_R | CHIMERA_PF_W, WIN32_TEB_TAG);
     chimera_rt_register_host_region(vm, peb_va, WIN32_PEB_SIZE, CHIMERA_PF_R | CHIMERA_PF_W, WIN32_PEB_TAG);
     chimera_rt_register_host_region(vm, (uint64_t)(uintptr_t)&ctx->crt, sizeof(ctx->crt),
+                                    CHIMERA_PF_R | CHIMERA_PF_W, WIN32_CRT_TAG);
+    chimera_rt_register_host_region(vm, (uint64_t)(uintptr_t)&ctx->files[0], sizeof(ctx->files),
                                     CHIMERA_PF_R | CHIMERA_PF_W, WIN32_CRT_TAG);
 
     ctx->heap_slab = (uint8_t *)calloc(1, WIN32_HEAP_SLAB_SIZE);
@@ -1788,7 +1804,68 @@ static int dispatch_crt(ChimeraVm *vm, const char *sym, uint64_t rsp, uint64_t p
     return 0;
 }
 
-int chimera_host_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, uint64_t *next_pc_out) {
+/* Shared helpers exported for chimera_win32_ucrt_ext.c and SDL2 bridge */
+uint64_t chimera_win32_alloc(ChimeraVm *vm, size_t size, size_t align, int zero) {
+    if (!win32_ctx(vm)->initialized) chimera_host_init_globals(vm);
+    return win32_slab_alloc(vm, size, align, zero);
+}
+
+void chimera_win32_free(ChimeraVm *vm, uint64_t va) {
+    if (!win32_ctx(vm)->initialized) return;
+    win32_slab_free(vm, va);
+}
+
+int chimera_win32_resolve_path(ChimeraVm *vm, const char *win_path, char *out, size_t out_sz) {
+    Win32RtCtx *ctx = win32_ctx(vm);
+    if (!ctx->initialized) chimera_host_init_globals(vm);
+    return win32_resolve_path(ctx, win_path, out, out_sz);
+}
+
+FILE *chimera_win32_resolve_file(ChimeraVm *vm, uint64_t fp_va) {
+    if (!win32_ctx(vm)->initialized) chimera_host_init_globals(vm);
+    return win32_resolve_file(vm, fp_va);
+}
+
+uint64_t chimera_win32_register_file(ChimeraVm *vm, FILE *fp) {
+    if (!win32_ctx(vm)->initialized) chimera_host_init_globals(vm);
+    return win32_alloc_file_slot(vm, fp);
+}
+
+void chimera_win32_set_last_error(ChimeraVm *vm, uint32_t err) {
+    if (!win32_ctx(vm)->initialized) chimera_host_init_globals(vm);
+    win32_set_last_error(vm, err);
+}
+
+const char *chimera_win32_drive_root(ChimeraVm *vm) {
+    Win32RtCtx *ctx = win32_ctx(vm);
+    if (!ctx->initialized) chimera_host_init_globals(vm);
+    return ctx->drive_root;
+}
+
+uint64_t chimera_win32_get_module_handle(ChimeraVm *vm, const char *name) {
+    if (!win32_ctx(vm)->initialized) chimera_host_init_globals(vm);
+    return win32_get_module_handle(vm, name);
+}
+
+uint64_t chimera_win32_crt_environ_va(ChimeraVm *vm) {
+    Win32RtCtx *ctx = win32_ctx(vm);
+    if (!ctx->initialized) chimera_host_init_globals(vm);
+    return (uint64_t)(uintptr_t)ctx->crt.environ_ptrs;
+}
+
+__attribute__((weak))
+extern int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, uint64_t *next_pc_out);
+
+__attribute__((weak))
+extern int chimera_win32_dispatch_ucrt_ext(ChimeraVm *vm, const char *dll, const char *sym, uint64_t rsp, uint64_t pc);
+
+__attribute__((weak))
+extern int chimera_win32_dispatch_media(ChimeraVm *vm, const char *dll, const char *sym, uint64_t rsp, uint64_t pc);
+
+__attribute__((weak))
+extern int chimera_linux_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, uint64_t *next_pc_out);
+
+int chimera_win32_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, uint64_t *next_pc_out) {
     if (!vm || !stub || !next_pc_out || stub->abi != CHIMERA_ABI_WIN64) {
         return 0;
     }
@@ -1796,15 +1873,31 @@ int chimera_host_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
         chimera_host_init_globals(vm);
     }
 
+    /* Route SDL2.dll and SDL2_mixer.dll directly to native ARM64 SDL2 bridge. */
+    if (streq_ci(stub->library, "sdl2.dll") || streq_ci(stub->library, "sdl2_mixer.dll")) {
+        if (chimera_sdl2_thunk && chimera_sdl2_thunk(vm, stub, pc, next_pc_out)) {
+            return 1;
+        }
+        return 0;
+    }
+
     uint64_t rsp = vm->regs[CHIMERA_REG_RSP][0];
     int handled = 0;
     if (is_kernel_dll(stub->library)) {
         handled = dispatch_kernel32(vm, stub->symbol, rsp, pc);
+        if (!handled && chimera_win32_dispatch_ucrt_ext) {
+            handled = chimera_win32_dispatch_ucrt_ext(vm, stub->library, stub->symbol, rsp, pc);
+        }
     } else if (is_crt_dll(stub->library)) {
         handled = dispatch_crt(vm, stub->symbol, rsp, pc);
+        if (!handled && chimera_win32_dispatch_ucrt_ext) {
+            handled = chimera_win32_dispatch_ucrt_ext(vm, stub->library, stub->symbol, rsp, pc);
+        }
     } else {
-        extern int chimera_win32_dispatch_media(ChimeraVm *vm, const char *dll, const char *sym, uint64_t rsp, uint64_t pc) __attribute__((weak));
-        if (chimera_win32_dispatch_media) {
+        if (chimera_win32_dispatch_ucrt_ext) {
+            handled = chimera_win32_dispatch_ucrt_ext(vm, stub->library, stub->symbol, rsp, pc);
+        }
+        if (!handled && chimera_win32_dispatch_media) {
             handled = chimera_win32_dispatch_media(vm, stub->library, stub->symbol, rsp, pc);
         }
     }
@@ -1824,3 +1917,15 @@ int chimera_host_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
     *next_pc_out = popped_pc;
     return 1;
 }
+
+#ifndef CHIMERA_WIN32_NO_HOST_THUNK
+int chimera_host_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, uint64_t *next_pc_out) {
+    if (!vm || !stub || !next_pc_out) return 0;
+    if (stub->abi == CHIMERA_ABI_WIN64) {
+        return chimera_win32_thunk(vm, stub, pc, next_pc_out);
+    }
+    if (chimera_sdl2_thunk && chimera_sdl2_thunk(vm, stub, pc, next_pc_out)) return 1;
+    if (chimera_linux_thunk && chimera_linux_thunk(vm, stub, pc, next_pc_out)) return 1;
+    return 0;
+}
+#endif

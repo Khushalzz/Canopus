@@ -1,9 +1,12 @@
-/* Canopus v2.4 Android SDL_main host entry point (compiled into libcanopus_host.so).
+/* Canopus v2.4-v2.8 Android SDL_main host entry point (compiled into libcanopus_host.so).
  *
  * Invoked by SDL2's Java SDLActivity -> nativeRunMain("libcanopus_host.so", "SDL_main", args).
- * Locates the APK-extracted BMP assets directory, creates <filesDir>/logs,
- * sets CANOPUS_ASSET_DIR and chdir(), dynamically loads libcanopus_guest.so,
- * and transfers control to canopus_guest_run(argc, argv, bridge_ctx).
+ * Locates the APK-extracted assets directory, creates <filesDir>/logs,
+ * sets CANOPUS_ASSET_DIR / CHIMERA_WIN32_ROOT and chdir(), dynamically loads
+ * libcanopus_guest.so, and transfers control to canopus_guest_run(argc, argv, bridge_ctx).
+ *
+ * Supports both Linux x86-64 ELF (SysV AMD64) and Windows x86-64 PE32+ (Win64)
+ * translated guests through a single unified ABI-aware chimera_host_thunk router.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -33,13 +36,25 @@
 typedef int (*canopus_guest_run_fn)(int argc, char **argv, void *bridge_ctx);
 typedef ChimeraSdl2Ctx *(*guest_ctx_create_fn)(const char *asset_dir);
 typedef void (*guest_ctx_destroy_fn)(ChimeraSdl2Ctx *ctx);
+typedef int (*win32_thunk_fn)(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, uint64_t *next_pc_out);
 
-/* Optional weak hook implemented by track/linux-dyn when linked together. */
+/* Optional weak hooks implemented when linked statically alongside host. */
 __attribute__((weak))
 extern int chimera_linux_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, uint64_t *next_pc_out);
+__attribute__((weak))
+extern int chimera_win32_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, uint64_t *next_pc_out);
 
-/* Exported host thunk dispatcher combining SDL2 and optional Linux libc bridge. */
+static win32_thunk_fn g_dyn_win32_thunk = NULL;
+
+/* Unified ABI-aware host thunk dispatcher combining Win32/UCRT, SDL2/SDL2_mixer, and Linux libc. */
 int chimera_host_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, uint64_t *next_pc_out) {
+    if (!vm || !stub || !next_pc_out) return 0;
+    if (stub->abi == CHIMERA_ABI_WIN64) {
+        if (chimera_win32_thunk && chimera_win32_thunk(vm, stub, pc, next_pc_out)) return 1;
+        if (g_dyn_win32_thunk && g_dyn_win32_thunk(vm, stub, pc, next_pc_out)) return 1;
+        if (chimera_sdl2_thunk(vm, stub, pc, next_pc_out)) return 1;
+        return 0;
+    }
     if (chimera_sdl2_thunk(vm, stub, pc, next_pc_out)) return 1;
     if (chimera_linux_thunk && chimera_linux_thunk(vm, stub, pc, next_pc_out)) return 1;
     return 0;
@@ -78,6 +93,7 @@ int SDL_main(int argc, char **argv) {
             asset_dir[n] = '\0';
         }
         setenv("CANOPUS_ASSET_DIR", asset_dir, 1);
+        setenv("CHIMERA_WIN32_ROOT", asset_dir, 1);
 
         char logs_dir[PATH_MAX];
         if (snprintf(logs_dir, sizeof(logs_dir), "%slogs", asset_dir) < (int)sizeof(logs_dir)) {
@@ -109,9 +125,11 @@ int SDL_main(int argc, char **argv) {
         }
     }
 
+    void *ctx_lookup = guest_handle ? guest_handle : RTLD_DEFAULT;
+    g_dyn_win32_thunk = (win32_thunk_fn)dlsym(ctx_lookup, "chimera_win32_thunk");
+
     /* If libcanopus_guest.so compiled its own chimera_sdl2_bridge.c directly,
      * prefer its ctx_create/destroy so ABI structs always match 1:1. */
-    void *ctx_lookup = guest_handle ? guest_handle : RTLD_DEFAULT;
     guest_ctx_create_fn g_create = (guest_ctx_create_fn)dlsym(ctx_lookup, "chimera_sdl2_ctx_create");
     guest_ctx_destroy_fn g_destroy = (guest_ctx_destroy_fn)dlsym(ctx_lookup, "chimera_sdl2_ctx_destroy");
 
@@ -129,8 +147,12 @@ int SDL_main(int argc, char **argv) {
         HOST_LOGI("Using host ChimeraSdl2Ctx (dynamic RT bindings)");
     }
 
-    char *guest_argv[2] = { "star", NULL };
-    HOST_LOGI("Entering canopus_guest_run(argc=1, argv=['star'], bridge_ctx=%p)", (void *)ctx);
+    const char *guest_name = getenv("CANOPUS_GUEST_NAME");
+    if (!guest_name || guest_name[0] == '\0') {
+        guest_name = "star";
+    }
+    char *guest_argv[2] = { (char *)guest_name, NULL };
+    HOST_LOGI("Entering canopus_guest_run(argc=1, argv=['%s'], bridge_ctx=%p)", guest_name, (void *)ctx);
     int rc = guest_run(1, guest_argv, ctx);
     HOST_LOGI("canopus_guest_run returned %d", rc);
 

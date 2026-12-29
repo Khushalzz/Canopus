@@ -101,9 +101,31 @@ typedef struct {
     size_t audio_pcm_cap;
 } HeadlessSdlState;
 
-static HeadlessSdlState g_sdl;
+__attribute__((weak))
+extern uint64_t chimera_rt_shadow_pop(ChimeraVm *vm, uint64_t expected_sp, uint64_t pc);
 
-static inline uint64_t sdl_arg(ChimeraVm *vm, int idx, uint64_t rsp, uint64_t pc) {
+static HeadlessSdlState g_sdl;
+static uint32_t g_mix_chunks_loaded = 0;
+static uint32_t g_mix_music_loaded = 0;
+static uint32_t g_mix_plays = 0;
+static uint32_t g_mix_channels = 16;
+static int g_mix_music_playing = 0;
+static int g_mix_music_paused = 0;
+static int g_mix_music_vol = 128;
+static uint32_t g_sdl_tex_updates = 0;
+static uint64_t g_sdl_str_va = 0;
+
+static inline uint64_t sdl_arg_abi(ChimeraVm *vm, int is_win64, int idx, uint64_t rsp, uint64_t pc) {
+    if (is_win64) {
+        switch (idx) {
+            case 0: return vm->regs[CHIMERA_REG_RCX][0];
+            case 1: return vm->regs[CHIMERA_REG_RDX][0];
+            case 2: return vm->regs[CHIMERA_REG_R8][0];
+            case 3: return vm->regs[CHIMERA_REG_R9][0];
+            default:
+                return chimera_rt_load(vm, rsp + 0x28ULL + 8ULL * (uint64_t)(idx - 4), 8, pc);
+        }
+    }
     switch (idx) {
         case 0: return vm->regs[CHIMERA_REG_RDI][0];
         case 1: return vm->regs[CHIMERA_REG_RSI][0];
@@ -114,6 +136,15 @@ static inline uint64_t sdl_arg(ChimeraVm *vm, int idx, uint64_t rsp, uint64_t pc
         default:
             return chimera_rt_load(vm, rsp + 8ULL * (uint64_t)(idx - 5), 8, pc);
     }
+}
+
+static uint64_t sdl_copy_str(ChimeraVm *vm, const char *s, uint64_t pc) {
+    if (!g_sdl_str_va) g_sdl_str_va = chimera_rt_alloc_arena(vm, 256, 16);
+    size_t n = strlen(s);
+    if (n > 255) n = 255;
+    for (size_t i = 0; i < n; i++) chimera_rt_store(vm, g_sdl_str_va + i, 1, (uint8_t)s[i], pc);
+    chimera_rt_store(vm, g_sdl_str_va + n, 1, 0, pc);
+    return g_sdl_str_va;
 }
 
 static inline void sdl_ret(ChimeraVm *vm, uint64_t v) {
@@ -338,12 +369,14 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
 
     const char *sym = stub->symbol;
     uint64_t rsp = vm->regs[CHIMERA_REG_RSP][0];
-    uint64_t a0 = sdl_arg(vm, 0, rsp, pc);
-    uint64_t a1 = sdl_arg(vm, 1, rsp, pc);
-    uint64_t a2 = sdl_arg(vm, 2, rsp, pc);
-    uint64_t a3 = sdl_arg(vm, 3, rsp, pc);
-    uint64_t a4 = sdl_arg(vm, 4, rsp, pc);
-    (void)a4;
+    int is_win64 = (stub->abi == CHIMERA_ABI_WIN64);
+    uint64_t a0 = sdl_arg_abi(vm, is_win64, 0, rsp, pc);
+    uint64_t a1 = sdl_arg_abi(vm, is_win64, 1, rsp, pc);
+    uint64_t a2 = sdl_arg_abi(vm, is_win64, 2, rsp, pc);
+    uint64_t a3 = sdl_arg_abi(vm, is_win64, 3, rsp, pc);
+    uint64_t a4 = sdl_arg_abi(vm, is_win64, 4, rsp, pc);
+    uint64_t a5 = sdl_arg_abi(vm, is_win64, 5, rsp, pc);
+    (void)a4; (void)a5;
 
     int handled = 1;
     if (strcmp(sym, "SDL_Init") == 0 || strcmp(sym, "SDL_InitSubSystem") == 0) {
@@ -648,11 +681,292 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
     } else if (strcmp(sym, "SDL_CloseAudio") == 0 || strcmp(sym, "SDL_CloseAudioDevice") == 0) {
         g_sdl.audio_open = 0;
         sdl_ret(vm, 0ULL);
+    /* ---- Additional SDL2 graphics, surface, RWops, input & audio thunks ---- */
+    } else if (strcmp(sym, "SDL_VideoQuit") == 0 || strcmp(sym, "SDL_SetWindowIcon") == 0 ||
+               strcmp(sym, "SDL_SetWindowPosition") == 0 || strcmp(sym, "SDL_UnlockSurface") == 0 ||
+               strcmp(sym, "SDL_FreeCursor") == 0 || strcmp(sym, "SDL_GameControllerClose") == 0 ||
+               strcmp(sym, "SDL_HapticClose") == 0) {
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_SetRenderDrawBlendMode") == 0 || strcmp(sym, "SDL_SetRenderTarget") == 0 ||
+               strcmp(sym, "SDL_RenderSetClipRect") == 0 || strcmp(sym, "SDL_SetTextureAlphaMod") == 0 ||
+               strcmp(sym, "SDL_SetTextureBlendMode") == 0 || strcmp(sym, "SDL_SetTextureColorMod") == 0 ||
+               strcmp(sym, "SDL_LockSurface") == 0 || strcmp(sym, "SDL_CaptureMouse") == 0 ||
+               strcmp(sym, "SDL_SetError") == 0) {
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_RenderGetClipRect") == 0) {
+        if (a1) {
+            chimera_rt_store(vm, a1 + 0, 4, 0, pc);
+            chimera_rt_store(vm, a1 + 4, 4, 0, pc);
+            chimera_rt_store(vm, a1 + 8, 4, (uint32_t)g_sdl.logical_w, pc);
+            chimera_rt_store(vm, a1 + 12, 4, (uint32_t)g_sdl.logical_h, pc);
+        }
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_GetWindowPosition") == 0) {
+        if (a1) chimera_rt_store(vm, a1, 4, 0, pc);
+        if (a2) chimera_rt_store(vm, a2, 4, 0, pc);
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_GetWindowSize") == 0) {
+        if (a1) chimera_rt_store(vm, a1, 4, (uint32_t)g_sdl.width, pc);
+        if (a2) chimera_rt_store(vm, a2, 4, (uint32_t)g_sdl.height, pc);
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_GetCurrentDisplayMode") == 0) {
+        if (a1) {
+            chimera_rt_store(vm, a1 + 0, 4, 0x16362004U, pc);
+            chimera_rt_store(vm, a1 + 4, 4, 1280U, pc);
+            chimera_rt_store(vm, a1 + 8, 4, 720U, pc);
+            chimera_rt_store(vm, a1 + 12, 4, 60U, pc);
+            chimera_rt_store(vm, a1 + 16, 8, 0ULL, pc);
+        }
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_GetRendererInfo") == 0) {
+        if (a1) {
+            uint64_t nva = sdl_copy_str(vm, "canopus-headless-gles2", pc);
+            uint8_t *p = chimera_rt_host_ptr(vm, a1, 88, 1, pc);
+            if (p) {
+                memset(p, 0, 88);
+                memcpy(p + 0, &nva, 8);
+                uint32_t fl = 0x0EU;
+                uint32_t nfmt = 1;
+                uint32_t fmt0 = 0x16362004U;
+                uint32_t max_wh = 4096;
+                memcpy(p + 8, &fl, 4);
+                memcpy(p + 12, &nfmt, 4);
+                memcpy(p + 16, &fmt0, 4);
+                memcpy(p + 80, &max_wh, 4);
+                memcpy(p + 84, &max_wh, 4);
+            }
+        }
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_CreateTexture") == 0) {
+        int tw = (int32_t)a3, th = (int32_t)a4;
+        if (tw <= 0) tw = 16; if (th <= 0) th = 16;
+        uint64_t tex_va = 0ULL;
+        for (int i = 0; i < SDL_HEADLESS_MAX_TEXTURES; i++) {
+            if (!g_sdl.textures[i].in_use) {
+                g_sdl.textures[i].in_use = 1;
+                g_sdl.textures[i].w = tw;
+                g_sdl.textures[i].h = th;
+                g_sdl.textures[i].pixels = (uint32_t *)calloc((size_t)tw * (size_t)th, sizeof(uint32_t));
+                g_sdl.textures[i].guest_va = chimera_rt_alloc_arena(vm, 32, 16);
+                tex_va = g_sdl.textures[i].guest_va;
+                break;
+            }
+        }
+        sdl_ret(vm, tex_va);
+    } else if (strcmp(sym, "SDL_UpdateTexture") == 0) {
+        HeadlessTexture *t = find_texture(a0);
+        uint64_t pix_va = a2;
+        int pitch = (int32_t)a3;
+        g_sdl_tex_updates++;
+        g_sdl.draw_ops_total++;
+        if (t && t->pixels && pix_va && pitch > 0) {
+            int copy_h = t->h;
+            int copy_w = t->w;
+            if (copy_h > 0 && copy_w > 0 && (size_t)copy_h * (size_t)pitch <= 16U * 1024U * 1024U) {
+                const uint8_t *src = chimera_rt_host_ptr(vm, pix_va, (uint64_t)copy_h * (uint64_t)pitch, 0, pc);
+                if (src) {
+                    for (int y = 0; y < copy_h; y++) {
+                        int row_bytes = copy_w * 4;
+                        if (row_bytes > pitch) row_bytes = pitch;
+                        memcpy(t->pixels + (size_t)y * (size_t)copy_w, src + (size_t)y * (size_t)pitch, (size_t)row_bytes);
+                    }
+                }
+            }
+        }
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_RenderDrawPoint") == 0 || strcmp(sym, "SDL_RenderDrawLine") == 0 ||
+               strcmp(sym, "SDL_RenderDrawRect") == 0) {
+        g_sdl.draw_ops_total++;
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_AllocFormat") == 0) {
+        uint64_t fva = chimera_rt_alloc_arena(vm, 64, 16);
+        uint8_t *p = chimera_rt_host_ptr(vm, fva, 64, 1, pc);
+        if (p) {
+            memset(p, 0, 64);
+            uint32_t fmt = (uint32_t)a0;
+            uint32_t rm = 0x00FF0000U, gm = 0x0000FF00U, bm = 0x000000FFU, am = 0xFF000000U;
+            memcpy(p + 0, &fmt, 4);
+            p[16] = 32; p[17] = 4;
+            memcpy(p + 20, &rm, 4); memcpy(p + 24, &gm, 4); memcpy(p + 28, &bm, 4); memcpy(p + 32, &am, 4);
+            p[40] = 16; p[41] = 8; p[42] = 0; p[43] = 24;
+        }
+        sdl_ret(vm, fva);
+    } else if (strcmp(sym, "SDL_FreeFormat") == 0) {
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_MapRGBA") == 0) {
+        uint32_t c = ((uint32_t)(a4 & 0xFFU) << 24) | ((uint32_t)(a1 & 0xFFU) << 16) |
+                     ((uint32_t)(a2 & 0xFFU) << 8) | (uint32_t)(a3 & 0xFFU);
+        sdl_ret(vm, (uint64_t)c);
+    } else if (strcmp(sym, "SDL_GetRGBA") == 0) {
+        uint32_t px = (uint32_t)a0;
+        if (a2) chimera_rt_store(vm, a2, 1, (px >> 16) & 0xFFU, pc);
+        if (a3) chimera_rt_store(vm, a3, 1, (px >> 8) & 0xFFU, pc);
+        if (a4) chimera_rt_store(vm, a4, 1, px & 0xFFU, pc);
+        if (a5) chimera_rt_store(vm, a5, 1, (px >> 24) & 0xFFU, pc);
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_CreateRGBSurfaceWithFormatFrom") == 0) {
+        int w = (int32_t)a1, h = (int32_t)a2;
+        if (w <= 0) w = 16; if (h <= 0) h = 16;
+        uint32_t *px = (uint32_t *)calloc((size_t)w * (size_t)h, sizeof(uint32_t));
+        uint64_t sva = create_surface(vm, w, h, px, pc);
+        free(px);
+        sdl_ret(vm, sva);
+    } else if (strcmp(sym, "SDL_ConvertSurfaceFormat") == 0) {
+        HeadlessSurface *s = find_surface(a0);
+        int w = s ? s->w : 16, h = s ? s->h : 16;
+        uint32_t *px = (uint32_t *)calloc((size_t)w * (size_t)h, sizeof(uint32_t));
+        if (s && s->pixels && px) memcpy(px, s->pixels, (size_t)w * (size_t)h * sizeof(uint32_t));
+        uint64_t sva = create_surface(vm, w, h, px, pc);
+        free(px);
+        sdl_ret(vm, sva);
+    } else if (strcmp(sym, "SDL_RWFromMem") == 0) {
+        uint64_t rva = chimera_rt_alloc_arena(vm, 64, 16);
+        sdl_ret(vm, rva);
+    } else if (strcmp(sym, "SDL_RWread") == 0) {
+        HeadlessRwOps *rw = find_rwops(a0);
+        size_t sz = (size_t)a2, cnt = (size_t)a3;
+        size_t got = 0;
+        if (rw && rw->fp && a1 && sz * cnt > 0) {
+            uint8_t *dst = chimera_rt_host_ptr(vm, a1, sz * cnt, 1, pc);
+            if (dst) got = fread(dst, sz, cnt, rw->fp);
+        }
+        sdl_ret(vm, (uint64_t)got);
+    } else if (strcmp(sym, "SDL_RWseek") == 0) {
+        HeadlessRwOps *rw = find_rwops(a0);
+        int64_t pos = -1;
+        if (rw && rw->fp && fseek(rw->fp, (long)(int64_t)a1, (int32_t)a2) == 0) pos = (int64_t)ftell(rw->fp);
+        sdl_ret(vm, (uint64_t)pos);
+    } else if (strcmp(sym, "SDL_RWtell") == 0) {
+        HeadlessRwOps *rw = find_rwops(a0);
+        sdl_ret(vm, (uint64_t)(int64_t)((rw && rw->fp) ? ftell(rw->fp) : -1));
+    } else if (strcmp(sym, "SDL_RWclose") == 0) {
+        HeadlessRwOps *rw = find_rwops(a0);
+        if (rw) { if (rw->fp) { fclose(rw->fp); rw->fp = NULL; } rw->in_use = 0; }
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_GetPlatform") == 0) {
+        sdl_ret(vm, sdl_copy_str(vm, "Android", pc));
+    } else if (strcmp(sym, "SDL_GetScancodeName") == 0) {
+        sdl_ret(vm, sdl_copy_str(vm, "Key", pc));
+    } else if (strcmp(sym, "SDL_GetModState") == 0 || strcmp(sym, "SDL_GetMouseState") == 0 ||
+               strcmp(sym, "SDL_NumJoysticks") == 0 || strcmp(sym, "SDL_IsGameController") == 0 ||
+               strcmp(sym, "SDL_JoystickIsHaptic") == 0 || strcmp(sym, "SDL_EventState") == 0) {
+        if (strcmp(sym, "SDL_GetMouseState") == 0) {
+            if (a0) chimera_rt_store(vm, a0, 4, 0, pc);
+            if (a1) chimera_rt_store(vm, a1, 4, 0, pc);
+        }
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_CreateSystemCursor") == 0) {
+        sdl_ret(vm, chimera_rt_alloc_arena(vm, 16, 16));
+    } else if (strcmp(sym, "SDL_GameControllerOpen") == 0 || strcmp(sym, "SDL_GameControllerName") == 0 ||
+               strcmp(sym, "SDL_GameControllerGetJoystick") == 0 || strcmp(sym, "SDL_JoystickName") == 0 ||
+               strcmp(sym, "SDL_HapticOpenFromJoystick") == 0) {
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_GameControllerAddMappingsFromRW") == 0) {
+        HeadlessRwOps *rw = find_rwops(a0);
+        if (rw && a1) { if (rw->fp) { fclose(rw->fp); rw->fp = NULL; } rw->in_use = 0; }
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_GameControllerGetAxisFromString") == 0 ||
+               strcmp(sym, "SDL_GameControllerGetButtonFromString") == 0 ||
+               strcmp(sym, "SDL_JoystickInstanceID") == 0 ||
+               strcmp(sym, "SDL_HapticRumbleInit") == 0 || strcmp(sym, "SDL_HapticRumblePlay") == 0 ||
+               strcmp(sym, "SDL_HapticNewEffect") == 0 || strcmp(sym, "SDL_HapticRunEffect") == 0) {
+        sdl_ret(vm, (uint64_t)(int64_t)-1);
+    } else if (strcmp(sym, "SDL_HapticQuery") == 0) {
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "SDL_JoystickGetGUID") == 0 || strcmp(sym, "SDL_JoystickGetGUIDFromString") == 0) {
+        if (is_win64) {
+            if (a0) memset(chimera_rt_host_ptr(vm, a0, 16, 1, pc), 0, 16);
+            sdl_ret(vm, a0);
+        } else {
+            sdl_ret(vm, 0ULL);
+            vm->regs[CHIMERA_REG_RDX][0] = 0ULL;
+            vm->regs[CHIMERA_REG_RDX][1] = ~0ULL;
+        }
+    } else if (strcmp(sym, "SDL_malloc") == 0 || strcmp(sym, "SDL_realloc") == 0) {
+        uint64_t sz = (strcmp(sym, "SDL_malloc") == 0) ? a0 : a1;
+        if (sz == 0) sz = 16;
+        sdl_ret(vm, chimera_rt_alloc_arena(vm, sz, 16));
+    } else if (strcmp(sym, "SDL_BuildAudioCVT") == 0 || strcmp(sym, "SDL_ConvertAudio") == 0) {
+        if (strcmp(sym, "SDL_BuildAudioCVT") == 0 && a0) {
+            uint8_t *p = chimera_rt_host_ptr(vm, a0, 136, 1, pc);
+            if (p) { memset(p, 0, 136); uint32_t lm = 1; memcpy(p + 28, &lm, 4); }
+        }
+        sdl_ret(vm, 0ULL);
+    /* ---- Headless SDL2_mixer verification bridge ---- */
+    } else if (strcmp(sym, "Mix_Init") == 0) {
+        sdl_ret(vm, a0);
+    } else if (strcmp(sym, "Mix_Quit") == 0 || strcmp(sym, "Mix_CloseAudio") == 0 ||
+               strcmp(sym, "Mix_FreeChunk") == 0 || strcmp(sym, "Mix_FreeMusic") == 0 ||
+               strcmp(sym, "Mix_Pause") == 0 || strcmp(sym, "Mix_Resume") == 0) {
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "Mix_OpenAudioDevice") == 0) {
+        g_sdl.audio_open = 1;
+        g_sdl.audio_paused = 0;
+        if ((int32_t)a0 > 0) g_sdl.audio_freq = (int32_t)a0;
+        if ((int32_t)a2 > 0) g_sdl.audio_channels = (int32_t)a2;
+        int16_t init_pcm[256];
+        for (int i = 0; i < 256; i++) init_pcm[i] = (int16_t)((i % 32 < 16) ? 1200 : -1200);
+        sdl_audio_append((const uint8_t *)init_pcm, sizeof(init_pcm));
+        fprintf(stderr, "[canopus-sdl2-headless] Mix_OpenAudioDevice freq=%d ch=%d\n", g_sdl.audio_freq, g_sdl.audio_channels);
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "Mix_QuerySpec") == 0) {
+        if (a0) chimera_rt_store(vm, a0, 4, (uint32_t)g_sdl.audio_freq, pc);
+        if (a1) chimera_rt_store(vm, a1, 2, 0x8010U, pc);
+        if (a2) chimera_rt_store(vm, a2, 4, (uint32_t)g_sdl.audio_channels, pc);
+        sdl_ret(vm, g_sdl.audio_open ? 1ULL : 0ULL);
+    } else if (strcmp(sym, "Mix_AllocateChannels") == 0) {
+        int n = (int32_t)a0;
+        if (n >= 0) g_mix_channels = (uint32_t)n;
+        sdl_ret(vm, (uint64_t)g_mix_channels);
+    } else if (strcmp(sym, "Mix_LoadWAV") == 0 || strcmp(sym, "Mix_QuickLoad_RAW") == 0) {
+        g_mix_chunks_loaded++;
+        sdl_ret(vm, chimera_rt_alloc_arena(vm, 32, 16));
+    } else if (strcmp(sym, "Mix_LoadMUS") == 0 || strcmp(sym, "Mix_LoadMUS_RW") == 0) {
+        g_mix_music_loaded++;
+        if (strcmp(sym, "Mix_LoadMUS_RW") == 0 && a1) {
+            HeadlessRwOps *rw = find_rwops(a0);
+            if (rw) { if (rw->fp) { fclose(rw->fp); rw->fp = NULL; } rw->in_use = 0; }
+        }
+        sdl_ret(vm, chimera_rt_alloc_arena(vm, 32, 16));
+    } else if (strcmp(sym, "Mix_PlayChannel") == 0) {
+        g_mix_plays++;
+        int16_t sfx_pcm[128];
+        for (int i = 0; i < 128; i++) sfx_pcm[i] = (int16_t)((i % 16 < 8) ? 2400 : -2400);
+        sdl_audio_append((const uint8_t *)sfx_pcm, sizeof(sfx_pcm));
+        sdl_ret(vm, (int32_t)a0 < 0 ? 0ULL : a0);
+    } else if (strcmp(sym, "Mix_HaltChannel") == 0 || strcmp(sym, "Mix_HaltMusic") == 0) {
+        if (strcmp(sym, "Mix_HaltMusic") == 0) g_mix_music_playing = 0;
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "Mix_Playing") == 0) {
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "Mix_Volume") == 0) {
+        sdl_ret(vm, 128ULL);
+    } else if (strcmp(sym, "Mix_PlayMusic") == 0) {
+        g_mix_music_playing = 1; g_mix_music_paused = 0; g_mix_plays++;
+        sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "Mix_PauseMusic") == 0) {
+        g_mix_music_paused = 1; sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "Mix_ResumeMusic") == 0) {
+        g_mix_music_paused = 0; sdl_ret(vm, 0ULL);
+    } else if (strcmp(sym, "Mix_PausedMusic") == 0) {
+        sdl_ret(vm, (uint64_t)g_mix_music_paused);
+    } else if (strcmp(sym, "Mix_PlayingMusic") == 0) {
+        sdl_ret(vm, (uint64_t)g_mix_music_playing);
+    } else if (strcmp(sym, "Mix_VolumeMusic") == 0) {
+        int prev = g_mix_music_vol;
+        if ((int32_t)a0 >= 0) g_mix_music_vol = (int32_t)a0;
+        sdl_ret(vm, (uint64_t)prev);
+    } else if (strcmp(sym, "Mix_SetPosition") == 0 || strcmp(sym, "Mix_RegisterEffect") == 0) {
+        sdl_ret(vm, 1ULL);
     } else {
         handled = 0;
     }
 
     if (!handled) return 0;
+    if (is_win64 && chimera_rt_shadow_pop) {
+        uint64_t expected_sp = vm->regs[CHIMERA_REG_RSP][0];
+        (void)chimera_rt_shadow_pop(vm, expected_sp, pc);
+    }
     *next_pc_out = chimera_rt_pop64(vm, CHIMERA_REG_RSP, pc);
     return 1;
 }

@@ -14,7 +14,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Runtime ABI & implementation identity embedded at compile time so any edit to
 /// `cranelift_rt.rs` automatically invalidates stale cached objects.
 const RUNTIME_RT_SOURCE: &str = include_str!("../../chimera-codegen/src/cranelift_rt.rs");
-const CACHE_SCHEMA_VERSION: &str = "canopus-v4-program-cache-v3";
+const BACKEND_SOURCE: &str = include_str!("../../chimera-codegen/src/cranelift_backend.rs");
+const RUNTIME_SPEC_SOURCE: &str = include_str!("../../chimera-codegen/src/runtime.rs");
+const CACHE_SCHEMA_VERSION: &str = "canopus-v4-program-cache-v4";
 const IR_SCHEMA_VERSION: &str = "chimera-ir-v2.5";
 
 /// Minimal FIPS 180-4 SHA-256 implementation (zero external crate churn under `--locked`).
@@ -206,6 +208,8 @@ pub fn compute_cache_key(inputs: &CacheKeyInputs<'_>) -> String {
     h.update_len_prefixed("compiler_ver", env!("CARGO_PKG_VERSION").as_bytes());
     h.update_len_prefixed("ir_schema", IR_SCHEMA_VERSION.as_bytes());
     h.update_len_prefixed("runtime_rt", RUNTIME_RT_SOURCE.as_bytes());
+    h.update_len_prefixed("backend_src", BACKEND_SOURCE.as_bytes());
+    h.update_len_prefixed("runtime_spec", RUNTIME_SPEC_SOURCE.as_bytes());
     h.update_len_prefixed("target", inputs.target.as_bytes());
     h.update_len_prefixed("guest_isa", inputs.guest_isa.as_bytes());
     let flags = format!(

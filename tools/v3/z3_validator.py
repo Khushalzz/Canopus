@@ -23,10 +23,17 @@ from typing import Any
 
 import z3
 
-MODEL_VERSION = "canopus-v3-qfbv-1.0"
+MODEL_VERSION = "canopus-v4-qfbv-multi-isa-1.1"
 GPRS = [
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
     "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+    # AArch64
+    *[f"x{i}" for i in range(31)], "sp", "tpidr_el0",
+    # RV64GC
+    "ra", "gp", "tp", "t0", "t1", "t2", "s0", "s1",
+    "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7",
+    "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
+    "t3", "t4", "t5", "t6", "fcsr",
 ]
 FLAGS = ["CF", "ZF", "SF", "OF", "PF", "AF"]
 FLAG_ALIASES = {

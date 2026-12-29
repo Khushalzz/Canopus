@@ -276,7 +276,7 @@ def run_case(
     comp_cmd = [
         chimera_compile,
         str(x86_bin),
-        "--target", "aarch64-linux-musl",
+        "--target", target,
         "--cc", zig_bin,
         "--opt",
         "-o", str(arm_bin),
@@ -296,7 +296,7 @@ def run_case(
 
     # Execute native AArch64 binary under qemu-aarch64 oracle
     t2 = time.perf_counter()
-    qemu_res = subprocess.run(["qemu-aarch64", str(arm_bin)], capture_output=True, text=True, timeout=10)
+    qemu_res = subprocess.run([qemu_bin, str(arm_bin)], capture_output=True, text=True, timeout=10)
     t_qemu_ms = (time.perf_counter() - t2) * 1000.0
 
     matched = (nat_res.returncode == qemu_res.returncode) and (nat_res.stdout == qemu_res.stdout)
@@ -325,6 +325,8 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=20260301)
     ap.add_argument("--chimera-compile", default="./rust/target/release/chimera-compile")
     ap.add_argument("--zig", default="/usr/local/lib/python3.11/dist-packages/ziglang/zig")
+    ap.add_argument("--target", default="aarch64-linux-musl")
+    ap.add_argument("--qemu", default="")
     ap.add_argument("--out", default="evidence/v3/diff_fuzzer_receipt.json")
     args = ap.parse_args()
 

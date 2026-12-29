@@ -407,6 +407,7 @@ fn run() -> Result<(), String> {
     }
 
     let mut region_count = 1usize;
+    let mut velocity_telemetry = chimera_codegen::VelocityTelemetry::default();
     match backend {
         Backend::Cranelift => {
             if emit_asm.is_some() {
@@ -420,6 +421,7 @@ fn run() -> Result<(), String> {
                 target: native_target,
                 opt_level: if do_opt { "speed" } else { "none" },
                 region_budget,
+                cache_dir: cache_dir.clone(),
             };
             let lift_mode_str = match lift_mode {
                 LiftMode::Recursive => "recursive",
@@ -459,6 +461,7 @@ fn run() -> Result<(), String> {
                 compile_native_object(&program, &cl_cfg)?
             };
             region_count = artifact.region_count;
+            velocity_telemetry = artifact.telemetry.clone();
             if let Some(obj_path) = &emit_obj {
                 fs::write(obj_path, &artifact.object_bytes).map_err(|e| e.to_string())?;
             }
@@ -575,7 +578,16 @@ fn run() -> Result<(), String> {
                 "target_triple": native_target.cranelift_triple(),
                 "blocks": program.blocks.len(),
                 "regions": region_count,
-            "cache_hit": cache_hit,
+                "cache_hit": cache_hit,
+                "velocity": {
+                    "partition_ms": velocity_telemetry.partition_ms,
+                    "compile_ms": velocity_telemetry.compile_ms,
+                    "region_cache_hits": velocity_telemetry.cache_hits,
+                    "region_cache_misses": velocity_telemetry.cache_misses,
+                    "spilled_object_bytes": velocity_telemetry.spilled_object_bytes,
+                    "peak_rss_kib": velocity_telemetry.peak_rss_kib,
+                    "cgroup_memory_bytes": velocity_telemetry.cgroup_memory_bytes,
+                },
                 "dispatch_entries": dispatch_entries,
                 "recovered_seeds": recovered_seed_count,
                 "pic_jump_tables": pic_jump_tables,

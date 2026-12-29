@@ -636,6 +636,7 @@ fn cranelift_e2e_multi_region_modular_execution_matches_interpreter() {
         target: chimera_codegen::NativeTarget::Aarch64Linux,
         opt_level: "speed",
         region_budget: 2,
+        cache_dir: None,
     };
     let artifact = compile_aarch64_object(&prog, &cfg).expect("compile multi-region");
     assert!(
@@ -724,6 +725,7 @@ fn cranelift_scalability_10k_blocks_modular_aot() {
         target: chimera_codegen::NativeTarget::Aarch64Linux,
         opt_level: "none",
         region_budget: 256,
+        cache_dir: None,
     };
     let artifact = compile_aarch64_object(&prog, &cfg).expect("compile 10k modular blocks");
     let elapsed = t0.elapsed();
@@ -848,4 +850,181 @@ fn cranelift_e2e_sse2_sqrtpd_matches_interpreter() {
 
     let (native_status, _) = compile_link_and_run_aarch64("sse2_sqrtpd", &lifted.program);
     assert_eq!(native_status, i32::from(oracle.status));
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Linux ELF execution requires qemu-user; mandatory on both Linux CI runners"
+)]
+fn velocity_disk_spilled_cache_and_selective_invalidation_e2e() {
+    use chimera_codegen::{
+        compile_native_object, link_native_binary_with_opts, LinkOptions, NativeTarget,
+    };
+    use chimera_ir::{Ty, Value};
+
+    let num_blocks = 60usize;
+    let make_prog = |mut_idx: Option<usize>, mut_val: u64| -> Program {
+        let mut blocks = Vec::with_capacity(num_blocks);
+        for i in 0..num_blocks {
+            let pc = 0x401000u64 + (i as u64) * 4;
+            let inc = if mut_idx == Some(i) { mut_val } else { 1 };
+            let term = if i + 1 < num_blocks {
+                Terminator::Goto {
+                    target: Key {
+                        pc: pc + 4,
+                        context: vec![],
+                    },
+                }
+            } else {
+                Terminator::Exit {
+                    status: Atom::Value {
+                        id: 1,
+                        ty: Ty::Bits(64),
+                    },
+                }
+            };
+            blocks.push(Block {
+                key: Key {
+                    pc,
+                    context: vec![],
+                },
+                effects: vec![
+                    Effect::ReadReg {
+                        out: Value {
+                            id: 0,
+                            ty: Ty::Bits(64),
+                        },
+                        reg: "rax".into(),
+                        lsb: 0,
+                    },
+                    Effect::Alu {
+                        out: Value {
+                            id: 1,
+                            ty: Ty::Bits(64),
+                        },
+                        alu: "add".into(),
+                        lhs: Atom::Value {
+                            id: 0,
+                            ty: Ty::Bits(64),
+                        },
+                        rhs: Atom::int(inc, 64),
+                        flags: vec![],
+                    },
+                    Effect::WriteReg {
+                        reg: "rax".into(),
+                        src: Atom::Value {
+                            id: 1,
+                            ty: Ty::Bits(64),
+                        },
+                        policy: "replace".into(),
+                        lsb: 0,
+                    },
+                ],
+                terminator: term,
+            });
+        }
+        Program {
+            entry: Key {
+                pc: 0x401000,
+                context: vec![],
+            },
+            registers: vec![
+                RegDecl {
+                    name: "rax".into(),
+                    width: 64,
+                },
+                RegDecl {
+                    name: "rsp".into(),
+                    width: 64,
+                },
+            ],
+            initial_regs: vec![
+                ("rax".into(), 0, u64::MAX),
+                ("rsp".into(), 0x7fff_f000_ff00, u64::MAX),
+            ],
+            initial_flags: vec![],
+            vector_registers: vec![],
+            initial_vectors: vec![],
+            segments: vec![],
+            stack: Some(Stack {
+                base: 0x7fff_f000_0000,
+                size: 0x10000,
+                initial: vec![],
+            }),
+            blocks,
+            linux_runtime: false,
+            process_entry: None,
+            permitted_dirs: vec![],
+            external_stubs: vec![],
+            guest_imports: vec![],
+            init_array: vec![],
+            initial_fs_base: 0,
+        }
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("canopus_velocity_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let cache_dir = tmp_dir.join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    let cfg = CraneliftConfig {
+        android: false,
+        target: NativeTarget::Aarch64Linux,
+        opt_level: "none",
+        region_budget: 4,
+        cache_dir: Some(cache_dir.clone()),
+    };
+
+    // 1. Cold build: all regions miss and spill to disk
+    let prog1 = make_prog(None, 1);
+    let art_cold = compile_native_object(&prog1, &cfg).expect("cold velocity compile");
+    let r = art_cold.region_count;
+    assert!(r >= 10, "expected >=10 regions, got {r}");
+    assert_eq!(art_cold.telemetry.cache_hits, 0);
+    assert_eq!(art_cold.telemetry.cache_misses, r);
+    assert_eq!(art_cold.extra_object_paths.len(), r);
+    assert!(art_cold.telemetry.spilled_object_bytes > 0);
+
+    // Link via @objs.rsp and execute natively under qemu-aarch64
+    let bin1 = tmp_dir.join("vel_cold.aarch64");
+    link_native_binary_with_opts(
+        &art_cold,
+        &bin1,
+        "aarch64-linux-gnu-gcc",
+        &LinkOptions::default(),
+    )
+    .expect("link cold spilled binary");
+    let out1 = std::process::Command::new("qemu-aarch64")
+        .arg(&bin1)
+        .output()
+        .expect("run cold binary");
+    assert_eq!(out1.status.code(), Some(60));
+
+    // 2. Warm build: 100% cache hit
+    let art_warm = compile_native_object(&prog1, &cfg).expect("warm velocity compile");
+    assert_eq!(art_warm.telemetry.cache_hits, r);
+    assert_eq!(art_warm.telemetry.cache_misses, 0);
+
+    // 3. Selective invalidation: mutate 1 block (+1 -> +11, so total becomes 70)
+    let prog2 = make_prog(Some(30), 11);
+    let art_sel = compile_native_object(&prog2, &cfg).expect("selective velocity compile");
+    assert_eq!(art_sel.telemetry.cache_misses, 1);
+    assert_eq!(art_sel.telemetry.cache_hits, r - 1);
+
+    let bin2 = tmp_dir.join("vel_sel.aarch64");
+    link_native_binary_with_opts(
+        &art_sel,
+        &bin2,
+        "aarch64-linux-gnu-gcc",
+        &LinkOptions::default(),
+    )
+    .expect("link selective binary");
+    let out2 = std::process::Command::new("qemu-aarch64")
+        .arg(&bin2)
+        .output()
+        .expect("run selective binary");
+    assert_eq!(out2.status.code(), Some(70));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

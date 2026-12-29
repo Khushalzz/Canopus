@@ -117,6 +117,9 @@ typedef struct {
     uint64_t host_stdin_va;
     uint64_t host_stdout_va;
     uint64_t host_stderr_va;
+    uint32_t tid;
+    uint32_t _tid_pad;
+    uint64_t clear_child_tid;
 } ChimeraVm;
 
 typedef struct {
@@ -225,6 +228,10 @@ void chimera_rt_fault(int64_t code, uint64_t pc, const char *msg) {
         c.push_str("};\n");
     }
     writeln!(c, "#define CHIMERA_ENTRY_PC 0x{:016x}ULL", program.entry.pc).unwrap();
+    let rax_idx = reg_map.get("rax").copied().unwrap_or(0);
+    let rsp_idx = reg_map.get("rsp").copied().unwrap_or(4);
+    writeln!(c, "#define CHIMERA_REG_RAX {rax_idx}").unwrap();
+    writeln!(c, "#define CHIMERA_REG_RSP {rsp_idx}").unwrap();
     c.push_str("int64_t chimera_guest_main(ChimeraVm *vm) { return chimera_guest_enter(vm, CHIMERA_ENTRY_PC); }\n");
 
     let seg_count = program.segments.len();
@@ -250,8 +257,48 @@ void chimera_rt_fault(int64_t code, uint64_t pc, const char *msg) {
 static pthread_mutex_t   g_chimera_mem_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t          *g_chimera_arena_mem = NULL;
 static uint64_t          g_chimera_arena_used = 0;
+/* AEGIS per-4 KiB logical guest page protections for arena (0xFF = unmapped, bits: 1=R, 2=W, 4=X). */
+#define AEGIS_ARENA_PAGES (CHIMERA_ARENA_SIZE / 4096U)
+static uint8_t           g_aegis_arena_prot[AEGIS_ARENA_PAGES];
+static int               g_aegis_prot_init = 0;
 static ChimeraHostRegion g_chimera_host_regions[CHIMERA_HOST_REGIONS_MAX];
 static uint32_t          g_chimera_host_region_count = 0;
+static uint32_t          g_aegis_next_tid = 1;
+static pthread_mutex_t   g_aegis_fd_lock = PTHREAD_MUTEX_INITIALIZER;
+static int               g_aegis_fds[64];
+static uint8_t           g_aegis_fd_cloexec[64];
+static pthread_mutex_t   g_aegis_futex_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t    g_aegis_futex_conds[64];
+static int               g_aegis_futex_inited = 0;
+
+static void aegis_futex_ensure_init(void) {
+    if (!__atomic_load_n(&g_aegis_futex_inited, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&g_aegis_futex_lock);
+        if (!g_aegis_futex_inited) {
+            for (int i = 0; i < 64; i++) pthread_cond_init(&g_aegis_futex_conds[i], NULL);
+            __atomic_store_n(&g_aegis_futex_inited, 1, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&g_aegis_futex_lock);
+    }
+}
+
+static inline uint32_t aegis_futex_bucket(uint64_t addr) {
+    return (uint32_t)((addr >> 2) & 63U);
+}
+
+static int64_t aegis_futex_wake(uint64_t addr, uint32_t max_wake) {
+    if (max_wake == 0) return 0;
+    aegis_futex_ensure_init();
+    uint32_t b = aegis_futex_bucket(addr);
+    pthread_mutex_lock(&g_aegis_futex_lock);
+    if (max_wake == 1) {
+        pthread_cond_signal(&g_aegis_futex_conds[b]);
+    } else {
+        pthread_cond_broadcast(&g_aegis_futex_conds[b]);
+    }
+    pthread_mutex_unlock(&g_aegis_futex_lock);
+    return (int64_t)max_wake;
+}
 
 static int chimera_is_range_mapped(ChimeraVm *vm, uint64_t addr, uint64_t len) {
     if (len == 0) return 1;
@@ -271,7 +318,10 @@ static int chimera_is_range_mapped(ChimeraVm *vm, uint64_t addr, uint64_t len) {
             uint8_t *arena = __atomic_load_n(&g_chimera_arena_mem, __ATOMIC_ACQUIRE);
             uint64_t used  = __atomic_load_n(&g_chimera_arena_used, __ATOMIC_ACQUIRE);
             if (!arena && vm && vm->arena_mem) { arena = vm->arena_mem; used = vm->arena_used; }
-            if (arena && pg >= CHIMERA_ARENA_BASE && pg + 4096ULL <= ((CHIMERA_ARENA_BASE + used + 4095ULL) & ~4095ULL)) ok = 1;
+            if (arena && pg >= CHIMERA_ARENA_BASE && pg + 4096ULL <= ((CHIMERA_ARENA_BASE + used + 4095ULL) & ~4095ULL)) {
+                uint64_t pidx = (pg - CHIMERA_ARENA_BASE) >> 12;
+                if (pidx < AEGIS_ARENA_PAGES && __atomic_load_n(&g_aegis_arena_prot[pidx], __ATOMIC_ACQUIRE) != 0xFFU) ok = 1;
+            }
         }
         if (!ok) {
             uint32_t hr_count = __atomic_load_n(&g_chimera_host_region_count, __ATOMIC_ACQUIRE);
@@ -320,6 +370,18 @@ static uint8_t *chimera_map_checked(ChimeraVm *vm, uint64_t addr, uint64_t len, 
         used  = vm->arena_used;
     }
     if (arena && addr >= CHIMERA_ARENA_BASE && (addr - CHIMERA_ARENA_BASE) + len <= used) {
+        uint64_t first_pg = (addr - CHIMERA_ARENA_BASE) >> 12;
+        uint64_t last_pg  = ((addr + len - 1ULL) - CHIMERA_ARENA_BASE) >> 12;
+        uint8_t need = write ? 2U : 1U;
+        for (uint64_t pidx = first_pg; pidx <= last_pg && pidx < AEGIS_ARENA_PAGES; pidx++) {
+            uint8_t prot = __atomic_load_n(&g_aegis_arena_prot[pidx], __ATOMIC_ACQUIRE);
+            if (prot == 0xFFU) {
+                chimera_rt_fault(125, pc, "access to unmapped guest page");
+            }
+            if ((prot & need) == 0U) {
+                chimera_rt_fault(125, pc, write ? "write to read-only guest page" : "read from PROT_NONE guest page");
+            }
+        }
         return arena + (addr - CHIMERA_ARENA_BASE);
     }
     uint32_t hr_count = __atomic_load_n(&g_chimera_host_region_count, __ATOMIC_ACQUIRE);
@@ -429,6 +491,10 @@ uint64_t chimera_rt_alloc_arena(ChimeraVm *vm, uint64_t size, uint64_t align) {
             __atomic_store_n(&g_chimera_arena_mem, mem, __ATOMIC_RELEASE);
         }
     }
+    if (!g_aegis_prot_init) {
+        memset(g_aegis_arena_prot, 0xFF, sizeof(g_aegis_arena_prot));
+        g_aegis_prot_init = 1;
+    }
     uint64_t cur = (g_chimera_arena_used + (align - 1)) & ~(align - 1);
     if (cur + size > CHIMERA_ARENA_SIZE || cur + size < cur) {
         pthread_mutex_unlock(&g_chimera_mem_lock);
@@ -436,6 +502,11 @@ uint64_t chimera_rt_alloc_arena(ChimeraVm *vm, uint64_t size, uint64_t align) {
     }
     uint64_t va = CHIMERA_ARENA_BASE + cur;
     uint64_t next = cur + size;
+    uint64_t p0 = cur >> 12;
+    uint64_t p1 = (next + 4095ULL) >> 12;
+    for (uint64_t p = p0; p < p1 && p < AEGIS_ARENA_PAGES; p++) {
+        __atomic_store_n(&g_aegis_arena_prot[p], 3U, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&g_chimera_arena_used, next, __ATOMIC_RELEASE);
     if (vm) {
         vm->arena_mem = g_chimera_arena_mem;
@@ -1815,7 +1886,144 @@ static int64_t chimera_do_open(ChimeraVm *vm, uint64_t path_addr, uint64_t flags
     return (int64_t)(slot + 3);
 }
 
-int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t pc) {
+static int64_t aegis_mprotect_range(ChimeraVm *vm, uint64_t addr, uint64_t len, uint64_t prot) {
+    if ((addr & 4095ULL) != 0) return -22;
+    if (len == 0) return 0;
+    if (!chimera_is_range_mapped(vm, addr, len)) return -12;
+    uint64_t rounded = (len + 4095ULL) & ~4095ULL;
+    if (addr >= CHIMERA_ARENA_BASE && (addr - CHIMERA_ARENA_BASE) + rounded <= CHIMERA_ARENA_SIZE) {
+        pthread_mutex_lock(&g_chimera_mem_lock);
+        uint64_t p0 = (addr - CHIMERA_ARENA_BASE) >> 12;
+        uint64_t p1 = p0 + (rounded >> 12);
+        uint8_t pbits = (uint8_t)(prot & 7ULL);
+        for (uint64_t p = p0; p < p1 && p < AEGIS_ARENA_PAGES; p++) {
+            __atomic_store_n(&g_aegis_arena_prot[p], pbits, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&g_chimera_mem_lock);
+    }
+    return 0;
+}
+
+static int64_t aegis_munmap_range(ChimeraVm *vm, uint64_t addr, uint64_t len) {
+    if ((addr & 4095ULL) != 0 || len == 0) return -22;
+    if (!chimera_is_range_mapped(vm, addr, len)) return -12;
+    uint64_t rounded = (len + 4095ULL) & ~4095ULL;
+    if (addr >= CHIMERA_ARENA_BASE && (addr - CHIMERA_ARENA_BASE) + rounded <= CHIMERA_ARENA_SIZE) {
+        pthread_mutex_lock(&g_chimera_mem_lock);
+        uint64_t p0 = (addr - CHIMERA_ARENA_BASE) >> 12;
+        uint64_t p1 = p0 + (rounded >> 12);
+        for (uint64_t p = p0; p < p1 && p < AEGIS_ARENA_PAGES; p++) {
+            __atomic_store_n(&g_aegis_arena_prot[p], 0xFFU, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&g_chimera_mem_lock);
+    }
+    return 0;
+}
+
+static int64_t aegis_futex_wait(ChimeraVm *vm, uint64_t addr, uint32_t expected, uint64_t timeout_va, uint64_t pc) {
+    aegis_futex_ensure_init();
+    uint8_t *p = chimera_map_checked(vm, addr, 4, 0, pc);
+    uint32_t b = aegis_futex_bucket(addr);
+    struct timespec abs_ts;
+    int has_timeout = 0;
+    if (timeout_va != 0) {
+        int64_t sec = (int64_t)chimera_rt_load(vm, timeout_va, 8, pc);
+        int64_t nsec = (int64_t)chimera_rt_load(vm, timeout_va + 8, 8, pc);
+        if (sec < 0 || nsec < 0 || nsec >= 1000000000LL) return -22;
+        clock_gettime(CLOCK_REALTIME, &abs_ts);
+        abs_ts.tv_sec += (time_t)sec;
+        abs_ts.tv_nsec += (long)nsec;
+        if (abs_ts.tv_nsec >= 1000000000L) { abs_ts.tv_sec += 1; abs_ts.tv_nsec -= 1000000000L; }
+        has_timeout = 1;
+    }
+    pthread_mutex_lock(&g_aegis_futex_lock);
+    uint32_t cur = __atomic_load_n((const uint32_t *)p, __ATOMIC_SEQ_CST);
+    if (cur != expected) {
+        pthread_mutex_unlock(&g_aegis_futex_lock);
+        return -11; /* -EAGAIN */
+    }
+    int rc = 0;
+    if (has_timeout) {
+        rc = pthread_cond_timedwait(&g_aegis_futex_conds[b], &g_aegis_futex_lock, &abs_ts);
+    } else {
+        rc = pthread_cond_wait(&g_aegis_futex_conds[b], &g_aegis_futex_lock);
+    }
+    pthread_mutex_unlock(&g_aegis_futex_lock);
+    return (rc == ETIMEDOUT) ? -110 : 0;
+}
+
+typedef struct {
+    ChimeraVm *vm;
+    uint64_t   start_pc;
+} AegisThreadArg;
+
+static void *aegis_thread_trampoline(void *raw) {
+    AegisThreadArg *arg = (AegisThreadArg *)raw;
+    ChimeraVm *child = arg->vm;
+    uint64_t start_pc = arg->start_pc;
+    free(arg);
+    chimera_guest_enter(child, start_pc);
+    if (child->clear_child_tid != 0) {
+        uint8_t *p = chimera_map_checked(child, child->clear_child_tid, 4, 1, start_pc);
+        __atomic_store_n((uint32_t *)p, 0U, __ATOMIC_SEQ_CST);
+        aegis_futex_wake(child->clear_child_tid, 1);
+    }
+    free(child);
+    return NULL;
+}
+
+static int64_t aegis_clone_thread(
+    ChimeraVm *parent,
+    uint64_t flags,
+    uint64_t child_stack,
+    uint64_t ptid,
+    uint64_t ctid,
+    uint64_t tls,
+    uint64_t pc,
+    uint64_t next_pc
+) {
+    /* Require CLONE_VM (0x100) | CLONE_THREAD (0x10000) and non-null child_stack. */
+    if ((flags & 0x00010100ULL) != 0x00010100ULL || child_stack == 0) return -38;
+    ChimeraVm *child = (ChimeraVm *)calloc(1, sizeof(ChimeraVm));
+    AegisThreadArg *arg = (AegisThreadArg *)malloc(sizeof(AegisThreadArg));
+    if (!child || !arg) { free(child); free(arg); return -12; }
+    memcpy(child, parent, sizeof(ChimeraVm));
+    uint32_t new_tid = __atomic_add_fetch(&g_aegis_next_tid, 1U, __ATOMIC_SEQ_CST);
+    child->tid = new_tid;
+    child->shadow_len = 0;
+    child->exit_requested = 0;
+    child->regs[CHIMERA_REG_RSP][0] = child_stack;
+    child->regs[CHIMERA_REG_RSP][1] = ~0ULL;
+    child->regs[CHIMERA_REG_RAX][0] = 0ULL;
+    child->regs[CHIMERA_REG_RAX][1] = ~0ULL;
+    if (flags & 0x00080000ULL) { /* CLONE_SETTLS */
+        child->fs_base = tls;
+    }
+    child->clear_child_tid = (flags & 0x00200000ULL) ? ctid : 0ULL; /* CLONE_CHILD_CLEARTID */
+    if ((flags & 0x00100000ULL) && ptid != 0) { /* CLONE_PARENT_SETTID */
+        chimera_rt_store(parent, ptid, 4, (uint64_t)new_tid, pc);
+    }
+    if ((flags & 0x01000000ULL) && ctid != 0) { /* CLONE_CHILD_SETTID */
+        chimera_rt_store(parent, ctid, 4, (uint64_t)new_tid, pc);
+    }
+    arg->vm = child;
+    arg->start_pc = next_pc;
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int rc = pthread_create(&th, &attr, aegis_thread_trampoline, arg);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        free(child);
+        free(arg);
+        return -(int64_t)rc;
+    }
+    return (int64_t)new_tid;
+}
+
+int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t pc, uint64_t next_pc) {
+    (void)next_pc;
     (void)a4; (void)a5; (void)a6;
     switch (svc_id) {
         case 1: { /* write(fd, buf, len) */
@@ -1844,6 +2052,7 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
             uint64_t sz = (a1 + 4095ULL) & ~4095ULL;
             uint64_t res = chimera_rt_alloc_arena(vm, sz, 4096);
             if (res == 0) return -12;
+            aegis_mprotect_range(vm, res, sz, a2 & 7ULL);
             return (int64_t)res;
         }
         case 4: { /* arch_prctl */
@@ -1986,25 +2195,17 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
         }
         case 21: { /* linux_raw(nr=a0, rdi=a1, rsi=a2, rdx=a3, r10=a4, r8=a5, r9=a6) */
             switch (a0) {
-                case 0: return chimera_rt_syscall(vm, 2, a1, a2, a3, 0, 0, 0, 0, pc); /* read */
-                case 1: return chimera_rt_syscall(vm, 1, a1, a2, a3, 0, 0, 0, 0, pc); /* write */
-                case 2: return chimera_rt_syscall(vm, 15, a1, a2, a3, 0, 0, 0, 0, pc); /* open */
-                case 3: return chimera_rt_syscall(vm, 17, a1, 0, 0, 0, 0, 0, 0, pc); /* close */
-                case 5: return chimera_rt_syscall(vm, 18, a1, a2, 0, 0, 0, 0, 0, pc); /* fstat */
-                case 7: return chimera_rt_syscall(vm, 11, a1, a2, a3, 0, 0, 0, 0, pc); /* poll */
-                case 8: return chimera_rt_syscall(vm, 10, a1, a2, a3, 0, 0, 0, 0, pc); /* lseek */
-                case 9: return chimera_rt_syscall(vm, 3, a1, a2, a3, a4, a5, a6, 0, pc); /* mmap */
-                case 10: { /* mprotect */
-                    if ((a1 & 4095ULL) != 0) return -22;
-                    if (a2 > 0 && !chimera_is_range_mapped(vm, a1, a2)) return -12;
-                    return 0;
-                }
-                case 11: { /* munmap */
-                    if ((a1 & 4095ULL) != 0 || a2 == 0) return -22;
-                    if (!chimera_is_range_mapped(vm, a1, a2)) return -12;
-                    return 0;
-                }
-                case 12: return chimera_rt_syscall(vm, 19, a1, 0, 0, 0, 0, 0, 0, pc); /* brk */
+                case 0: return chimera_rt_syscall(vm, 2, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* read */
+                case 1: return chimera_rt_syscall(vm, 1, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* write */
+                case 2: return chimera_rt_syscall(vm, 15, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* open */
+                case 3: return chimera_rt_syscall(vm, 17, a1, 0, 0, 0, 0, 0, 0, pc, next_pc); /* close */
+                case 5: return chimera_rt_syscall(vm, 18, a1, a2, 0, 0, 0, 0, 0, pc, next_pc); /* fstat */
+                case 7: return chimera_rt_syscall(vm, 11, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* poll */
+                case 8: return chimera_rt_syscall(vm, 10, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* lseek */
+                case 9: return chimera_rt_syscall(vm, 3, a1, a2, a3, a4, a5, a6, 0, pc, next_pc); /* mmap */
+                case 10: return aegis_mprotect_range(vm, a1, a2, a3); /* mprotect */
+                case 11: return aegis_munmap_range(vm, a1, a2); /* munmap */
+                case 12: return chimera_rt_syscall(vm, 19, a1, 0, 0, 0, 0, 0, 0, pc, next_pc); /* brk */
                 case 13: { /* rt_sigaction */
                     if (a1 == 0 || a1 > 64 || a4 != 8) return -22;
                     if (a3 != 0) { uint8_t *o = chimera_map_checked(vm, a3, 32, 1, pc); memset(o, 0, 32); }
@@ -2015,29 +2216,38 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
                     if (a3 != 0) { uint8_t *o = chimera_map_checked(vm, a3, 8, 1, pc); memset(o, 0, 8); }
                     return 0;
                 }
-                case 16: return chimera_rt_syscall(vm, 9, a1, a2, a3, 0, 0, 0, 0, pc); /* ioctl */
-                case 19: return chimera_rt_syscall(vm, 8, a1, a2, a3, 0, 0, 0, 0, pc); /* readv */
-                case 20: return chimera_rt_syscall(vm, 7, a1, a2, a3, 0, 0, 0, 0, pc); /* writev */
+                case 16: return chimera_rt_syscall(vm, 9, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* ioctl */
+                case 19: return chimera_rt_syscall(vm, 8, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* readv */
+                case 20: return chimera_rt_syscall(vm, 7, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* writev */
                 case 39: return 1; /* getpid */
-                case 60: case 231: _exit((int)(a1 & 0xffULL)); /* exit / exit_group */
+                case 56: return aegis_clone_thread(vm, a1, a2, a3, a4, a5, pc, next_pc); /* clone */
+                case 60: { /* exit (thread-only if spawned child thread) */
+                    if (vm->tid > 1U) {
+                        if (vm->clear_child_tid != 0) {
+                            uint8_t *p = chimera_map_checked(vm, vm->clear_child_tid, 4, 1, pc);
+                            __atomic_store_n((uint32_t *)p, 0U, __ATOMIC_SEQ_CST);
+                            aegis_futex_wake(vm->clear_child_tid, 1);
+                        }
+                        free(vm);
+                        pthread_exit(NULL);
+                    }
+                    _exit((int)(a1 & 0xffULL));
+                }
+                case 231: _exit((int)(a1 & 0xffULL)); /* exit_group */
                 case 102: case 104: case 107: case 108: return 1000; /* getuid/getgid/geteuid/getegid */
-                case 158: return chimera_rt_syscall(vm, 4, a1, a2, 0, 0, 0, 0, 0, pc); /* arch_prctl */
-                case 186: return 1; /* gettid */
+                case 158: return chimera_rt_syscall(vm, 4, a1, a2, 0, 0, 0, 0, 0, pc, next_pc); /* arch_prctl */
+                case 186: return (int64_t)(vm->tid ? vm->tid : 1U); /* gettid */
                 case 202: { /* futex */
                     uint32_t op = (uint32_t)(a2 & 0x7fULL);
                     if ((a1 & 3ULL) != 0) return -22;
-                    if (op == 0) {
-                        uint32_t cur = (uint32_t)chimera_rt_load(vm, a1, 4, pc);
-                        if (cur != (uint32_t)a3) return -11;
-                        return -38;
-                    }
-                    if (op == 1) return 0;
+                    if (op == 0) return aegis_futex_wait(vm, a1, (uint32_t)a3, a4, pc);
+                    if (op == 1) return aegis_futex_wake(a1, (uint32_t)a3);
                     return -38;
                 }
-                case 204: return chimera_rt_syscall(vm, 12, a1, a2, a3, 0, 0, 0, 0, pc); /* sched_getaffinity */
+                case 204: return chimera_rt_syscall(vm, 12, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* sched_getaffinity */
                 case 218: return 1; /* set_tid_address */
-                case 228: return chimera_rt_syscall(vm, 20, a1, a2, 0, 0, 0, 0, 0, pc); /* clock_gettime */
-                case 257: return chimera_rt_syscall(vm, 16, a1, a2, a3, a4, 0, 0, 0, pc); /* openat */
+                case 228: return chimera_rt_syscall(vm, 20, a1, a2, 0, 0, 0, 0, 0, pc, next_pc); /* clock_gettime */
+                case 257: return chimera_rt_syscall(vm, 16, a1, a2, a3, a4, 0, 0, 0, pc, next_pc); /* openat */
                 case 273: return (a2 == 24) ? 0 : -22; /* set_robust_list */
                 case 318: { /* getrandom */
                     if (a2 > 0x10000ULL) return -22;
@@ -2052,14 +2262,14 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
                       shared by AArch64 and RV64 guests. Guest syscall identities are
                       translated here and never leak to the host kernel. */
             switch (a0) {
-                case 63: return chimera_rt_syscall(vm, 2, a1, a2, a3, 0, 0, 0, 0, pc); /* read */
-                case 64: return chimera_rt_syscall(vm, 1, a1, a2, a3, 0, 0, 0, 0, pc); /* write */
-                case 65: return chimera_rt_syscall(vm, 8, a1, a2, a3, 0, 0, 0, 0, pc); /* readv */
-                case 66: return chimera_rt_syscall(vm, 7, a1, a2, a3, 0, 0, 0, 0, pc); /* writev */
-                case 56: return chimera_rt_syscall(vm, 16, a1, a2, a3, a4, 0, 0, 0, pc); /* openat */
-                case 57: return chimera_rt_syscall(vm, 17, a1, 0, 0, 0, 0, 0, 0, pc); /* close */
-                case 62: return chimera_rt_syscall(vm, 10, a1, a2, a3, 0, 0, 0, 0, pc); /* lseek */
-                case 29: return chimera_rt_syscall(vm, 9, a1, a2, a3, 0, 0, 0, 0, pc); /* ioctl */
+                case 63: return chimera_rt_syscall(vm, 2, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* read */
+                case 64: return chimera_rt_syscall(vm, 1, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* write */
+                case 65: return chimera_rt_syscall(vm, 8, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* readv */
+                case 66: return chimera_rt_syscall(vm, 7, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* writev */
+                case 56: return chimera_rt_syscall(vm, 16, a1, a2, a3, a4, 0, 0, 0, pc, next_pc); /* openat */
+                case 57: return chimera_rt_syscall(vm, 17, a1, 0, 0, 0, 0, 0, 0, pc, next_pc); /* close */
+                case 62: return chimera_rt_syscall(vm, 10, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* lseek */
+                case 29: return chimera_rt_syscall(vm, 9, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* ioctl */
                 case 80: { /* fstat(fd, statbuf): asm-generic 64-bit struct stat (128 bytes) */
                     int hfd = chimera_host_fd(vm, a1);
                     if (hfd < 0) return -9;
@@ -2093,34 +2303,22 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
                     memcpy(out + 112, &ctn, 8);
                     return 0;
                 }
-                case 222: return chimera_rt_syscall(vm, 3, a1, a2, a3, a4, a5, a6, 0, pc); /* mmap */
-                case 215: { /* munmap */
-                    if ((a1 & 4095ULL) != 0 || a2 == 0) return -22;
-                    if (!chimera_is_range_mapped(vm, a1, a2)) return -12;
-                    return 0;
-                }
-                case 226: { /* mprotect */
-                    if ((a1 & 4095ULL) != 0) return -22;
-                    if (a2 > 0 && !chimera_is_range_mapped(vm, a1, a2)) return -12;
-                    return 0;
-                }
-                case 214: return chimera_rt_syscall(vm, 19, a1, 0, 0, 0, 0, 0, 0, pc); /* brk */
+                case 222: return chimera_rt_syscall(vm, 3, a1, a2, a3, a4, a5, a6, 0, pc, next_pc); /* mmap */
+                case 215: return aegis_munmap_range(vm, a1, a2); /* munmap */
+                case 226: return aegis_mprotect_range(vm, a1, a2, a3); /* mprotect */
+                case 214: return chimera_rt_syscall(vm, 19, a1, 0, 0, 0, 0, 0, 0, pc, next_pc); /* brk */
                 case 96: return 1; /* set_tid_address */
                 case 172: return 1; /* getpid */
                 case 174: case 175: case 176: case 177: return 1000; /* getuid/geteuid/getgid/getegid */
                 case 178: return 1; /* gettid */
                 case 93: case 94: _exit((int)(a1 & 0xffULL)); /* exit / exit_group */
-                case 113: return chimera_rt_syscall(vm, 20, a1, a2, 0, 0, 0, 0, 0, pc); /* clock_gettime */
-                case 122: return chimera_rt_syscall(vm, 12, a1, a2, a3, 0, 0, 0, 0, pc); /* sched_getaffinity */
+                case 113: return chimera_rt_syscall(vm, 20, a1, a2, 0, 0, 0, 0, 0, pc, next_pc); /* clock_gettime */
+                case 122: return chimera_rt_syscall(vm, 12, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* sched_getaffinity */
                 case 98: { /* futex */
                     uint32_t op = (uint32_t)(a2 & 0x7fULL);
                     if ((a1 & 3ULL) != 0) return -22;
-                    if (op == 0) {
-                        uint32_t cur = (uint32_t)chimera_rt_load(vm, a1, 4, pc);
-                        if (cur != (uint32_t)a3) return -11;
-                        return -38;
-                    }
-                    if (op == 1) return 0;
+                    if (op == 0) return aegis_futex_wait(vm, a1, (uint32_t)a3, a4, pc);
+                    if (op == 1) return aegis_futex_wake(a1, (uint32_t)a3);
                     return -38;
                 }
                 case 134: { /* rt_sigaction */
@@ -2154,6 +2352,7 @@ int canopus_guest_run(int argc, char **argv, void *bridge_ctx) {
     static ChimeraVm vm;
     memset(&vm, 0, sizeof(vm));
     vm.mxcsr = 0x1F80U;
+    vm.tid = 1U;
     vm.stubs = chimera_ext_stubs;
     vm.stub_count = CHIMERA_EXT_STUB_COUNT;
     vm.bridge_ctx = bridge_ctx;

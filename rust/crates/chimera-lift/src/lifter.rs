@@ -1335,6 +1335,7 @@ fn lift_x86_64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, Lift
         external_stubs: vec![],
         guest_imports: vec![],
         init_array: vec![],
+        initial_fs_base: 0,
     };
 
     Ok(LiftResult {

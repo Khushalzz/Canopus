@@ -61,6 +61,7 @@ fn base_program(effects: Vec<Effect>, exit_atom: Atom) -> Program {
         external_stubs: vec![],
         guest_imports: vec![],
         init_array: vec![],
+        initial_fs_base: 0,
     }
 }
 

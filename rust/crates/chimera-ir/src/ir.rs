@@ -1150,6 +1150,9 @@ pub struct Program {
     /// Guest constructor VAs (`DT_INIT_ARRAY` / TLS callbacks) run before entry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub init_array: Vec<u64>,
+    /// Optional pre-allocated ELF Variant-II static TLS thread pointer (`fs_base`).
+    #[serde(default)]
+    pub initial_fs_base: u64,
 }
 
 impl Program {

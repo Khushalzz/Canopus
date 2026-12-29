@@ -331,6 +331,7 @@ fn cranelift_e2e_linux_syscall_write_and_exit() {
         external_stubs: vec![],
         guest_imports: vec![],
         init_array: vec![],
+        initial_fs_base: 0,
     };
 
     let (native_status, stdout) = compile_link_and_run_aarch64("syscall_write", &prog);
@@ -624,6 +625,7 @@ fn cranelift_e2e_multi_region_modular_execution_matches_interpreter() {
         external_stubs: vec![],
         guest_imports: vec![],
         init_array: vec![],
+        initial_fs_base: 0,
     };
 
     let oracle = evaluate(&prog, &EvalOptions::default()).expect("interp oracle");
@@ -713,6 +715,7 @@ fn cranelift_scalability_10k_blocks_modular_aot() {
         external_stubs: vec![],
         guest_imports: vec![],
         init_array: vec![],
+        initial_fs_base: 0,
     };
 
     let t0 = std::time::Instant::now();

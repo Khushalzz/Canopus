@@ -2615,11 +2615,20 @@ int canopus_guest_run(int argc, char **argv, void *bridge_ctx) {
         )
         .unwrap();
     }
+    if program.initial_fs_base != 0 {
+        writeln!(
+            c,
+            "    if (vm.fs_base == 0) {{ vm.fs_base = 0x{:016x}ULL; }}",
+            program.initial_fs_base
+        )
+        .unwrap();
+    }
     c.push_str(
         r#"    /* Initialize Linux x86-64 TCB (fs_base) with stack canary and Win64 TEB/PEB (gs_base) (Canopus V4 P2). */
     if (vm.fs_base == 0) {
-        uint64_t tcb_va = chimera_rt_alloc_arena(&vm, 4096, 16);
-        if (tcb_va != 0) {
+        uint64_t tcb_base = chimera_rt_alloc_arena(&vm, 8192, 16);
+        if (tcb_base != 0) {
+            uint64_t tcb_va = tcb_base + 4096ULL;
             chimera_rt_store(&vm, tcb_va + 0x00ULL, 8, tcb_va, CHIMERA_ENTRY_PC);
             chimera_rt_store(&vm, tcb_va + 0x28ULL, 8, 0x5A3C9E1F7B2D4800ULL, CHIMERA_ENTRY_PC);
             chimera_rt_store(&vm, tcb_va + 0x30ULL, 8, 0x1122334455667788ULL, CHIMERA_ENTRY_PC);

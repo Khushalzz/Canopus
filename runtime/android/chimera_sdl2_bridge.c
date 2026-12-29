@@ -47,10 +47,20 @@ _Static_assert(offsetof(SDL_Surface, format) == 8, "SDL_Surface.format offset mi
 _Static_assert(sizeof(SDL_AudioSpec) == 32, "SDL_AudioSpec must be 32 bytes");
 _Static_assert(sizeof(SDL_RendererInfo) == 88, "SDL_RendererInfo must be 88 bytes");
 _Static_assert(SDL_NUM_SCANCODES == 512, "SDL_NUM_SCANCODES expected to be 512");
+_Static_assert(offsetof(SDL_RWops, size) == 0 && offsetof(SDL_RWops, close) == 32 && offsetof(SDL_RWops, type) == 40,
+               "SDL_RWops layout must match x86-64 SDL2 2.x ABI");
 
 #define CHIMERA_SDL2_MAX_SURFACES  4096U
-#define CHIMERA_SDL2_MAX_RWOPS     256U
+#define CHIMERA_SDL2_MAX_RWOPS     512U
 #define CHIMERA_SDL2_MAX_HOSTALLOC 4096U
+
+#define CHIMERA_SDL_RW_STUB_BASE  0x70090000ULL
+#define CHIMERA_SDL_RW_STUB_SIZE  0x70090000ULL
+#define CHIMERA_SDL_RW_STUB_SEEK  0x70090010ULL
+#define CHIMERA_SDL_RW_STUB_READ  0x70090020ULL
+#define CHIMERA_SDL_RW_STUB_WRITE 0x70090030ULL
+#define CHIMERA_SDL_RW_STUB_CLOSE 0x70090040ULL
+#define CHIMERA_SDL_RW_STUB_END   0x70090050ULL
 #define CHIMERA_SDL2_MAX_AUDIO     8U
 #define CHIMERA_SDL2_MAX_EFFECTS   32U
 #define CHIMERA_SDL2_ERR_BUF_SIZE  1024U
@@ -78,6 +88,8 @@ typedef struct BridgeHeapHdr {
 typedef struct {
     int in_use;
     SDL_RWops *rw;
+    SDL_RWops *guest_rw;
+    uint64_t guest_va;
 } TrackedRwops;
 
 typedef struct {
@@ -599,31 +611,83 @@ static void sync_keystate(ChimeraSdl2Ctx *ctx, ChimeraVm *vm, int *out_numkeys, 
     if (copy_n < SDL_NUM_SCANCODES) memset(dst + copy_n, 0, (size_t)(SDL_NUM_SCANCODES - copy_n));
 }
 
-static void track_rwops(ChimeraSdl2Ctx *ctx, ChimeraVm *vm, SDL_RWops *rw) {
-    if (!rw) return;
-    if (ctx->ops.register_host_region(vm, (uint64_t)(uintptr_t)rw, sizeof(SDL_RWops),
-                                      CHIMERA_PF_R | CHIMERA_PF_W, CHIMERA_TAG_SDL_RWOPS) != 0) {
-        SDL_LOGE("track_rwops: register_host_region(%p) failed (CHIMERA_HOST_REGIONS_MAX exceeded)", (void *)rw);
+static uint64_t track_rwops(ChimeraSdl2Ctx *ctx, ChimeraVm *vm, SDL_RWops *rw, uint64_t pc) {
+    if (!rw) return 0;
+    uint64_t gva = bridge_guest_alloc(ctx, vm, sizeof(SDL_RWops));
+    SDL_RWops *grw = gva ? (SDL_RWops *)ctx->ops.host_ptr(vm, gva, sizeof(SDL_RWops), 1, pc) : NULL;
+    if (grw) {
+        memset(grw, 0, sizeof(*grw));
+        grw->size  = (Sint64 (SDLCALL *)(SDL_RWops *))(uintptr_t)CHIMERA_SDL_RW_STUB_SIZE;
+        grw->seek  = (Sint64 (SDLCALL *)(SDL_RWops *, Sint64, int))(uintptr_t)CHIMERA_SDL_RW_STUB_SEEK;
+        grw->read  = (size_t (SDLCALL *)(SDL_RWops *, void *, size_t, size_t))(uintptr_t)CHIMERA_SDL_RW_STUB_READ;
+        grw->write = (size_t (SDLCALL *)(SDL_RWops *, const void *, size_t, size_t))(uintptr_t)CHIMERA_SDL_RW_STUB_WRITE;
+        grw->close = (int    (SDLCALL *)(SDL_RWops *))(uintptr_t)CHIMERA_SDL_RW_STUB_CLOSE;
+        grw->type  = rw->type;
+        grw->hidden.unknown.data1 = (void *)rw;
+    } else {
+        gva = (uint64_t)(uintptr_t)rw;
+        if (ctx->ops.register_host_region(vm, gva, sizeof(SDL_RWops),
+                                          CHIMERA_PF_R | CHIMERA_PF_W, CHIMERA_TAG_SDL_RWOPS) != 0) {
+            SDL_LOGE("track_rwops: register_host_region(%p) failed (CHIMERA_HOST_REGIONS_MAX exceeded)", (void *)rw);
+        }
     }
     int stored = 0;
     pthread_mutex_lock(&ctx->mu);
     for (uint32_t i = 0; i < CHIMERA_SDL2_MAX_RWOPS; ++i) {
-        if (!ctx->rwops[i].in_use) { ctx->rwops[i].in_use = 1; ctx->rwops[i].rw = rw; stored = 1; break; }
-    }
-    pthread_mutex_unlock(&ctx->mu);
-    if (!stored) SDL_LOGE("track_rwops: CHIMERA_SDL2_MAX_RWOPS (%u) exhausted", CHIMERA_SDL2_MAX_RWOPS);
-}
-
-static void untrack_rwops(ChimeraSdl2Ctx *ctx, ChimeraVm *vm, SDL_RWops *rw) {
-    if (!rw) return;
-    ctx->ops.unregister_host_region(vm, (uint64_t)(uintptr_t)rw);
-    pthread_mutex_lock(&ctx->mu);
-    for (uint32_t i = 0; i < CHIMERA_SDL2_MAX_RWOPS; ++i) {
-        if (ctx->rwops[i].in_use && ctx->rwops[i].rw == rw) {
-            ctx->rwops[i].in_use = 0; ctx->rwops[i].rw = NULL; break;
+        if (!ctx->rwops[i].in_use) {
+            ctx->rwops[i].in_use = 1;
+            ctx->rwops[i].rw = rw;
+            ctx->rwops[i].guest_rw = grw;
+            ctx->rwops[i].guest_va = gva;
+            stored = 1;
+            break;
         }
     }
     pthread_mutex_unlock(&ctx->mu);
+    if (!stored) SDL_LOGE("track_rwops: CHIMERA_SDL2_MAX_RWOPS (%u) exhausted", CHIMERA_SDL2_MAX_RWOPS);
+    return gva;
+}
+
+static SDL_RWops *unwrap_rwops(ChimeraSdl2Ctx *ctx, uint64_t va) {
+    if (!ctx || !va) return NULL;
+    SDL_RWops *res = NULL;
+    pthread_mutex_lock(&ctx->mu);
+    for (uint32_t i = 0; i < CHIMERA_SDL2_MAX_RWOPS; ++i) {
+        if (ctx->rwops[i].in_use &&
+            (ctx->rwops[i].guest_va == va || (uint64_t)(uintptr_t)ctx->rwops[i].rw == va)) {
+            res = ctx->rwops[i].rw;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&ctx->mu);
+    if (res) return res;
+    SDL_LOGW("unwrap_rwops: untracked RWops 0x%llx", (unsigned long long)va);
+    return (SDL_RWops *)(uintptr_t)va;
+}
+
+static void untrack_rwops(ChimeraSdl2Ctx *ctx, ChimeraVm *vm, uint64_t va) {
+    if (!ctx || !va) return;
+    uint64_t free_va = 0;
+    uint64_t unreg_va = 0;
+    pthread_mutex_lock(&ctx->mu);
+    for (uint32_t i = 0; i < CHIMERA_SDL2_MAX_RWOPS; ++i) {
+        if (ctx->rwops[i].in_use &&
+            (ctx->rwops[i].guest_va == va || (uint64_t)(uintptr_t)ctx->rwops[i].rw == va)) {
+            if (ctx->rwops[i].guest_rw) {
+                free_va = ctx->rwops[i].guest_va;
+            } else {
+                unreg_va = (uint64_t)(uintptr_t)ctx->rwops[i].rw;
+            }
+            ctx->rwops[i].in_use = 0;
+            ctx->rwops[i].rw = NULL;
+            ctx->rwops[i].guest_rw = NULL;
+            ctx->rwops[i].guest_va = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&ctx->mu);
+    if (free_va) bridge_guest_free(ctx, vm, free_va);
+    if (unreg_va) ctx->ops.unregister_host_region(vm, unreg_va);
 }
 
 static void track_surface_opts(ChimeraSdl2Ctx *ctx, ChimeraVm *vm, SDL_Surface *surf, int pixels_already_mapped) {
@@ -729,10 +793,6 @@ static void untrack_surface_ext(ChimeraSdl2Ctx *ctx, ChimeraVm *vm, SDL_Surface 
     if (fmt && !fmt_shared) ctx->ops.unregister_host_region(vm, (uint64_t)(uintptr_t)fmt);
     if (pal && !pal_shared) ctx->ops.unregister_host_region(vm, (uint64_t)(uintptr_t)pal);
     if (colors && !col_shared) ctx->ops.unregister_host_region(vm, (uint64_t)(uintptr_t)colors);
-}
-
-static void untrack_surface(ChimeraSdl2Ctx *ctx, ChimeraVm *vm, SDL_Surface *surf) {
-    untrack_surface_ext(ctx, vm, surf, NULL);
 }
 
 static void set_surface_guest_pixels(ChimeraSdl2Ctx *ctx, SDL_Surface *surf, uint64_t gva) {
@@ -959,7 +1019,8 @@ int chimera_sdl2_has_symbol(const char *symbol) {
         "SDL_CreateRGBSurfaceWithFormatFrom", "SDL_ConvertSurfaceFormat",
         "SDL_LockSurface", "SDL_UnlockSurface", "SDL_LoadBMP_RW", "SDL_FreeSurface", "SDL_SetColorKey",
         /* RWops */
-        "SDL_RWFromFile", "SDL_RWFromMem", "SDL_RWread", "SDL_RWseek", "SDL_RWtell", "SDL_RWclose",
+        "SDL_RWFromFile", "SDL_RWFromMem", "SDL_RWFromConstMem",
+        "SDL_RWread", "SDL_RWwrite", "SDL_RWseek", "SDL_RWtell", "SDL_RWsize", "SDL_RWclose",
         /* Events, keyboard, mouse, cursor, gamepads, haptics */
         "SDL_PollEvent", "SDL_PumpEvents", "SDL_EventState",
         "SDL_GetKeyboardState", "SDL_GetModState", "SDL_GetScancodeName",
@@ -1332,10 +1393,11 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
         SDL_UnlockSurface((SDL_Surface *)(uintptr_t)ARG(0));
         abi_ret_u64(vm, 0);
     } else if (strcmp(sym, "SDL_LoadBMP_RW") == 0) {
-        SDL_RWops *rw = (SDL_RWops *)(uintptr_t)ARG(0);
+        uint64_t rw_va = ARG(0);
+        SDL_RWops *rw = unwrap_rwops(ctx, rw_va);
         int freesrc = (int32_t)ARG(1);
-        SDL_Surface *surf = SDL_LoadBMP_RW(rw, freesrc);
-        if (freesrc && rw) untrack_rwops(ctx, vm, rw);
+        SDL_Surface *surf = rw ? SDL_LoadBMP_RW(rw, freesrc) : NULL;
+        if (freesrc && rw_va) untrack_rwops(ctx, vm, rw_va);
         track_surface(ctx, vm, surf);
         abi_ret_ptr(vm, surf);
     } else if (strcmp(sym, "SDL_FreeSurface") == 0) {
@@ -1359,32 +1421,44 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
         const char *p = copy_cstr_opt(ctx, vm, ARG(0), path, sizeof(path), pc);
         const char *m = copy_cstr_opt(ctx, vm, ARG(1), mode, sizeof(mode), pc);
         SDL_RWops *rw = (p && m) ? open_rw_with_fallback(ctx, p, m) : NULL;
-        track_rwops(ctx, vm, rw);
-        abi_ret_ptr(vm, rw);
-    } else if (strcmp(sym, "SDL_RWFromMem") == 0) {
+        abi_ret_u64(vm, track_rwops(ctx, vm, rw, pc));
+    } else if (strcmp(sym, "SDL_RWFromMem") == 0 || strcmp(sym, "SDL_RWFromConstMem") == 0) {
         uint64_t mem_va = ARG(0);
         int size = (int32_t)ARG(1);
-        void *mem = (mem_va && size > 0) ? ctx->ops.host_ptr(vm, mem_va, (uint64_t)size, 1, pc) : NULL;
-        SDL_RWops *rw = mem ? SDL_RWFromMem(mem, size) : NULL;
-        track_rwops(ctx, vm, rw);
-        abi_ret_ptr(vm, rw);
+        int write_req = (strcmp(sym, "SDL_RWFromMem") == 0) ? 1 : 0;
+        void *mem = (mem_va && size > 0) ? ctx->ops.host_ptr(vm, mem_va, (uint64_t)size, write_req, pc) : NULL;
+        SDL_RWops *rw = mem
+            ? (write_req ? SDL_RWFromMem(mem, size) : SDL_RWFromConstMem(mem, size))
+            : NULL;
+        abi_ret_u64(vm, track_rwops(ctx, vm, rw, pc));
     } else if (strcmp(sym, "SDL_RWread") == 0) {
-        SDL_RWops *rw = (SDL_RWops *)(uintptr_t)ARG(0);
+        SDL_RWops *rw = unwrap_rwops(ctx, ARG(0));
         uint64_t ptr_va = ARG(1);
         size_t size = (size_t)ARG(2), maxnum = (size_t)ARG(3);
-        size_t total = size * maxnum;
+        size_t total = (size != 0 && maxnum > SIZE_MAX / size) ? 0 : (size * maxnum);
         void *dst = (ptr_va && total > 0) ? ctx->ops.host_ptr(vm, ptr_va, total, 1, pc) : NULL;
         abi_ret_u64(vm, (rw && dst) ? (uint64_t)SDL_RWread(rw, dst, size, maxnum) : 0ULL);
+    } else if (strcmp(sym, "SDL_RWwrite") == 0) {
+        SDL_RWops *rw = unwrap_rwops(ctx, ARG(0));
+        uint64_t ptr_va = ARG(1);
+        size_t size = (size_t)ARG(2), num = (size_t)ARG(3);
+        size_t total = (size != 0 && num > SIZE_MAX / size) ? 0 : (size * num);
+        const void *src = (ptr_va && total > 0) ? ctx->ops.host_ptr(vm, ptr_va, total, 0, pc) : NULL;
+        abi_ret_u64(vm, (rw && src) ? (uint64_t)SDL_RWwrite(rw, src, size, num) : 0ULL);
     } else if (strcmp(sym, "SDL_RWseek") == 0) {
-        SDL_RWops *rw = (SDL_RWops *)(uintptr_t)ARG(0);
+        SDL_RWops *rw = unwrap_rwops(ctx, ARG(0));
         abi_ret_u64(vm, rw ? (uint64_t)SDL_RWseek(rw, (Sint64)ARG(1), (int32_t)ARG(2)) : (uint64_t)-1);
     } else if (strcmp(sym, "SDL_RWtell") == 0) {
-        SDL_RWops *rw = (SDL_RWops *)(uintptr_t)ARG(0);
+        SDL_RWops *rw = unwrap_rwops(ctx, ARG(0));
         abi_ret_u64(vm, rw ? (uint64_t)SDL_RWtell(rw) : (uint64_t)-1);
+    } else if (strcmp(sym, "SDL_RWsize") == 0) {
+        SDL_RWops *rw = unwrap_rwops(ctx, ARG(0));
+        abi_ret_u64(vm, rw ? (uint64_t)SDL_RWsize(rw) : (uint64_t)-1);
     } else if (strcmp(sym, "SDL_RWclose") == 0) {
-        SDL_RWops *rw = (SDL_RWops *)(uintptr_t)ARG(0);
-        int rc = -1;
-        if (rw) { untrack_rwops(ctx, vm, rw); rc = SDL_RWclose(rw); }
+        uint64_t rw_va = ARG(0);
+        SDL_RWops *rw = unwrap_rwops(ctx, rw_va);
+        int rc = rw ? SDL_RWclose(rw) : -1;
+        if (rw_va) untrack_rwops(ctx, vm, rw_va);
         abi_ret_i32(vm, rc);
     } else if (strcmp(sym, "SDL_PollEvent") == 0) {
         uint64_t ev_va = ARG(0);
@@ -1444,10 +1518,11 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
     } else if (strcmp(sym, "SDL_GameControllerGetJoystick") == 0) {
         abi_ret_ptr(vm, SDL_GameControllerGetJoystick((SDL_GameController *)(uintptr_t)ARG(0)));
     } else if (strcmp(sym, "SDL_GameControllerAddMappingsFromRW") == 0) {
-        SDL_RWops *rw = (SDL_RWops *)(uintptr_t)ARG(0);
+        uint64_t rw_va = ARG(0);
+        SDL_RWops *rw = unwrap_rwops(ctx, rw_va);
         int freesrc = (int32_t)ARG(1);
         int rc = rw ? SDL_GameControllerAddMappingsFromRW(rw, freesrc) : -1;
-        if (freesrc && rw) untrack_rwops(ctx, vm, rw);
+        if (freesrc && rw_va) untrack_rwops(ctx, vm, rw_va);
         abi_ret_i32(vm, rc);
     } else if (strcmp(sym, "SDL_GameControllerGetAxisFromString") == 0) {
         char buf[64];
@@ -1670,15 +1745,16 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
         SDL_UnlockAudioDevice((SDL_AudioDeviceID)ARG(0));
         abi_ret_u64(vm, 0);
     } else if (strcmp(sym, "SDL_LoadWAV_RW") == 0) {
-        SDL_RWops *src = (SDL_RWops *)(uintptr_t)ARG(0);
+        uint64_t src_va = ARG(0);
+        SDL_RWops *src = unwrap_rwops(ctx, src_va);
         int freesrc = (int32_t)ARG(1);
         uint64_t spec_va = ARG(2), buf_ptr_va = ARG(3), len_ptr_va = ARG(4);
         SDL_AudioSpec spec;
         memset(&spec, 0, sizeof(spec));
         Uint8 *wav_buf = NULL;
         Uint32 wav_len = 0;
-        SDL_AudioSpec *res = SDL_LoadWAV_RW(src, freesrc, &spec, &wav_buf, &wav_len);
-        if (freesrc && src) untrack_rwops(ctx, vm, src);
+        SDL_AudioSpec *res = src ? SDL_LoadWAV_RW(src, freesrc, &spec, &wav_buf, &wav_len) : NULL;
+        if (freesrc && src_va) untrack_rwops(ctx, vm, src_va);
         if (res && wav_buf) {
             track_host_alloc(ctx, vm, (uint64_t)(uintptr_t)wav_buf, wav_len, CHIMERA_PF_R, CHIMERA_TAG_SDL_WAVBUF, 1);
             if (spec_va != 0) memcpy(ctx->ops.host_ptr(vm, spec_va, sizeof(SDL_AudioSpec), 1, pc), &spec, sizeof(SDL_AudioSpec));
@@ -1762,10 +1838,11 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
         }
         abi_ret_ptr(vm, chunk);
     } else if (strcmp(sym, "Mix_LoadWAV_RW") == 0) {
-        SDL_RWops *rw = (SDL_RWops *)(uintptr_t)ARG(0);
+        uint64_t rw_va = ARG(0);
+        SDL_RWops *rw = unwrap_rwops(ctx, rw_va);
         int freesrc = (int32_t)ARG(1);
         Mix_Chunk *chunk = rw ? Mix_LoadWAV_RW(rw, freesrc) : NULL;
-        if (freesrc && rw) untrack_rwops(ctx, vm, rw);
+        if (freesrc && rw_va) untrack_rwops(ctx, vm, rw_va);
         abi_ret_ptr(vm, chunk);
     } else if (strcmp(sym, "Mix_QuickLoad_RAW") == 0) {
         uint64_t mem_va = ARG(0);
@@ -1786,10 +1863,11 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
         }
         abi_ret_ptr(vm, mus);
     } else if (strcmp(sym, "Mix_LoadMUS_RW") == 0) {
-        SDL_RWops *rw = (SDL_RWops *)(uintptr_t)ARG(0);
+        uint64_t rw_va = ARG(0);
+        SDL_RWops *rw = unwrap_rwops(ctx, rw_va);
         int freesrc = (int32_t)ARG(1);
         Mix_Music *mus = rw ? Mix_LoadMUS_RW(rw, freesrc) : NULL;
-        if (freesrc && rw) untrack_rwops(ctx, vm, rw);
+        if (freesrc && rw_va) untrack_rwops(ctx, vm, rw_va);
         abi_ret_ptr(vm, mus);
     } else if (strcmp(sym, "Mix_FreeMusic") == 0) {
         Mix_Music *m = (Mix_Music *)(uintptr_t)ARG(0);
@@ -1865,6 +1943,64 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
     if (is_win64 && ctx->ops.shadow_pop) {
         uint64_t expected_sp = vm->regs[CHIMERA_REG_RSP][0];
         (void)ctx->ops.shadow_pop(vm, expected_sp, pc);
+    }
+    *next_pc_out = ctx->ops.pop64(vm, CHIMERA_REG_RSP, pc);
+    return 1;
+}
+
+__attribute__((visibility("default")))
+int chimera_host_com_dispatch(ChimeraVm *vm, uint64_t stub_va, uint64_t pc, uint64_t *next_pc_out) {
+    if (!vm || !next_pc_out) return 0;
+    if (stub_va < CHIMERA_SDL_RW_STUB_BASE || stub_va >= CHIMERA_SDL_RW_STUB_END) return 0;
+    ChimeraSdl2Ctx *ctx = get_ctx(vm);
+    if (!ctx || !ctx->ops_ready) return 0;
+    ctx->last_vm = vm;
+
+    const int is_win64 = 1;
+    const uint64_t rsp = vm->regs[CHIMERA_REG_RSP][0];
+    uint64_t rw_va = abi_arg_u64(ctx, vm, is_win64, 0, rsp, pc);
+    SDL_RWops *rw = unwrap_rwops(ctx, rw_va);
+
+    switch (stub_va) {
+        case CHIMERA_SDL_RW_STUB_SIZE:
+            abi_ret_u64(vm, rw ? (uint64_t)SDL_RWsize(rw) : (uint64_t)-1);
+            break;
+        case CHIMERA_SDL_RW_STUB_SEEK:
+            abi_ret_u64(vm, rw ? (uint64_t)SDL_RWseek(rw,
+                                                     (Sint64)abi_arg_u64(ctx, vm, is_win64, 1, rsp, pc),
+                                                     (int32_t)abi_arg_u64(ctx, vm, is_win64, 2, rsp, pc))
+                               : (uint64_t)-1);
+            break;
+        case CHIMERA_SDL_RW_STUB_READ: {
+            uint64_t ptr_va = abi_arg_u64(ctx, vm, is_win64, 1, rsp, pc);
+            size_t sz = (size_t)abi_arg_u64(ctx, vm, is_win64, 2, rsp, pc);
+            size_t maxnum = (size_t)abi_arg_u64(ctx, vm, is_win64, 3, rsp, pc);
+            size_t total = (sz != 0 && maxnum > SIZE_MAX / sz) ? 0 : (sz * maxnum);
+            void *dst = (ptr_va && total > 0) ? ctx->ops.host_ptr(vm, ptr_va, total, 1, pc) : NULL;
+            abi_ret_u64(vm, (rw && dst) ? (uint64_t)SDL_RWread(rw, dst, sz, maxnum) : 0ULL);
+            break;
+        }
+        case CHIMERA_SDL_RW_STUB_WRITE: {
+            uint64_t ptr_va = abi_arg_u64(ctx, vm, is_win64, 1, rsp, pc);
+            size_t sz = (size_t)abi_arg_u64(ctx, vm, is_win64, 2, rsp, pc);
+            size_t num = (size_t)abi_arg_u64(ctx, vm, is_win64, 3, rsp, pc);
+            size_t total = (sz != 0 && num > SIZE_MAX / sz) ? 0 : (sz * num);
+            const void *src = (ptr_va && total > 0) ? ctx->ops.host_ptr(vm, ptr_va, total, 0, pc) : NULL;
+            abi_ret_u64(vm, (rw && src) ? (uint64_t)SDL_RWwrite(rw, src, sz, num) : 0ULL);
+            break;
+        }
+        case CHIMERA_SDL_RW_STUB_CLOSE: {
+            int rc = rw ? SDL_RWclose(rw) : -1;
+            if (rw_va) untrack_rwops(ctx, vm, rw_va);
+            abi_ret_i32(vm, rc);
+            break;
+        }
+        default:
+            return 0;
+    }
+
+    if (ctx->ops.shadow_pop) {
+        (void)ctx->ops.shadow_pop(vm, rsp, pc);
     }
     *next_pc_out = ctx->ops.pop64(vm, CHIMERA_REG_RSP, pc);
     return 1;

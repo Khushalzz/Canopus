@@ -1193,7 +1193,15 @@ pub fn try_lower_iced(
                 let cf_v = if matches!(mnem, Mnemonic::Add | Mnemonic::Sub) {
                     let cf = ctx.fresh(Ty::Bool);
                     let of = ctx.fresh(Ty::Bool);
-                    flags.push((if mnem == Mnemonic::Add { "carry" } else { "borrow" }.into(), cf));
+                    flags.push((
+                        if mnem == Mnemonic::Add {
+                            "carry"
+                        } else {
+                            "borrow"
+                        }
+                        .into(),
+                        cf,
+                    ));
                     flags.push(("overflow".into(), of));
                     Some((cf, of))
                 } else {
@@ -1482,20 +1490,42 @@ pub fn try_lower_iced(
 
     // 9e. Shuffles & Broadcasts (PSHUFD/VPSHUFD, PSHUFB/VPSHUFB, VPBROADCASTD/Q, VPERM2I128)
     match mnem {
-        Mnemonic::Packuswb | Mnemonic::Vpackuswb
-        | Mnemonic::Packsswb | Mnemonic::Vpacksswb
-        | Mnemonic::Packssdw | Mnemonic::Vpackssdw
-        | Mnemonic::Packusdw | Mnemonic::Vpackusdw
-        | Mnemonic::Punpcklbw | Mnemonic::Vpunpcklbw
-        | Mnemonic::Punpcklwd | Mnemonic::Vpunpcklwd
-        | Mnemonic::Punpckldq | Mnemonic::Vpunpckldq | Mnemonic::Unpcklps | Mnemonic::Vunpcklps
-        | Mnemonic::Punpcklqdq | Mnemonic::Vpunpcklqdq | Mnemonic::Unpcklpd | Mnemonic::Vunpcklpd
-        | Mnemonic::Punpckhbw | Mnemonic::Vpunpckhbw
-        | Mnemonic::Punpckhwd | Mnemonic::Vpunpckhwd
-        | Mnemonic::Punpckhdq | Mnemonic::Vpunpckhdq | Mnemonic::Unpckhps | Mnemonic::Vunpckhps
-        | Mnemonic::Punpckhqdq | Mnemonic::Vpunpckhqdq | Mnemonic::Unpckhpd | Mnemonic::Vunpckhpd
-        | Mnemonic::Movlhps | Mnemonic::Vmovlhps
-        | Mnemonic::Movhlps | Mnemonic::Vmovhlps => {
+        Mnemonic::Packuswb
+        | Mnemonic::Vpackuswb
+        | Mnemonic::Packsswb
+        | Mnemonic::Vpacksswb
+        | Mnemonic::Packssdw
+        | Mnemonic::Vpackssdw
+        | Mnemonic::Packusdw
+        | Mnemonic::Vpackusdw
+        | Mnemonic::Punpcklbw
+        | Mnemonic::Vpunpcklbw
+        | Mnemonic::Punpcklwd
+        | Mnemonic::Vpunpcklwd
+        | Mnemonic::Punpckldq
+        | Mnemonic::Vpunpckldq
+        | Mnemonic::Unpcklps
+        | Mnemonic::Vunpcklps
+        | Mnemonic::Punpcklqdq
+        | Mnemonic::Vpunpcklqdq
+        | Mnemonic::Unpcklpd
+        | Mnemonic::Vunpcklpd
+        | Mnemonic::Punpckhbw
+        | Mnemonic::Vpunpckhbw
+        | Mnemonic::Punpckhwd
+        | Mnemonic::Vpunpckhwd
+        | Mnemonic::Punpckhdq
+        | Mnemonic::Vpunpckhdq
+        | Mnemonic::Unpckhps
+        | Mnemonic::Vunpckhps
+        | Mnemonic::Punpckhqdq
+        | Mnemonic::Vpunpckhqdq
+        | Mnemonic::Unpckhpd
+        | Mnemonic::Vunpckhpd
+        | Mnemonic::Movlhps
+        | Mnemonic::Vmovlhps
+        | Mnemonic::Movhlps
+        | Mnemonic::Vmovhlps => {
             let (li, ri) = if insn.op_count() == 3 { (1, 2) } else { (0, 1) };
             let kind = match mnem {
                 Mnemonic::Packuswb | Mnemonic::Vpackuswb => "packuswb",
@@ -1504,12 +1534,24 @@ pub fn try_lower_iced(
                 Mnemonic::Packusdw | Mnemonic::Vpackusdw => "packusdw",
                 Mnemonic::Punpcklbw | Mnemonic::Vpunpcklbw => "punpcklbw",
                 Mnemonic::Punpcklwd | Mnemonic::Vpunpcklwd => "punpcklwd",
-                Mnemonic::Punpckldq | Mnemonic::Vpunpckldq | Mnemonic::Unpcklps | Mnemonic::Vunpcklps => "punpckldq",
-                Mnemonic::Punpcklqdq | Mnemonic::Vpunpcklqdq | Mnemonic::Unpcklpd | Mnemonic::Vunpcklpd => "punpcklqdq",
+                Mnemonic::Punpckldq
+                | Mnemonic::Vpunpckldq
+                | Mnemonic::Unpcklps
+                | Mnemonic::Vunpcklps => "punpckldq",
+                Mnemonic::Punpcklqdq
+                | Mnemonic::Vpunpcklqdq
+                | Mnemonic::Unpcklpd
+                | Mnemonic::Vunpcklpd => "punpcklqdq",
                 Mnemonic::Punpckhbw | Mnemonic::Vpunpckhbw => "punpckhbw",
                 Mnemonic::Punpckhwd | Mnemonic::Vpunpckhwd => "punpckhwd",
-                Mnemonic::Punpckhdq | Mnemonic::Vpunpckhdq | Mnemonic::Unpckhps | Mnemonic::Vunpckhps => "punpckhdq",
-                Mnemonic::Punpckhqdq | Mnemonic::Vpunpckhqdq | Mnemonic::Unpckhpd | Mnemonic::Vunpckhpd => "punpckhqdq",
+                Mnemonic::Punpckhdq
+                | Mnemonic::Vpunpckhdq
+                | Mnemonic::Unpckhps
+                | Mnemonic::Vunpckhps => "punpckhdq",
+                Mnemonic::Punpckhqdq
+                | Mnemonic::Vpunpckhqdq
+                | Mnemonic::Unpckhpd
+                | Mnemonic::Vunpckhpd => "punpckhqdq",
                 Mnemonic::Movlhps | Mnemonic::Vmovlhps => "movlhps",
                 _ => "movhlps",
             };
@@ -1531,9 +1573,12 @@ pub fn try_lower_iced(
                 }
             }
         }
-        Mnemonic::Shufps | Mnemonic::Vshufps
-        | Mnemonic::Shufpd | Mnemonic::Vshufpd
-        | Mnemonic::Palignr | Mnemonic::Vpalignr => {
+        Mnemonic::Shufps
+        | Mnemonic::Vshufps
+        | Mnemonic::Shufpd
+        | Mnemonic::Vshufpd
+        | Mnemonic::Palignr
+        | Mnemonic::Vpalignr => {
             let (li, ri) = if insn.op_count() == 4 { (1, 2) } else { (0, 1) };
             let kind = match mnem {
                 Mnemonic::Shufps | Mnemonic::Vshufps => "shufps",
@@ -1558,11 +1603,16 @@ pub fn try_lower_iced(
                 }
             }
         }
-        Mnemonic::Pshuflw | Mnemonic::Vpshuflw
-        | Mnemonic::Pshufhw | Mnemonic::Vpshufhw
-        | Mnemonic::Movddup | Mnemonic::Vmovddup
-        | Mnemonic::Movsldup | Mnemonic::Vmovsldup
-        | Mnemonic::Movshdup | Mnemonic::Vmovshdup => {
+        Mnemonic::Pshuflw
+        | Mnemonic::Vpshuflw
+        | Mnemonic::Pshufhw
+        | Mnemonic::Vpshufhw
+        | Mnemonic::Movddup
+        | Mnemonic::Vmovddup
+        | Mnemonic::Movsldup
+        | Mnemonic::Vmovsldup
+        | Mnemonic::Movshdup
+        | Mnemonic::Vmovshdup => {
             let kind = match mnem {
                 Mnemonic::Pshuflw | Mnemonic::Vpshuflw => "pshuflw",
                 Mnemonic::Pshufhw | Mnemonic::Vpshufhw => "pshufhw",
@@ -1570,7 +1620,10 @@ pub fn try_lower_iced(
                 Mnemonic::Movsldup | Mnemonic::Vmovsldup => "movsldup",
                 _ => "movshdup",
             };
-            let imm8 = if matches!(mnem, Mnemonic::Pshuflw | Mnemonic::Vpshuflw | Mnemonic::Pshufhw | Mnemonic::Vpshufhw) {
+            let imm8 = if matches!(
+                mnem,
+                Mnemonic::Pshuflw | Mnemonic::Vpshuflw | Mnemonic::Pshufhw | Mnemonic::Vpshufhw
+            ) {
                 insn.immediate8()
             } else {
                 0
@@ -1612,23 +1665,40 @@ pub fn try_lower_iced(
                 }
             }
         }
-        Mnemonic::Pmuludq | Mnemonic::Vpmuludq
-        | Mnemonic::Pmuldq | Mnemonic::Vpmuldq
-        | Mnemonic::Pmulhw | Mnemonic::Vpmulhw
-        | Mnemonic::Pmulhuw | Mnemonic::Vpmulhuw
-        | Mnemonic::Pmaddwd | Mnemonic::Vpmaddwd
-        | Mnemonic::Haddpd | Mnemonic::Vhaddpd
-        | Mnemonic::Haddps | Mnemonic::Vhaddps
-        | Mnemonic::Hsubpd | Mnemonic::Vhsubpd
-        | Mnemonic::Hsubps | Mnemonic::Vhsubps
-        | Mnemonic::Paddsb | Mnemonic::Vpaddsb
-        | Mnemonic::Paddsw | Mnemonic::Vpaddsw
-        | Mnemonic::Paddusb | Mnemonic::Vpaddusb
-        | Mnemonic::Paddusw | Mnemonic::Vpaddusw
-        | Mnemonic::Psubsb | Mnemonic::Vpsubsb
-        | Mnemonic::Psubsw | Mnemonic::Vpsubsw
-        | Mnemonic::Psubusb | Mnemonic::Vpsubusb
-        | Mnemonic::Psubusw | Mnemonic::Vpsubusw => {
+        Mnemonic::Pmuludq
+        | Mnemonic::Vpmuludq
+        | Mnemonic::Pmuldq
+        | Mnemonic::Vpmuldq
+        | Mnemonic::Pmulhw
+        | Mnemonic::Vpmulhw
+        | Mnemonic::Pmulhuw
+        | Mnemonic::Vpmulhuw
+        | Mnemonic::Pmaddwd
+        | Mnemonic::Vpmaddwd
+        | Mnemonic::Haddpd
+        | Mnemonic::Vhaddpd
+        | Mnemonic::Haddps
+        | Mnemonic::Vhaddps
+        | Mnemonic::Hsubpd
+        | Mnemonic::Vhsubpd
+        | Mnemonic::Hsubps
+        | Mnemonic::Vhsubps
+        | Mnemonic::Paddsb
+        | Mnemonic::Vpaddsb
+        | Mnemonic::Paddsw
+        | Mnemonic::Vpaddsw
+        | Mnemonic::Paddusb
+        | Mnemonic::Vpaddusb
+        | Mnemonic::Paddusw
+        | Mnemonic::Vpaddusw
+        | Mnemonic::Psubsb
+        | Mnemonic::Vpsubsb
+        | Mnemonic::Psubsw
+        | Mnemonic::Vpsubsw
+        | Mnemonic::Psubusb
+        | Mnemonic::Vpsubusb
+        | Mnemonic::Psubusw
+        | Mnemonic::Vpsubusw => {
             let (li, ri) = if insn.op_count() == 3 { (1, 2) } else { (0, 1) };
             let kind = match mnem {
                 Mnemonic::Pmuludq | Mnemonic::Vpmuludq => "pmuludq",
@@ -1667,14 +1737,22 @@ pub fn try_lower_iced(
                 }
             }
         }
-        Mnemonic::Cvtdq2pd | Mnemonic::Vcvtdq2pd
-        | Mnemonic::Cvtdq2ps | Mnemonic::Vcvtdq2ps
-        | Mnemonic::Cvtpd2dq | Mnemonic::Vcvtpd2dq
-        | Mnemonic::Cvttpd2dq | Mnemonic::Vcvttpd2dq
-        | Mnemonic::Cvtps2dq | Mnemonic::Vcvtps2dq
-        | Mnemonic::Cvttps2dq | Mnemonic::Vcvttps2dq
-        | Mnemonic::Cvtps2pd | Mnemonic::Vcvtps2pd
-        | Mnemonic::Cvtpd2ps | Mnemonic::Vcvtpd2ps => {
+        Mnemonic::Cvtdq2pd
+        | Mnemonic::Vcvtdq2pd
+        | Mnemonic::Cvtdq2ps
+        | Mnemonic::Vcvtdq2ps
+        | Mnemonic::Cvtpd2dq
+        | Mnemonic::Vcvtpd2dq
+        | Mnemonic::Cvttpd2dq
+        | Mnemonic::Vcvttpd2dq
+        | Mnemonic::Cvtps2dq
+        | Mnemonic::Vcvtps2dq
+        | Mnemonic::Cvttps2dq
+        | Mnemonic::Vcvttps2dq
+        | Mnemonic::Cvtps2pd
+        | Mnemonic::Vcvtps2pd
+        | Mnemonic::Cvtpd2ps
+        | Mnemonic::Vcvtpd2ps => {
             let kind = match mnem {
                 Mnemonic::Cvtdq2pd | Mnemonic::Vcvtdq2pd => "cvtdq2pd",
                 Mnemonic::Cvtdq2ps | Mnemonic::Vcvtdq2ps => "cvtdq2ps",
@@ -1685,12 +1763,23 @@ pub fn try_lower_iced(
                 Mnemonic::Cvtps2pd | Mnemonic::Vcvtps2pd => "cvtps2pd",
                 _ => "cvtpd2ps",
             };
-            let src_w = if matches!(mnem, Mnemonic::Cvtdq2pd | Mnemonic::Vcvtdq2pd | Mnemonic::Cvtps2pd | Mnemonic::Vcvtps2pd) {
+            let src_w = if matches!(
+                mnem,
+                Mnemonic::Cvtdq2pd | Mnemonic::Vcvtdq2pd | Mnemonic::Cvtps2pd | Mnemonic::Vcvtps2pd
+            ) {
                 128
             } else {
                 vec_width
             };
-            let dst_w = if matches!(mnem, Mnemonic::Cvtpd2dq | Mnemonic::Vcvtpd2dq | Mnemonic::Cvttpd2dq | Mnemonic::Vcvttpd2dq | Mnemonic::Cvtpd2ps | Mnemonic::Vcvtpd2ps) {
+            let dst_w = if matches!(
+                mnem,
+                Mnemonic::Cvtpd2dq
+                    | Mnemonic::Vcvtpd2dq
+                    | Mnemonic::Cvttpd2dq
+                    | Mnemonic::Vcvttpd2dq
+                    | Mnemonic::Cvtpd2ps
+                    | Mnemonic::Vcvtpd2ps
+            ) {
                 128
             } else {
                 vec_width

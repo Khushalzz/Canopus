@@ -49,6 +49,7 @@ fn fnv1a_64_update(mut h: u64, data: &[u8]) -> u64 {
     h
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_obj_cache_key(
     raw: &[u8],
     target: &str,

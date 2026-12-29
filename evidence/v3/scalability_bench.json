@@ -1,0 +1,23 @@
+{
+  "cache_benchmark": {
+    "input_binary": "sha256_bench (stripped -O2 ELF)",
+    "blocks": 24,
+    "regions": 1,
+    "miss_wall_ms": 18.81,
+    "hit_wall_ms": 4.88,
+    "speedup_x": 3.85,
+    "object_bytes": 35712,
+    "object_sha256": "85b5ea1039fc7f0382c7cd509b99e1a6903b80f97a45bb7157449fe3ec1a26c5",
+    "bit_exact_cache_hit": true
+  },
+  "scalability_10k_modular_aot": {
+    "wall_ms": 192.61,
+    "peak_rss_kb": 399532,
+    "stdout": "running 1 test\ntest cranelift_scalability_10k_blocks_modular_aot ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.11s"
+  },
+  "scalability_100k_tarjan_scc": {
+    "wall_ms": 170.68,
+    "peak_rss_kb": 399532,
+    "stdout": "running 1 test\ntest region::tests::tarjan_and_partition_handles_100k_blocks_without_stack_overflow ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.11s"
+  }
+}

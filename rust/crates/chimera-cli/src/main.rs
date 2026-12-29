@@ -41,6 +41,45 @@ enum LiftMode {
     Superset,
 }
 
+fn fnv1a_64_update(mut h: u64, data: &[u8]) -> u64 {
+    for &b in data {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn compute_obj_cache_key(
+    raw: &[u8],
+    target: &str,
+    do_opt: bool,
+    region_budget: usize,
+    lift_mode: &str,
+    recover_seeds: bool,
+    dynamic_elf: bool,
+    allow_traps: bool,
+) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    let meta = format!(
+        "canopus-v3-cache-v1|ver={}|target={}|opt={}|rb={}|lm={}|rs={}|dyn={}|traps={}|len={}",
+        env!("CARGO_PKG_VERSION"),
+        target,
+        do_opt,
+        region_budget,
+        lift_mode,
+        recover_seeds,
+        dynamic_elf,
+        allow_traps,
+        raw.len()
+    );
+    h1 = fnv1a_64_update(h1, meta.as_bytes());
+    h1 = fnv1a_64_update(h1, raw);
+    h2 = fnv1a_64_update(h2, raw);
+    h2 = fnv1a_64_update(h2, meta.as_bytes());
+    format!("{h1:016x}{h2:016x}")
+}
+
 fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
     let input = PathBuf::from(args.next().ok_or(
@@ -53,6 +92,8 @@ fn run() -> Result<(), String> {
     let mut do_opt = false;
     let mut emit_ir: Option<PathBuf> = None;
     let mut emit_obj: Option<PathBuf> = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut cache_hit = false;
     let mut emit_asm: Option<PathBuf> = None;
     let mut allow_traps = false;
     let mut json_out = false;
@@ -156,6 +197,11 @@ fn run() -> Result<(), String> {
             "--shared" => link_opts.shared_lib = true,
             "--emit-ir" => {
                 emit_ir = Some(PathBuf::from(args.next().ok_or("missing --emit-ir value")?))
+            }
+            "--cache-dir" => {
+                cache_dir = Some(PathBuf::from(
+                    args.next().ok_or("missing --cache-dir value")?,
+                ));
             }
             "--emit-obj" => {
                 emit_obj = Some(PathBuf::from(
@@ -368,7 +414,55 @@ fn run() -> Result<(), String> {
                 opt_level: if do_opt { "speed" } else { "none" },
                 region_budget,
             };
-            let artifact = compile_aarch64_object(&program, &cl_cfg)?;
+            let lift_mode_str = match lift_mode {
+                LiftMode::Recursive => "recursive",
+                LiftMode::Superset => "superset",
+            };
+            let cache_key = compute_obj_cache_key(
+                &raw,
+                &target,
+                do_opt,
+                region_budget,
+                lift_mode_str,
+                recover_seeds,
+                dynamic_elf,
+                allow_traps,
+            );
+            let cached_obj_path = cache_dir.as_ref().map(|d| d.join(format!("{cache_key}.o")));
+            let cached_rt_path = cache_dir
+                .as_ref()
+                .map(|d| d.join(format!("{cache_key}.rt.c")));
+            let artifact = if let (Some(cp), Some(rp)) = (&cached_obj_path, &cached_rt_path) {
+                if cp.exists() && rp.exists() {
+                    cache_hit = true;
+                    chimera_codegen::CraneliftArtifact {
+                        object_bytes: fs::read(cp)
+                            .map_err(|e| format!("cache read {}: {e}", cp.display()))?,
+                        runtime_c: fs::read_to_string(rp)
+                            .map_err(|e| format!("cache read {}: {e}", rp.display()))?,
+                        target_triple: target.clone(),
+                        block_count: program.blocks.len(),
+                        region_count: 1,
+                        region_hashes: Vec::new(),
+                    }
+                } else {
+                    let art = compile_aarch64_object(&program, &cl_cfg)?;
+                    if let Some(parent) = cp.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let tmp_o = cp.with_extension("o.tmp");
+                    let tmp_r = rp.with_extension("c.tmp");
+                    if fs::write(&tmp_o, &art.object_bytes).is_ok()
+                        && fs::write(&tmp_r, &art.runtime_c).is_ok()
+                    {
+                        let _ = fs::rename(&tmp_o, cp);
+                        let _ = fs::rename(&tmp_r, rp);
+                    }
+                    art
+                }
+            } else {
+                compile_aarch64_object(&program, &cl_cfg)?
+            };
             region_count = artifact.region_count;
             if let Some(obj_path) = &emit_obj {
                 fs::write(obj_path, &artifact.object_bytes).map_err(|e| e.to_string())?;
@@ -478,6 +572,7 @@ fn run() -> Result<(), String> {
                 "target": target,
                 "blocks": program.blocks.len(),
                 "regions": region_count,
+            "cache_hit": cache_hit,
                 "dispatch_entries": dispatch_entries,
                 "recovered_seeds": recovered_seed_count,
                 "pic_jump_tables": pic_jump_tables,

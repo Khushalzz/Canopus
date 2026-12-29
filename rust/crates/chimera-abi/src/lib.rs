@@ -4,12 +4,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod com_vtable;
 pub mod concurrency;
 pub mod media;
 pub mod thunk;
 pub mod win32_meta;
 pub mod win_env;
 
+pub use com_vtable::{
+    build_abi_bridge_plan, lookup_com_method, lookup_com_slot, AbiArgBridge, AbiArgLocation,
+    ComMethodDesc, COM_VTABLES,
+};
 pub use concurrency::{barrier_for_x86_op, Arm64Barrier, SehEntry, SehTable, X86MemOp};
 pub use media::{
     AudioFormat, AudioSink, InputEvent, MediaError, NullSurfaceBridge, ShaderSourceKind,

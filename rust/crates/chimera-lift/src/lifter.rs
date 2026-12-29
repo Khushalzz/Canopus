@@ -957,7 +957,10 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                     }
                 }
                 Op::Syscall => {
-                    if cfg.linux_runtime && !cfg.dynamic_calls && image.is_executable(next_pc) {
+                    if cfg.linux_runtime && image.is_executable(next_pc) {
+                        // Linux `syscall` always returns to the following instruction. This holds in
+                        // dynamic-call mode too (only the call/ret CFG edges become dynamic); the
+                        // runtime translates the guest syscall identity separately from the host's.
                         let nr = bb.read_reg(Reg64::Rax, 64);
                         let a0 = bb.read_reg(Reg64::Rdi, 64);
                         let a1 = bb.read_reg(Reg64::Rsi, 64);

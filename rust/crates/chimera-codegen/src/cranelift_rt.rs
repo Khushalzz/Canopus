@@ -2018,7 +2018,10 @@ int canopus_guest_run(int argc, char **argv, void *bridge_ctx) {
         }
     }
 
-    if let (Some(_stack), Some(&rsp_idx)) = (&program.stack, reg_map.get("rsp")) {
+    if let (Some(_stack), Some(&rsp_idx)) = (
+        &program.stack,
+        reg_map.get("rsp").or_else(|| reg_map.get("sp")),
+    ) {
         if let Some(pe) = &program.process_entry {
             let mut aux: Vec<(u64, u64)> = vec![(6, 4096), (9, program.entry.pc)];
             if let Some((addr, stride, count)) = pe.phdr {

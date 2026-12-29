@@ -35,6 +35,8 @@ pub enum NativeTarget {
     Aarch64Android,
     /// Static Linux RV64GC ELF (`riscv64gc-unknown-linux-gnu` / musl).
     Riscv64Linux,
+    /// Static Linux x86-64 ELF (`x86_64-unknown-linux-musl`), used for reverse translation.
+    X86_64Linux,
 }
 
 impl NativeTarget {
@@ -57,8 +59,14 @@ impl NativeTarget {
             | "riscv64-unknown-linux-musl"
             | "riscv64gc-unknown-linux-musl"
             | "riscv64gc-linux-musl" => Ok(Self::Riscv64Linux),
+            "x86_64-linux-gnu"
+            | "x86_64-unknown-linux-gnu"
+            | "x86_64-linux-musl"
+            | "x86_64-unknown-linux-musl"
+            | "amd64-linux-gnu"
+            | "amd64-linux-musl" => Ok(Self::X86_64Linux),
             other => Err(format!(
-                "unsupported native target {other} (supported: aarch64-linux-musl, aarch64-linux-android, riscv64-linux-gnu, riscv64-linux-musl)"
+                "unsupported native target {other} (supported: aarch64-linux-musl, aarch64-linux-android, riscv64-linux-gnu, riscv64-linux-musl, x86_64-linux-gnu, x86_64-linux-musl)"
             )),
         }
     }
@@ -69,6 +77,7 @@ impl NativeTarget {
             Self::Aarch64Linux => "aarch64-unknown-linux-musl",
             Self::Aarch64Android => "aarch64-linux-android",
             Self::Riscv64Linux => "riscv64gc-unknown-linux-musl",
+            Self::X86_64Linux => "x86_64-unknown-linux-musl",
         }
     }
 
@@ -77,6 +86,7 @@ impl NativeTarget {
         match self {
             Self::Aarch64Linux | Self::Aarch64Android => "aarch64-linux-musl",
             Self::Riscv64Linux => "riscv64-linux-musl",
+            Self::X86_64Linux => "x86_64-linux-musl",
         }
     }
 
@@ -85,6 +95,7 @@ impl NativeTarget {
         match self {
             Self::Aarch64Linux | Self::Aarch64Android => 183, // EM_AARCH64
             Self::Riscv64Linux => 243,                        // EM_RISCV
+            Self::X86_64Linux => 62,                          // EM_X86_64
         }
     }
 
@@ -101,6 +112,7 @@ impl NativeTarget {
         match self {
             Self::Aarch64Linux | Self::Aarch64Android => "aarch64",
             Self::Riscv64Linux => "riscv64",
+            Self::X86_64Linux => "x86_64",
         }
     }
 }
@@ -2724,8 +2736,45 @@ where
                 b.ins().call(fn_fault, &[c124, pcv, mptr]);
                 emit_ret_fault(b, 124);
             }
-            Terminator::LinkCall { .. } | Terminator::LinkRet { .. } => {
-                return Err("LinkCall/LinkRet not supported in x86-64 Cranelift backend".into());
+            Terminator::LinkCall {
+                target,
+                return_pc,
+                link_reg,
+            } => {
+                // AArch64-style link-register call: record the return PC in the guest link
+                // register (e.g. x30) with a fully defined mask, then jump to the statically
+                // resolved callee block. The return context lives in the target `Key`.
+                let idx = reg_map
+                    .get(link_reg)
+                    .ok_or_else(|| format!("undeclared link register {link_reg}"))?;
+                let off = VM_REGS_OFF + (*idx as i32) * 16;
+                let rpc = b.ins().iconst(types::I64, *return_pc as i64);
+                b.ins().store(MemFlags::trusted(), rpc, vm_ptr, off);
+                let all1 = b.ins().iconst(types::I64, -1i64);
+                b.ins().store(MemFlags::trusted(), all1, vm_ptr, off + 8);
+                jump_or_region_exit(b, target, "link call target")?;
+            }
+            Terminator::LinkRet {
+                target,
+                expected,
+                link_reg,
+            } => {
+                // Verify the guest link register still holds the statically approved return PC
+                // before following the resolved continuation (fail closed on mismatch).
+                let idx = reg_map
+                    .get(link_reg)
+                    .ok_or_else(|| format!("undeclared link register {link_reg}"))?;
+                let off = VM_REGS_OFF + (*idx as i32) * 16;
+                let lv = b.ins().load(types::I64, MemFlags::trusted(), vm_ptr, off);
+                let ok = b.ins().icmp_imm(IntCC::Equal, lv, *expected as i64);
+                let ok_blk = b.create_block();
+                let bad_blk = b.create_block();
+                b.ins().brif(ok, ok_blk, &[], bad_blk, &[]);
+                b.switch_to_block(bad_blk);
+                emit_fault(b, 125, pc);
+                emit_ret_fault(b, 125);
+                b.switch_to_block(ok_blk);
+                jump_or_region_exit(b, target, "link ret target")?;
             }
         }
     }
@@ -2908,6 +2957,8 @@ pub fn link_native_binary_with_opts(
         NativeTarget::Aarch64Android
     } else if artifact.target_triple.contains("riscv64") {
         NativeTarget::Riscv64Linux
+    } else if artifact.target_triple.contains("x86_64") {
+        NativeTarget::X86_64Linux
     } else {
         NativeTarget::Aarch64Linux
     };

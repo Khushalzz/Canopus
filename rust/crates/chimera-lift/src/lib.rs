@@ -1,13 +1,16 @@
 #![forbid(unsafe_code)]
 //! Pure-Rust x86-64 ELF64 / Windows PE32+ loader and SSA lifter into `chimera-ir`.
 
+pub mod aarch64;
 pub mod dyn_elf;
+pub mod guest_common;
 pub mod iced_lower;
 pub mod lifter;
 pub mod loader;
 pub mod pcode_rules;
 pub mod pe_loader;
 pub mod recovery;
+pub mod riscv64;
 pub mod x86_decode;
 
 pub use dyn_elf::{

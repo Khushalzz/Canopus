@@ -1907,6 +1907,66 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
                 default: _exit((int)(a1 & 0xffULL)); /* legacy micro-test exit(rdi) fallback */
             }
         }
+        case 22: { /* linux_raw_generic(nr=a0, a0=a1..a4=a5): asm-generic Linux syscall bridge
+                      shared by AArch64 and RV64 guests. Guest syscall identities are
+                      translated here and never leak to the host kernel. */
+            switch (a0) {
+                case 63: return chimera_rt_syscall(vm, 2, a1, a2, a3, 0, 0, 0, pc); /* read */
+                case 64: return chimera_rt_syscall(vm, 1, a1, a2, a3, 0, 0, 0, pc); /* write */
+                case 65: return chimera_rt_syscall(vm, 8, a1, a2, a3, 0, 0, 0, pc); /* readv */
+                case 66: return chimera_rt_syscall(vm, 7, a1, a2, a3, 0, 0, 0, pc); /* writev */
+                case 56: return chimera_rt_syscall(vm, 16, a1, a2, a3, a4, 0, 0, pc); /* openat */
+                case 57: return chimera_rt_syscall(vm, 17, a1, 0, 0, 0, 0, 0, pc); /* close */
+                case 62: return chimera_rt_syscall(vm, 10, a1, a2, a3, 0, 0, 0, pc); /* lseek */
+                case 29: return chimera_rt_syscall(vm, 9, a1, a2, a3, 0, 0, 0, pc); /* ioctl */
+                case 80: { /* fstat(fd, statbuf): asm-generic 64-bit struct stat (128 bytes) */
+                    int hfd = chimera_host_fd(vm, a1);
+                    if (hfd < 0) return -9;
+                    struct stat st;
+                    if (fstat(hfd, &st) < 0) return -(int64_t)errno;
+                    uint8_t *out = chimera_map_checked(vm, a2, 128, 1, pc);
+                    memset(out, 0, 128);
+                    uint64_t dev = (uint64_t)st.st_dev, ino = (uint64_t)st.st_ino;
+                    uint64_t rdev = (uint64_t)st.st_rdev;
+                    uint32_t mode = (uint32_t)st.st_mode, nlink = (uint32_t)st.st_nlink;
+                    uint32_t uid = (uint32_t)st.st_uid, gid = (uint32_t)st.st_gid;
+                    int64_t size = (int64_t)st.st_size, blocks = (int64_t)st.st_blocks;
+                    int32_t blksize = (int32_t)st.st_blksize;
+                    int64_t at = (int64_t)st.st_atim.tv_sec, mt = (int64_t)st.st_mtim.tv_sec, ct = (int64_t)st.st_ctim.tv_sec;
+                    uint64_t atn = (uint64_t)st.st_atim.tv_nsec, mtn = (uint64_t)st.st_mtim.tv_nsec, ctn = (uint64_t)st.st_ctim.tv_nsec;
+                    memcpy(out + 0, &dev, 8);
+                    memcpy(out + 8, &ino, 8);
+                    memcpy(out + 16, &mode, 4);
+                    memcpy(out + 20, &nlink, 4);
+                    memcpy(out + 24, &uid, 4);
+                    memcpy(out + 28, &gid, 4);
+                    memcpy(out + 32, &rdev, 8);
+                    memcpy(out + 48, &size, 8);
+                    memcpy(out + 56, &blksize, 4);
+                    memcpy(out + 64, &blocks, 8);
+                    memcpy(out + 72, &at, 8);
+                    memcpy(out + 80, &atn, 8);
+                    memcpy(out + 88, &mt, 8);
+                    memcpy(out + 96, &mtn, 8);
+                    memcpy(out + 104, &ct, 8);
+                    memcpy(out + 112, &ctn, 8);
+                    return 0;
+                }
+                case 222: return chimera_rt_syscall(vm, 3, a1, a2, a3, a4, a5, 0, pc); /* mmap */
+                case 215: case 226: return 0; /* munmap / mprotect */
+                case 214: return chimera_rt_syscall(vm, 19, a1, 0, 0, 0, 0, 0, pc); /* brk */
+                case 96: return 1; /* set_tid_address */
+                case 172: return 1; /* getpid */
+                case 178: return 1; /* gettid */
+                case 93: case 94: _exit((int)(a1 & 0xffULL)); /* exit / exit_group */
+                case 113: return chimera_rt_syscall(vm, 20, a1, a2, 0, 0, 0, 0, pc); /* clock_gettime */
+                case 122: return chimera_rt_syscall(vm, 12, a1, a2, a3, 0, 0, 0, pc); /* sched_getaffinity */
+                case 98: return 0; /* futex (single-threaded) */
+                case 134: case 135: return 0; /* rt_sigaction / rt_sigprocmask */
+                case 99: return 0; /* set_robust_list */
+                default: return -38; /* ENOSYS: fail closed, never exit silently */
+            }
+        }
         default:
             chimera_rt_fault(124, pc, "service");
             return -38;

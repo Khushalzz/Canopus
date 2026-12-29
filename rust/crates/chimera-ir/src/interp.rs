@@ -365,6 +365,54 @@ pub fn evaluate(program: &Program, options: &EvalOptions) -> Result<EvalResult, 
                                 _ => return Ok((a0 & 0xff) as u8),
                             }
                         }
+                        "linux_raw_generic" => {
+                            // asm-generic Linux syscall bridge (AArch64 / RV64 guests).
+                            let nr = vals.first().copied().unwrap_or(0);
+                            let a0 = vals.get(1).copied().unwrap_or(0);
+                            let a1 = vals.get(2).copied().unwrap_or(0);
+                            let a2 = vals.get(3).copied().unwrap_or(0);
+                            match nr {
+                                64 => {
+                                    // write(fd, buf, count)
+                                    if a0 != 1 && a0 != 2 {
+                                        (-9i64) as u64
+                                    } else {
+                                        let remaining = options
+                                            .output_limit
+                                            .saturating_sub(out.len() + err.len())
+                                            as u64;
+                                        if a2 > remaining {
+                                            return Err(Fault::OutputBudget);
+                                        }
+                                        let data = state.memory.read(a1, a2, key.pc)?;
+                                        if a0 == 1 {
+                                            out.extend_from_slice(&data);
+                                        } else {
+                                            err.extend_from_slice(&data);
+                                        }
+                                        a2
+                                    }
+                                }
+                                63 => {
+                                    // read(fd, buf, count)
+                                    if a0 != 0 {
+                                        (-9i64) as u64
+                                    } else {
+                                        let remaining =
+                                            (stdin_buf.len() - stdin_cursor).min(a2 as usize);
+                                        let chunk = stdin_buf
+                                            [stdin_cursor..stdin_cursor + remaining]
+                                            .to_vec();
+                                        state.memory.write(a1, &chunk, key.pc)?;
+                                        stdin_cursor += remaining;
+                                        remaining as u64
+                                    }
+                                }
+                                93 | 94 => return Ok((a0 & 0xff) as u8),
+                                96 | 172 | 178 => 1,
+                                _ => (-38i64) as u64,
+                            }
+                        }
                         other => {
                             return Err(Fault::Unsupported(format!(
                                 "linux runtime syscall service {other:?}"
@@ -552,7 +600,7 @@ pub fn alu_flags(
         }
         "add" | "sub" | "and" | "or" | "xor" => {
             let r = match op {
-                "add" => (a + b) & m,
+                "add" => a.wrapping_add(b) & m,
                 "sub" => a.wrapping_sub(b) & m,
                 "and" => a & b,
                 "or" => a | b,

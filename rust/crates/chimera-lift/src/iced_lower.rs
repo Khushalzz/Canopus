@@ -385,7 +385,7 @@ impl<'a> LowerCtx<'a> {
             Self::atom(o)
         };
         let b_xor = |ctx: &mut Self, a: Atom, b: Atom| -> Atom {
-            let nb = not(ctx, b.clone());
+            let nb = not(ctx, b);
             let o = ctx.fresh(Ty::Bool);
             ctx.effects.push(Effect::Select {
                 out: o,
@@ -873,9 +873,9 @@ pub fn try_lower_iced(
                     Some(packed),
                 );
                 let pa = LowerCtx::atom(packed);
-                let zf_b = ctx.emit_alu("and", 64, pa.clone(), Atom::int(1, 64));
+                let zf_b = ctx.emit_alu("and", 64, pa, Atom::int(1, 64));
                 let zf = ctx.emit_eq(64, zf_b, Atom::int(1, 64));
-                let pf_b = ctx.emit_alu("and", 64, pa.clone(), Atom::int(2, 64));
+                let pf_b = ctx.emit_alu("and", 64, pa, Atom::int(2, 64));
                 let pf = ctx.emit_eq(64, pf_b, Atom::int(2, 64));
                 let cf_b = ctx.emit_alu("and", 64, pa, Atom::int(4, 64));
                 let cf = ctx.emit_eq(64, cf_b, Atom::int(4, 64));
@@ -932,11 +932,11 @@ pub fn try_lower_iced(
         }
         Mnemonic::Leave => {
             if let Some(rbp) = ctx.read_gpr(Register::RBP) {
-                if ctx.write_gpr(Register::RSP, rbp.clone()).is_some() {
+                if ctx.write_gpr(Register::RSP, rbp).is_some() {
                     let saved_rbp = ctx.fresh(Ty::Bits(64));
                     ctx.effects.push(Effect::Load {
                         out: saved_rbp,
-                        addr: rbp.clone(),
+                        addr: rbp,
                     });
                     let new_rsp = ctx.emit_alu("add", 64, rbp, Atom::int(8, 64));
                     if ctx.write_gpr(Register::RSP, new_rsp).is_some()
@@ -1151,7 +1151,7 @@ pub fn try_lower_iced(
                     ctx.effects.push(Effect::BitOp {
                         out,
                         bit_op: op.into(),
-                        src: src.clone(),
+                        src,
                     });
                     if ctx.write_scalar_op(&insn, 0, LowerCtx::atom(out)).is_some() {
                         // ZF set if src==0 (popcnt) or result==0 (tzcnt/lzcnt)
@@ -1233,15 +1233,15 @@ pub fn try_lower_iced(
                 if let Some(src) = ctx.read_scalar_op(&insn, 1, w) {
                     let res = match mnem {
                         Mnemonic::Blsi => {
-                            let neg = ctx.emit_alu("sub", w, Atom::int(0, w), src.clone());
+                            let neg = ctx.emit_alu("sub", w, Atom::int(0, w), src);
                             ctx.emit_alu_zf_sf_pf("and", w, src, neg)
                         }
                         Mnemonic::Blsmsk => {
-                            let m1 = ctx.emit_alu("sub", w, src.clone(), Atom::int(1, w));
+                            let m1 = ctx.emit_alu("sub", w, src, Atom::int(1, w));
                             ctx.emit_alu_zf_sf_pf("xor", w, src, m1)
                         }
                         _ => {
-                            let m1 = ctx.emit_alu("sub", w, src.clone(), Atom::int(1, w));
+                            let m1 = ctx.emit_alu("sub", w, src, Atom::int(1, w));
                             ctx.emit_alu_zf_sf_pf("and", w, src, m1)
                         }
                     };
@@ -1276,7 +1276,7 @@ pub fn try_lower_iced(
                     let res = if imm == 0 {
                         src
                     } else {
-                        let r = ctx.emit_alu("lshr", w, src.clone(), Atom::int(imm, w));
+                        let r = ctx.emit_alu("lshr", w, src, Atom::int(imm, w));
                         let l = ctx.emit_alu("shl", w, src, Atom::int(u64::from(w) - imm, w));
                         ctx.emit_alu("or", w, r, l)
                     };
@@ -1297,17 +1297,17 @@ pub fn try_lower_iced(
                     };
                     if let Some(cnt_r) = cnt_raw {
                         let cnt = ctx.emit_alu("and", w, cnt_r, Atom::int(mask, w));
-                        let inv = ctx.emit_alu("sub", w, Atom::int(u64::from(w), w), cnt.clone());
+                        let inv = ctx.emit_alu("sub", w, Atom::int(u64::from(w), w), cnt);
                         let inv_m = ctx.emit_alu("and", w, inv, Atom::int(mask, w));
                         let res = if mnem == Mnemonic::Rol {
-                            let l = ctx.emit_alu("shl", w, src.clone(), cnt.clone());
-                            let r = ctx.emit_alu("lshr", w, src.clone(), inv_m);
+                            let l = ctx.emit_alu("shl", w, src, cnt);
+                            let r = ctx.emit_alu("lshr", w, src, inv_m);
                             let rot = ctx.emit_alu("or", w, l, r);
                             let is_zero = ctx.emit_eq(w, cnt, Atom::int(0, w));
                             ctx.emit_select(w, is_zero, src, rot)
                         } else {
-                            let r = ctx.emit_alu("lshr", w, src.clone(), cnt.clone());
-                            let l = ctx.emit_alu("shl", w, src.clone(), inv_m);
+                            let r = ctx.emit_alu("lshr", w, src, cnt);
+                            let l = ctx.emit_alu("shl", w, src, inv_m);
                             let rot = ctx.emit_alu("or", w, r, l);
                             let is_zero = ctx.emit_eq(w, cnt, Atom::int(0, w));
                             ctx.emit_select(w, is_zero, src, rot)
@@ -1325,8 +1325,8 @@ pub fn try_lower_iced(
                     ctx.read_scalar_op(&insn, 0, w),
                     ctx.read_scalar_op(&insn, 1, w),
                 ) {
-                    let is_zero = ctx.emit_eq(w, src.clone(), Atom::int(0, w));
-                    ctx.write_flag("ZF", Some(is_zero.clone()));
+                    let is_zero = ctx.emit_eq(w, src, Atom::int(0, w));
+                    ctx.write_flag("ZF", Some(is_zero));
                     let out = ctx.fresh(Ty::Bits(w));
                     ctx.effects.push(Effect::BitOp {
                         out,
@@ -1364,7 +1364,7 @@ pub fn try_lower_iced(
                     };
                     if let Some(br) = bit_raw {
                         let bit_idx = ctx.emit_alu("and", w, br, Atom::int(u64::from(w - 1), w));
-                        let shifted = ctx.emit_alu("lshr", w, src.clone(), bit_idx.clone());
+                        let shifted = ctx.emit_alu("lshr", w, src, bit_idx);
                         let bit_val = ctx.emit_alu("and", w, shifted, Atom::int(1, w));
                         let is_one = ctx.emit_eq(w, bit_val, Atom::int(1, w));
                         ctx.write_flag("CF", Some(is_one));
@@ -1428,8 +1428,8 @@ pub fn try_lower_iced(
                     let hi = ctx.fresh(Ty::Bits(w));
                     ctx.effects.push(Effect::MulHigh {
                         out: hi,
-                        lhs: rdx.clone(),
-                        rhs: src.clone(),
+                        lhs: rdx,
+                        rhs: src,
                         signed: false,
                     });
                     let lo = ctx.emit_alu("mul", w, rdx, src);
@@ -1550,8 +1550,8 @@ pub fn try_lower_iced(
                 out_hi,
                 exchanged: exch,
                 addr,
-                exp_lo: exp_lo.clone(),
-                exp_hi: exp_hi.clone(),
+                exp_lo,
+                exp_hi,
                 des_lo,
                 des_hi,
             });
@@ -1588,7 +1588,7 @@ pub fn try_lower_iced(
                         out,
                         exchanged: exch,
                         addr,
-                        expected: expected.clone(),
+                        expected,
                         desired,
                     });
                     let new_acc = ctx.fresh(Ty::Bits(w));
@@ -1637,7 +1637,7 @@ pub fn try_lower_iced(
                     out: old,
                     rmw_op: rmw_op.into(),
                     addr,
-                    src: src.clone(),
+                    src,
                 });
                 // Compute architectural flags from (old op src)
                 let res = ctx.fresh(Ty::Bits(w));
@@ -2901,7 +2901,7 @@ pub fn try_lower_iced(
                 if let Some(rhs) = ctx.read_scalar_op(&insn, 0, w) {
                     let signed = mnem == Mnemonic::Imul;
                     let lhs = ctx.read_gpr_by_name("rax", w);
-                    let lo = ctx.emit_alu("mul", w, lhs.clone(), rhs.clone());
+                    let lo = ctx.emit_alu("mul", w, lhs, rhs);
                     let hi = ctx.fresh(Ty::Bits(w));
                     ctx.effects.push(Effect::MulHigh {
                         out: hi,
@@ -2944,9 +2944,9 @@ pub fn try_lower_iced(
                         let r = ctx.fresh(Ty::Bits(w));
                         ctx.effects.push(Effect::Div {
                             out: q,
-                            lhs: lhs.clone(),
-                            high: high.clone(),
-                            rhs: rhs.clone(),
+                            lhs,
+                            high,
+                            rhs,
                             signed,
                             remainder: false,
                         });
@@ -3033,7 +3033,7 @@ pub fn try_lower_iced(
                         LowerCtx::atom(z)
                     };
                     let res = ctx.emit_alu(op, w, l, r);
-                    if ctx.write_scalar_op(&insn, 0, res.clone()).is_some() {
+                    if ctx.write_scalar_op(&insn, 0, res).is_some() {
                         let dummy = ctx.fresh(Ty::Bits(w));
                         let zf = ctx.fresh(Ty::Bool);
                         let sf = ctx.fresh(Ty::Bool);

@@ -1745,10 +1745,7 @@ mod tests {
                 out: src,
                 data: vec![255; 16],
             },
-            Effect::VStoreD {
-                addr: addr.clone(),
-                src,
-            },
+            Effect::VStoreD { addr, src },
             Effect::VStoreQ { addr, src },
         ];
         let asm = emit_aarch64(&p, false).unwrap();

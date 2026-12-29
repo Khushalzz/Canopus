@@ -77,7 +77,7 @@ pub enum ConstValue {
 }
 
 /// SSA operand: a typed constant or a block-local SSA value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "k", rename_all = "snake_case")]
 pub enum Atom {
     /// Block-local SSA value reference.

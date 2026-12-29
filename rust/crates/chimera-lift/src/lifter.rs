@@ -71,7 +71,7 @@ pub struct LiftResult {
 pub enum LiftError {
     #[error("unmapped or empty code at 0x{0:x}")]
     UnmappedCode(u64),
-    #[error("unsupported x86-64 opcode at 0x{pc:x}: {bytes:02x?}")]
+    #[error("unsupported guest opcode at 0x{pc:x}: {bytes:02x?}")]
     UnsupportedOpcode { pc: u64, bytes: Vec<u8> },
     #[error("block discovery exceeded max_blocks limit ({0})")]
     BlockLimitExceeded(usize),
@@ -371,7 +371,7 @@ impl BlockBuilder {
     }
 
     fn bool_xor(&mut self, a: Atom, b: Atom) -> Atom {
-        let not_b = self.bool_not(b.clone());
+        let not_b = self.bool_not(b);
         let out = self.fresh(Ty::Bool);
         self.effects.push(Effect::Select {
             out,
@@ -451,7 +451,18 @@ impl BlockBuilder {
 }
 
 /// Lift a loaded x86-64 ELF64 or PE32+ image into a verified `chimera_ir::Program`.
+/// Lift a loaded guest image into shared IR, dispatching on the guest ISA.
 pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, LiftError> {
+    match image.format {
+        crate::loader::BinaryFormat::Elf64X86_64 | crate::loader::BinaryFormat::Pe32PlusX86_64 => {
+            lift_x86_64(image, cfg)
+        }
+        crate::loader::BinaryFormat::Elf64Aarch64 => crate::aarch64::lift_aarch64(image, cfg),
+        crate::loader::BinaryFormat::Elf64Riscv64 => crate::riscv64::lift_riscv64(image, cfg),
+    }
+}
+
+fn lift_x86_64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, LiftError> {
     let plt_stubs = crate::dyn_elf::resolve_plt_stub_map(image);
     let entry_key = Key {
         pc: image.entry_pc,
@@ -1069,7 +1080,7 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                         let lrdi = lbb.read_reg(Reg64::Rdi, 64);
                         let lval = lbb.read_reg(Reg64::Rax, (stride * 8) as u8);
                         lbb.effects.push(Effect::Store {
-                            addr: lrdi.clone(),
+                            addr: lrdi,
                             src: lval,
                         });
                         let nrdi = lbb.fresh(Ty::Bits(64));

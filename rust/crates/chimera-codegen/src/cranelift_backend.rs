@@ -355,6 +355,7 @@ fn syscall_id(service: &str) -> Option<u64> {
         "brk" => Some(19),
         "clock_gettime" => Some(20),
         "linux_raw" => Some(21),
+        "linux_raw_generic" => Some(22),
         _ => None,
     }
 }

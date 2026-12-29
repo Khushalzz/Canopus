@@ -15,6 +15,8 @@ pub const WIN32_STUB_STRIDE: u64 = 0x10;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryFormat {
     Elf64X86_64,
+    Elf64Aarch64,
+    Elf64Riscv64,
     Pe32PlusX86_64,
 }
 
@@ -76,8 +78,18 @@ pub fn load_binary(bytes: &[u8]) -> Result<LoadedImage, LoadError> {
     if bytes.starts_with(b"\x7fELF") {
         let elf = Elf::parse(bytes).map_err(|e| LoadError::Parse(e.to_string()))?;
         {
-            if !elf.is_64 || elf.header.e_machine != goblin::elf::header::EM_X86_64 {
-                return Err(LoadError::Unsupported("expected ELF64 x86-64".into()));
+            let format = match elf.header.e_machine {
+                goblin::elf::header::EM_X86_64 => BinaryFormat::Elf64X86_64,
+                183 => BinaryFormat::Elf64Aarch64,
+                243 => BinaryFormat::Elf64Riscv64,
+                other => {
+                    return Err(LoadError::Unsupported(format!(
+                        "unsupported ELF64 machine {other}"
+                    )))
+                }
+            };
+            if !elf.is_64 {
+                return Err(LoadError::Unsupported("expected ELF64".into()));
             }
             let mut segments = Vec::new();
             for ph in &elf.program_headers {
@@ -99,7 +111,7 @@ pub fn load_binary(bytes: &[u8]) -> Result<LoadedImage, LoadError> {
                 });
             }
             Ok(LoadedImage {
-                format: BinaryFormat::Elf64X86_64,
+                format,
                 entry_pc: elf.entry,
                 image_base: segments.first().map(|s| s.vaddr).unwrap_or(0),
                 segments,

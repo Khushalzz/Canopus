@@ -828,6 +828,28 @@ static int dispatch_libc_or_libm(
         sysv_set_ret_u64(vm, a0);
         return 1;
     }
+    if (strcmp(sym, "memcmp") == 0 || strcmp(sym, "bcmp") == 0) {
+        int res = 0;
+        if (a2 > 0) {
+            const uint8_t *lhs = chimera_rt_host_ptr(vm, a0, a2, 0, pc);
+            const uint8_t *rhs = chimera_rt_host_ptr(vm, a1, a2, 0, pc);
+            res = memcmp(lhs, rhs, (size_t)a2);
+        }
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)res);
+        return 1;
+    }
+    if (strcmp(sym, "memchr") == 0) {
+        uint64_t found = 0;
+        if (a2 > 0) {
+            const uint8_t *buf = chimera_rt_host_ptr(vm, a0, a2, 0, pc);
+            const void *hit = memchr(buf, (int)(unsigned char)a1, (size_t)a2);
+            if (hit != NULL) {
+                found = a0 + (uint64_t)((const uint8_t *)hit - buf);
+            }
+        }
+        sysv_set_ret_u64(vm, found);
+        return 1;
+    }
 
     /* Formatted output & stdio */
     if (strcmp(sym, "__snprintf_chk") == 0) {

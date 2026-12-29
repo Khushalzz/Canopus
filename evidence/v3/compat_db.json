@@ -4,14 +4,15 @@
     "opcode:psrl": {
       "root_cause_key": "opcode:psrl",
       "category": "LIFT_UNSUPPORTED_OPCODE",
-      "status": "OPEN",
+      "status": "RESOLVED",
       "first_seen_phase": "baseline_before_fix",
       "affected_binaries": [
         "sha256_bench"
       ],
       "sample_disasm": "4010c2:\t66 0f 71 d2 08       \tpsrlw  $0x8,%xmm2",
       "sample_raw_bytes": "66",
-      "hint": "Generalize in rust/crates/chimera-lift/src/iced_lower.rs for Mnemonic::Psrl"
+      "hint": "Generalize in rust/crates/chimera-lift/src/iced_lower.rs for Mnemonic::Psrl",
+      "resolved_in_phase": "after_p1_p3_fixes"
     },
     "opcode:rol": {
       "root_cause_key": "opcode:rol",
@@ -42,14 +43,15 @@
     "opcode:packusw": {
       "root_cause_key": "opcode:packusw",
       "category": "LIFT_UNSUPPORTED_OPCODE",
-      "status": "OPEN",
+      "status": "RESOLVED",
       "first_seen_phase": "after_generalized_fix",
       "affected_binaries": [
         "sha256_bench"
       ],
       "sample_disasm": "4010c7:\t66 0f 67 d9          \tpackuswb %xmm1,%xmm3",
       "sample_raw_bytes": "66",
-      "hint": "Generalize in rust/crates/chimera-lift/src/iced_lower.rs for Mnemonic::Packusw"
+      "hint": "Generalize in rust/crates/chimera-lift/src/iced_lower.rs for Mnemonic::Packusw",
+      "resolved_in_phase": "after_p1_p3_fixes"
     },
     "compile_error": {
       "root_cause_key": "compile_error",
@@ -187,6 +189,88 @@
           "native_rc": 0,
           "aarch64_rc": 0,
           "stdout_sha256": "d98169fcf59585bc"
+        }
+      ]
+    },
+    {
+      "phase": "after_p1_p3_fixes",
+      "timestamp_utc": "2026-12-29T07:07:12.600162+00:00",
+      "total": 4,
+      "passed": 4,
+      "failed": 0,
+      "results": [
+        {
+          "binary": "sha256_bench.x86_64",
+          "sha256": "ee5f84825d57c4b1",
+          "status": "PASS",
+          "native_rc": 0,
+          "aarch64_rc": 0,
+          "stdout_sha256": "620a3df236da0af6"
+        },
+        {
+          "binary": "matmul_f64.x86_64",
+          "sha256": "89a2fbaf8c4a1019",
+          "status": "PASS",
+          "native_rc": 0,
+          "aarch64_rc": 0,
+          "stdout_sha256": "f7a349b58a566ab6"
+        },
+        {
+          "binary": "brainfuck_vm.x86_64",
+          "sha256": "6715124553e342de",
+          "status": "PASS",
+          "native_rc": 0,
+          "aarch64_rc": 0,
+          "stdout_sha256": "03ba204e50d126e4"
+        },
+        {
+          "binary": "mt_workers.x86_64",
+          "sha256": "30fddc70e2ee583d",
+          "status": "PASS",
+          "native_rc": 0,
+          "aarch64_rc": 0,
+          "stdout_sha256": "594dc36eeeb1ae4d"
+        }
+      ]
+    },
+    {
+      "phase": "after_p1_p3_fixes",
+      "timestamp_utc": "2026-12-29T07:07:34.532652+00:00",
+      "total": 4,
+      "passed": 4,
+      "failed": 0,
+      "results": [
+        {
+          "binary": "sha256_bench",
+          "sha256": "db82dc2dbe0ccd38",
+          "status": "PASS",
+          "native_rc": 0,
+          "aarch64_rc": 0,
+          "stdout_sha256": "620a3df236da0af6"
+        },
+        {
+          "binary": "matmul_f64",
+          "sha256": "786f81c312698044",
+          "status": "PASS",
+          "native_rc": 0,
+          "aarch64_rc": 0,
+          "stdout_sha256": "35a69ec1d3934934"
+        },
+        {
+          "binary": "brainfuck_vm",
+          "sha256": "08e3a6b2987727e6",
+          "status": "PASS",
+          "native_rc": 0,
+          "aarch64_rc": 0,
+          "stdout_sha256": "03ba204e50d126e4"
+        },
+        {
+          "binary": "mt_workers",
+          "sha256": "c2ac2429b3fadbb0",
+          "status": "PASS",
+          "native_rc": 0,
+          "aarch64_rc": 0,
+          "stdout_sha256": "594dc36eeeb1ae4d"
         }
       ]
     }

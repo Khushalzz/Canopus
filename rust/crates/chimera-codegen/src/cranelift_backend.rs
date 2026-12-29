@@ -322,6 +322,8 @@ fn vreg_index(name: &str) -> Result<usize, String> {
     let rest = name
         .strip_prefix("xmm")
         .or_else(|| name.strip_prefix("ymm"))
+        .or_else(|| name.strip_prefix('v'))
+        .or_else(|| name.strip_prefix('f'))
         .ok_or_else(|| format!("unknown vector register {name}"))?;
     let idx: usize = rest
         .parse()
@@ -1696,6 +1698,10 @@ where
                         "and" => 3,
                         "or" => 4,
                         "xor" => 5,
+                        "smin" => 6,
+                        "smax" => 7,
+                        "umin" => 8,
+                        "umax" => 9,
                         _ => return Err(format!("unsupported atomic_rmw {rmw_op}")),
                     };
                     let a = resolve_atom(b, &temps, addr)?;

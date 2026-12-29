@@ -8,7 +8,10 @@
 use crate::guest_common::{arm_cond, Gb};
 use crate::lifter::{IndirectDispatchTable, LiftConfig, LiftError, LiftResult};
 use crate::loader::LoadedImage;
-use chimera_ir::{Atom, Block, Effect, Key, ProcessEntry, Program, RegDecl, Stack, Terminator};
+use chimera_ir::ir::VValue;
+use chimera_ir::{
+    Atom, Block, Effect, Key, ProcessEntry, Program, RegDecl, Stack, Terminator, Ty, VRegDecl,
+};
 use std::collections::{BTreeSet, VecDeque};
 
 const LINK_REG: &str = "x30";
@@ -64,7 +67,12 @@ fn write_x(gb: &mut Gb, r: u8, src: Atom, sp: bool) {
     } else {
         gb.resize(src, bits)
     };
-    gb.write_reg(&name, src, "replace");
+    let policy = if bits < 64 && r != 31 {
+        "zero_extend"
+    } else {
+        "replace"
+    };
+    gb.write_reg(&name, src, policy);
 }
 
 fn all_reg_decls() -> Vec<RegDecl> {
@@ -78,7 +86,59 @@ fn all_reg_decls() -> Vec<RegDecl> {
         name: "sp".into(),
         width: 64,
     });
+    regs.push(RegDecl {
+        name: "tpidr_el0".into(),
+        width: 64,
+    });
+    regs.push(RegDecl {
+        name: "lr_addr".into(),
+        width: 64,
+    });
+    regs.push(RegDecl {
+        name: "lr_size".into(),
+        width: 64,
+    });
+    regs.push(RegDecl {
+        name: "fpcr".into(),
+        width: 64,
+    });
+    regs.push(RegDecl {
+        name: "fpsr".into(),
+        width: 64,
+    });
     regs
+}
+
+fn all_vreg_decls() -> Vec<VRegDecl> {
+    (0..32)
+        .map(|i| VRegDecl {
+            name: format!("v{i}"),
+            width: 128,
+        })
+        .collect()
+}
+
+fn vname(r: u8) -> String {
+    format!("v{}", r & 31)
+}
+
+fn vfresh(_gb: &mut Gb, next_vtmp: &mut u16) -> VValue {
+    let id = *next_vtmp;
+    *next_vtmp = next_vtmp.wrapping_add(1);
+    VValue { id }
+}
+
+fn read_v(gb: &mut Gb, next_vtmp: &mut u16, r: u8) -> VValue {
+    let out = vfresh(gb, next_vtmp);
+    gb.effects.push(Effect::VReadReg { out, reg: vname(r) });
+    out
+}
+
+fn write_v(gb: &mut Gb, r: u8, src: VValue) {
+    gb.effects.push(Effect::VWriteReg {
+        reg: vname(r),
+        src: Some(src),
+    });
 }
 
 fn shift_value(gb: &mut Gb, val: Atom, kind: u32, amount: u32, bits: u8) -> Atom {
@@ -144,10 +204,10 @@ fn decode_bitmask(n: u32, imms: u32, immr: u32) -> Option<u64> {
 
 fn extend_reg(gb: &mut Gb, rm: u8, option: u32) -> Atom {
     let raw = match option & 7 {
-        0 => gb.read_reg(&xname(rm), 8),
-        1 => gb.read_reg(&xname(rm), 16),
-        2 => gb.read_reg(&xname(rm), 32),
-        _ => gb.read_reg(&xname(rm), 64),
+        0 => read_x(gb, rm, 8, false),
+        1 => read_x(gb, rm, 16, false),
+        2 => read_x(gb, rm, 32, false),
+        _ => read_x(gb, rm, 64, false),
     };
     let signed = option >= 4;
     let target = match option & 3 {
@@ -192,6 +252,7 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
             return Err(LiftError::BlockLimitExceeded(cfg.max_blocks));
         }
         let mut gb = Gb::new();
+        let mut next_vtmp: u16 = 0;
         let mut pc = key.pc;
         let terminator = loop {
             let next_pc = pc.wrapping_add(4);
@@ -201,8 +262,109 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                 .ok_or(LiftError::UnmappedCode(pc))?;
             let insn = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
 
-            // NOP
-            if insn == 0xd503_201f {
+            // HINT (NOP, YIELD, WFE, WFI, SEV, SEVL, BTI, PACIASP/AUTIASP/XPACLRI)
+            if insn & 0xffff_f01f == 0xd503_201f {
+                pc = next_pc;
+                continue;
+            }
+            // DMB / DSB / ISB memory barriers
+            if insn & 0xffff_f09f == 0xd503_309f {
+                gb.effects.push(Effect::Fence {
+                    ordering: "seq_cst".into(),
+                });
+                pc = next_pc;
+                continue;
+            }
+            // MRS Xt, sysreg (TPIDR_EL0, DCZID_EL0, CNTVCT_EL0, CNTFRQ_EL0, FPCR, FPSR)
+            if insn & 0xfff0_0000 == 0xd530_0000 {
+                let rt = (insn & 31) as u8;
+                let sysreg = (insn >> 5) & 0x7fff;
+                match sysreg {
+                    0x5e82 => {
+                        // TPIDR_EL0 (op0=3,op1=3,CRn=13,CRm=0,op2=2)
+                        let v = gb.read_reg("tpidr_el0", 64);
+                        write_x(&mut gb, rt, v, false);
+                        pc = next_pc;
+                        continue;
+                    }
+                    0x5807 => {
+                        // DCZID_EL0: BS=4 => 64-byte DC ZVA block
+                        write_x(&mut gb, rt, Atom::int(4, 64), false);
+                        pc = next_pc;
+                        continue;
+                    }
+                    0x5f00 => {
+                        // CNTFRQ_EL0: 100 MHz nominal
+                        write_x(&mut gb, rt, Atom::int(100_000_000, 64), false);
+                        pc = next_pc;
+                        continue;
+                    }
+                    0x5f02 => {
+                        // CNTVCT_EL0: monotonic virtual count (0 if deterministic)
+                        write_x(&mut gb, rt, Atom::int(0, 64), false);
+                        pc = next_pc;
+                        continue;
+                    }
+                    0x5a20 => {
+                        let v = gb.read_reg("fpcr", 64);
+                        write_x(&mut gb, rt, v, false);
+                        pc = next_pc;
+                        continue;
+                    }
+                    0x5a21 => {
+                        let v = gb.read_reg("fpsr", 64);
+                        write_x(&mut gb, rt, v, false);
+                        pc = next_pc;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            // MSR sysreg, Xt (TPIDR_EL0, FPCR, FPSR)
+            if insn & 0xfff0_0000 == 0xd510_0000 {
+                let rt = (insn & 31) as u8;
+                let sysreg = (insn >> 5) & 0x7fff;
+                match sysreg {
+                    0x5e82 => {
+                        let v = read_x(&mut gb, rt, 64, false);
+                        gb.write_reg("tpidr_el0", v, "replace");
+                        pc = next_pc;
+                        continue;
+                    }
+                    0x5a20 => {
+                        let v = read_x(&mut gb, rt, 64, false);
+                        gb.write_reg("fpcr", v, "replace");
+                        pc = next_pc;
+                        continue;
+                    }
+                    0x5a21 => {
+                        let v = read_x(&mut gb, rt, 64, false);
+                        gb.write_reg("fpsr", v, "replace");
+                        pc = next_pc;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            // DC ZVA, Xt (zero 64-byte aligned block)
+            if insn & 0xffff_ffe0 == 0xd50b_7420 {
+                let rt = (insn & 31) as u8;
+                let base = read_x(&mut gb, rt, 64, false);
+                let aligned = gb.alu("and", base, Atom::int(!63u64, 64), 64);
+                for off in (0..64i64).step_by(8) {
+                    let a = if off == 0 {
+                        aligned
+                    } else {
+                        gb.add_imm(aligned, off, 64)
+                    };
+                    gb.store(a, Atom::int(0, 64));
+                }
+                pc = next_pc;
+                continue;
+            }
+            // CLREX: clear local exclusive monitor
+            if insn & 0xffff_f0ff == 0xd503_305f {
+                gb.write_reg("lr_size", Atom::int(0, 64), "replace");
                 pc = next_pc;
                 continue;
             }
@@ -567,11 +729,8 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                 };
                 let r = gb.alu(op, lhs, Atom::int(imm, bits), bits);
                 if opc == 3 {
-                    let z = gb.is_zero(r);
-                    let s = gb
-                        .alu_flags("and", r, Atom::int(1u64 << (bits - 1), bits), bits)
-                        .zero;
-                    gb.write_logic_flags(z, s);
+                    let af = gb.alu_flags("and", r, r, bits);
+                    gb.write_logic_flags(af.zero, af.sign);
                     write_x(&mut gb, rd, r, false);
                 } else {
                     write_x(&mut gb, rd, r, true);
@@ -604,11 +763,8 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                 };
                 let r = gb.alu(op, lhs, rhs, bits);
                 if opc == 3 {
-                    let z = gb.is_zero(r);
-                    let s = gb
-                        .alu_flags("and", r, Atom::int(1u64 << (bits - 1), bits), bits)
-                        .zero;
-                    gb.write_logic_flags(z, s);
+                    let af = gb.alu_flags("and", r, r, bits);
+                    gb.write_logic_flags(af.zero, af.sign);
                     write_x(&mut gb, rd, r, false);
                 } else {
                     write_x(&mut gb, rd, r, false);
@@ -758,7 +914,10 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                 let rt = (insn & 31) as u8;
                 let base = read_x(&mut gb, rn, 64, true);
                 let idx_raw = match option {
-                    2 => read_x(&mut gb, rm, 32, false),
+                    2 => {
+                        let v = read_x(&mut gb, rm, 32, false);
+                        gb.resize(v, 64)
+                    }
                     3 => read_x(&mut gb, rm, 64, false),
                     6 => {
                         let v = read_x(&mut gb, rm, 32, false);
@@ -778,7 +937,7 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                     idx_raw
                 };
                 let addr = gb.alu("add", base, idx, 64);
-                lower_load_store(
+                if let Some(term) = lower_load_store(
                     &mut gb,
                     size,
                     opc,
@@ -788,7 +947,9 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                     raw,
                     cfg,
                     &mut unimplemented_pcs,
-                )?;
+                )? {
+                    break term;
+                }
                 pc = next_pc;
                 continue;
             }
@@ -991,7 +1152,7 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                 let disp = (imm12 << size) as i64;
                 let base = read_x(&mut gb, rn, 64, true);
                 let addr = gb.add_imm(base, disp, 64);
-                lower_load_store(
+                if let Some(term) = lower_load_store(
                     &mut gb,
                     size,
                     opc,
@@ -1001,7 +1162,9 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                     raw,
                     cfg,
                     &mut unimplemented_pcs,
-                )?;
+                )? {
+                    break term;
+                }
                 pc = next_pc;
                 continue;
             }
@@ -1019,16 +1182,14 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                 let mode_bits = (insn >> 10) & 3;
                 let post = mode_bits == 1;
                 let pre = mode_bits == 3;
-                if (post || pre) && rn == 31 {
-                    break unsupported(pc, raw, cfg, &mut unimplemented_pcs)?;
-                }
+                // rn == 31 is SP (valid for pre/post-index stack operations).
                 let base = read_x(&mut gb, rn, 64, true);
                 let addr = if post {
                     base
                 } else {
                     gb.add_imm(base, imm9, 64)
                 };
-                lower_load_store(
+                if let Some(term) = lower_load_store(
                     &mut gb,
                     size,
                     opc,
@@ -1038,7 +1199,9 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                     raw,
                     cfg,
                     &mut unimplemented_pcs,
-                )?;
+                )? {
+                    break term;
+                }
                 if post || pre {
                     let updated = gb.add_imm(base, imm9, 64);
                     write_x(&mut gb, rn, updated, true);
@@ -1092,7 +1255,7 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                 let post = mode == 1;
                 let pre = mode == 3;
                 let offset = mode == 2;
-                if !(offset || pre || post) || ((pre || post) && rn == 31) {
+                if !(offset || pre || post) {
                     break unsupported(pc, raw, cfg, &mut unimplemented_pcs)?;
                 }
                 let disp = imm7 << scale;
@@ -1130,6 +1293,935 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                 continue;
             }
 
+            // Add/Subtract with carry: ADC / ADCS / SBC / SBCS
+            if insn & 0x1fe0_fc00 == 0x1a00_0000 {
+                let sf = (insn >> 31) & 1 == 1;
+                let is_sub = (insn >> 30) & 1 == 1;
+                let set_flags = (insn >> 29) & 1 == 1;
+                let rm = ((insn >> 16) & 31) as u8;
+                let rn = ((insn >> 5) & 31) as u8;
+                let rd = (insn & 31) as u8;
+                let bits = if sf { 64 } else { 32 };
+                let lhs = read_x(&mut gb, rn, bits, false);
+                let rhs = read_x(&mut gb, rm, bits, false);
+                let cf = gb.read_flag("CF");
+                // ARM SBC uses borrow = !CF; ADC uses carry = CF.
+                let carry_in = if is_sub { gb.bool_not(cf) } else { cf };
+                let out = gb.fresh(Ty::Bits(bits));
+                let z = gb.fresh(Ty::Bool);
+                let s = gb.fresh(Ty::Bool);
+                let c = gb.fresh(Ty::Bool);
+                let o = gb.fresh(Ty::Bool);
+                let flags = if set_flags {
+                    vec![
+                        ("zero".into(), z),
+                        ("sign".into(), s),
+                        ("carry".into(), c),
+                        ("overflow".into(), o),
+                    ]
+                } else {
+                    vec![]
+                };
+                gb.effects.push(Effect::AluCarry {
+                    out,
+                    alu: if is_sub { "sbb" } else { "adc" }.into(),
+                    lhs,
+                    rhs,
+                    carry_in,
+                    flags,
+                });
+                if set_flags {
+                    let arm_c = if is_sub {
+                        gb.bool_not(Gb::atom(c))
+                    } else {
+                        Gb::atom(c)
+                    };
+                    gb.write_flag("ZF", Some(Gb::atom(z)));
+                    gb.write_flag("SF", Some(Gb::atom(s)));
+                    gb.write_flag("CF", Some(arm_c));
+                    gb.write_flag("OF", Some(Gb::atom(o)));
+                }
+                write_x(&mut gb, rd, Gb::atom(out), false);
+                pc = next_pc;
+                continue;
+            }
+
+            // Conditional compare: CCMP / CCMN (register & immediate)
+            if insn & 0x3fe0_0410 == 0x3a40_0000 {
+                let sf = (insn >> 31) & 1 == 1;
+                let is_sub = (insn >> 30) & 1 == 1; // 1=CCMP, 0=CCMN
+                let is_imm = (insn >> 11) & 1 == 1;
+                let rm_imm = ((insn >> 16) & 31) as u8;
+                let cond_code = ((insn >> 12) & 15) as u8;
+                let rn = ((insn >> 5) & 31) as u8;
+                let nzcv = insn & 15;
+                let bits = if sf { 64 } else { 32 };
+                let cond = arm_cond(&mut gb, cond_code);
+                let lhs = read_x(&mut gb, rn, bits, false);
+                let rhs = if is_imm {
+                    Atom::int(rm_imm as u64, bits)
+                } else {
+                    read_x(&mut gb, rm_imm, bits, false)
+                };
+                let af = gb.alu_flags(if is_sub { "sub" } else { "add" }, lhs, rhs, bits);
+                let raw_c = af.carry.unwrap_or_else(|| Atom::bool(false));
+                let cmp_c = if is_sub { gb.bool_not(raw_c) } else { raw_c };
+                let raw_v = af.overflow.unwrap_or_else(|| Atom::bool(false));
+                let not_cond = gb.bool_not(cond);
+                let sel_b = |g: &mut Gb, t: Atom, f_bit: bool| -> Atom {
+                    let a = g.bool_and(cond, t);
+                    let b = g.bool_and(not_cond, Atom::bool(f_bit));
+                    g.bool_or(a, b)
+                };
+                let n_val = sel_b(&mut gb, af.sign, (nzcv >> 3) & 1 == 1);
+                let z_val = sel_b(&mut gb, af.zero, (nzcv >> 2) & 1 == 1);
+                let c_val = sel_b(&mut gb, cmp_c, (nzcv >> 1) & 1 == 1);
+                let v_val = sel_b(&mut gb, raw_v, nzcv & 1 == 1);
+                gb.write_flag("SF", Some(n_val));
+                gb.write_flag("ZF", Some(z_val));
+                gb.write_flag("CF", Some(c_val));
+                gb.write_flag("OF", Some(v_val));
+                pc = next_pc;
+                continue;
+            }
+
+            // Data-processing (1 source): CLZ, REV, REV16, REV32
+            if insn & 0x5fe0_0000 == 0x5ac0_0000 {
+                let sf = (insn >> 31) & 1 == 1;
+                let opcode2 = (insn >> 16) & 31;
+                let opcode = (insn >> 10) & 63;
+                let rn = ((insn >> 5) & 31) as u8;
+                let rd = (insn & 31) as u8;
+                let bits = if sf { 64 } else { 32 };
+                if opcode2 == 0 {
+                    let src_val = read_x(&mut gb, rn, bits, false);
+                    match opcode {
+                        0x04 => {
+                            // CLZ
+                            let out = gb.fresh(Ty::Bits(bits));
+                            gb.effects.push(Effect::BitOp {
+                                out,
+                                bit_op: "clz".into(),
+                                src: src_val,
+                            });
+                            write_x(&mut gb, rd, Gb::atom(out), false);
+                            pc = next_pc;
+                            continue;
+                        }
+                        0x02 if !sf => {
+                            // REV32 (32-bit) -> bswap 32
+                            let out = gb.fresh(Ty::Bits(32));
+                            gb.effects.push(Effect::BitOp {
+                                out,
+                                bit_op: "bswap".into(),
+                                src: src_val,
+                            });
+                            write_x(&mut gb, rd, Gb::atom(out), false);
+                            pc = next_pc;
+                            continue;
+                        }
+                        0x03 if sf => {
+                            // REV (64-bit) -> bswap 64
+                            let out = gb.fresh(Ty::Bits(64));
+                            gb.effects.push(Effect::BitOp {
+                                out,
+                                bit_op: "bswap".into(),
+                                src: src_val,
+                            });
+                            write_x(&mut gb, rd, Gb::atom(out), false);
+                            pc = next_pc;
+                            continue;
+                        }
+                        0x02 if sf => {
+                            // REV32 (64-bit): bswap each 32-bit half
+                            let lo = gb.resize(src_val, 32);
+                            let hi64 = gb.alu("lshr", src_val, Atom::int(32, 64), 64);
+                            let hi = gb.resize(hi64, 32);
+                            let blo = gb.fresh(Ty::Bits(32));
+                            gb.effects.push(Effect::BitOp {
+                                out: blo,
+                                bit_op: "bswap".into(),
+                                src: lo,
+                            });
+                            let bhi = gb.fresh(Ty::Bits(32));
+                            gb.effects.push(Effect::BitOp {
+                                out: bhi,
+                                bit_op: "bswap".into(),
+                                src: hi,
+                            });
+                            let lo64 = gb.resize(Gb::atom(blo), 64);
+                            let hi64_s = {
+                                let bhi64 = gb.resize(Gb::atom(bhi), 64);
+                                gb.alu("shl", bhi64, Atom::int(32, 64), 64)
+                            };
+                            let res = gb.alu("or", lo64, hi64_s, 64);
+                            write_x(&mut gb, rd, res, false);
+                            pc = next_pc;
+                            continue;
+                        }
+                        0x01 => {
+                            // REV16: swap bytes within each 16-bit halfword
+                            let lo_mask = if sf {
+                                0x00ff_00ff_00ff_00ffu64
+                            } else {
+                                0x00ff_00ffu64
+                            };
+                            let hi_mask = if sf {
+                                0xff00_ff00_ff00_ff00u64
+                            } else {
+                                0xff00_ff00u64
+                            };
+                            let a = gb.alu("and", src_val, Atom::int(lo_mask, bits), bits);
+                            let a_sh = gb.alu("shl", a, Atom::int(8, bits), bits);
+                            let b = gb.alu("and", src_val, Atom::int(hi_mask, bits), bits);
+                            let b_sh = gb.alu("lshr", b, Atom::int(8, bits), bits);
+                            let res = gb.alu("or", a_sh, b_sh, bits);
+                            write_x(&mut gb, rd, res, false);
+                            pc = next_pc;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // Load-Acquire / Store-Release & Exclusive Load/Store: LDAR/STLR/LDXR/STXR/LDAXR/STLXR
+            if insn & 0x3f00_0000 == 0x0800_0000 {
+                let size = (insn >> 30) & 3;
+                let bits = 8u8 << size;
+                let o2 = (insn >> 23) & 1;
+                let is_load = (insn >> 22) & 1 == 1;
+                let o1 = (insn >> 21) & 1;
+                let rs = ((insn >> 16) & 31) as u8;
+                let o0 = (insn >> 15) & 1; // 1 = acquire/release
+                let rn = ((insn >> 5) & 31) as u8;
+                let rt = (insn & 31) as u8;
+                let addr = read_x(&mut gb, rn, 64, true);
+                if o2 == 1 && o1 == 0 && o0 == 1 {
+                    // LDAR / STLR (non-exclusive)
+                    if is_load {
+                        let v = gb.load(addr, bits);
+                        gb.effects.push(Effect::Fence {
+                            ordering: "seq_cst".into(),
+                        });
+                        let _rv = gb.resize(v, if bits == 64 { 64 } else { 32 });
+                        write_x(&mut gb, rt, _rv, false);
+                    } else {
+                        gb.effects.push(Effect::Fence {
+                            ordering: "seq_cst".into(),
+                        });
+                        let s = read_x(&mut gb, rt, bits, false);
+                        gb.store(addr, s);
+                    }
+                    pc = next_pc;
+                    continue;
+                } else if o2 == 0 && o1 == 0 {
+                    // LDXR / LDAXR / STXR / STLXR (exclusive with reservation tracking)
+                    if is_load {
+                        let v = gb.load(addr, bits);
+                        if o0 == 1 {
+                            gb.effects.push(Effect::Fence {
+                                ordering: "seq_cst".into(),
+                            });
+                        }
+                        gb.write_reg("lr_addr", addr, "replace");
+                        gb.write_reg("lr_size", Atom::int((bits / 8) as u64, 64), "replace");
+                        let _rv = gb.resize(v, if bits == 64 { 64 } else { 32 });
+                        write_x(&mut gb, rt, _rv, false);
+                    } else {
+                        if o0 == 1 {
+                            gb.effects.push(Effect::Fence {
+                                ordering: "seq_cst".into(),
+                            });
+                        }
+                        let r_addr = gb.read_reg("lr_addr", 64);
+                        let r_size = gb.read_reg("lr_size", 64);
+                        let addr_diff = gb.alu("sub", r_addr, addr, 64);
+                        let addr_eq = gb.is_zero(addr_diff);
+                        let size_eq = gb.is_equal(r_size, (bits / 8) as u64);
+                        let ok = gb.bool_and(addr_eq, size_eq);
+                        let old_val = gb.load(addr, bits);
+                        let new_val = read_x(&mut gb, rt, bits, false);
+                        let to_store = gb.select(ok, new_val, old_val);
+                        gb.store(addr, to_store);
+                        gb.write_reg("lr_size", Atom::int(0, 64), "replace");
+                        // STXR status: 0 on success, 1 on failure
+                        let status = gb.select(ok, Atom::int(0, 32), Atom::int(1, 32));
+                        write_x(&mut gb, rs, status, false);
+                    }
+                    pc = next_pc;
+                    continue;
+                }
+            }
+
+            // LSE Atomics: LDADD/LDCLR/LDEOR/LDSET/SWP & CAS
+            if insn & 0x3b20_0c00 == 0x3820_0000 && ((insn >> 21) & 1 == 1) {
+                let size = (insn >> 30) & 3;
+                let bits = 8u8 << size;
+                let rs = ((insn >> 16) & 31) as u8;
+                let opc = (insn >> 12) & 7;
+                let rn = ((insn >> 5) & 31) as u8;
+                let rt = (insn & 31) as u8;
+                let is_swp = (insn >> 15) & 1 == 1 && opc == 0;
+                let rmw_op = if is_swp {
+                    Some("xchg")
+                } else {
+                    match opc {
+                        0 => Some("add"),
+                        1 => Some("and"), // LDCLR uses ~rs
+                        2 => Some("xor"),
+                        3 => Some("or"),
+                        _ => None,
+                    }
+                };
+                if let Some(op) = rmw_op {
+                    let addr = read_x(&mut gb, rn, 64, true);
+                    let mut val = read_x(&mut gb, rs, bits, false);
+                    if !is_swp && opc == 1 {
+                        val = gb.alu("xor", val, Atom::int(mask_bits(bits), bits), bits);
+                    }
+                    let out = gb.fresh(Ty::Bits(bits));
+                    gb.effects.push(Effect::AtomicRmw {
+                        out,
+                        rmw_op: op.into(),
+                        addr,
+                        src: val,
+                    });
+                    let _rv = gb.resize(Gb::atom(out), if bits == 64 { 64 } else { 32 });
+                    write_x(&mut gb, rt, _rv, false);
+                    pc = next_pc;
+                    continue;
+                }
+            }
+            // LSE CAS / CASA / CASL / CASAL
+            if insn & 0x3fa0_7c00 == 0x08a0_7c00 {
+                let size = (insn >> 30) & 3;
+                let bits = 8u8 << size;
+                let rs = ((insn >> 16) & 31) as u8;
+                let rn = ((insn >> 5) & 31) as u8;
+                let rt = (insn & 31) as u8;
+                let addr = read_x(&mut gb, rn, 64, true);
+                let expected = read_x(&mut gb, rs, bits, false);
+                let desired = read_x(&mut gb, rt, bits, false);
+                let old_out = gb.fresh(Ty::Bits(bits));
+                let ok_out = gb.fresh(Ty::Bool);
+                gb.effects.push(Effect::CmpXchg {
+                    out: old_out,
+                    exchanged: ok_out,
+                    addr,
+                    expected,
+                    desired,
+                });
+                let _rv = gb.resize(Gb::atom(old_out), if bits == 64 { 64 } else { 32 });
+                write_x(&mut gb, rs, _rv, false);
+                pc = next_pc;
+                continue;
+            }
+
+            // SIMD/FP Load/Store (unsigned immediate): LDR/STR Bt/Ht/St/Dt/Qt
+            if insn & 0x3f00_0000 == 0x3d00_0000 {
+                let size = (insn >> 30) & 3;
+                let opc = (insn >> 22) & 3;
+                let imm12 = ((insn >> 10) & 0xfff) as u64;
+                let rn = ((insn >> 5) & 31) as u8;
+                let rt = (insn & 31) as u8;
+                let is_q = size == 0 && (opc & 2) != 0;
+                let is_load = (opc & 1) == 1;
+                let scale = if is_q { 4 } else { size };
+                let base = read_x(&mut gb, rn, 64, true);
+                let addr = gb.add_imm(base, (imm12 << scale) as i64, 64);
+                if is_q {
+                    if is_load {
+                        let v = vfresh(&mut gb, &mut next_vtmp);
+                        gb.effects.push(Effect::VLoad {
+                            out: v,
+                            addr,
+                            alignment: 1,
+                        });
+                        write_v(&mut gb, rt, v);
+                    } else {
+                        let v = read_v(&mut gb, &mut next_vtmp, rt);
+                        gb.effects.push(Effect::VStore {
+                            addr,
+                            src: v,
+                            alignment: 1,
+                        });
+                    }
+                    pc = next_pc;
+                    continue;
+                } else if size == 3 {
+                    // 64-bit Dt
+                    if is_load {
+                        let v = vfresh(&mut gb, &mut next_vtmp);
+                        gb.effects.push(Effect::VLoadQ { out: v, addr });
+                        write_v(&mut gb, rt, v);
+                    } else {
+                        let v = read_v(&mut gb, &mut next_vtmp, rt);
+                        gb.effects.push(Effect::VStoreQ { addr, src: v });
+                    }
+                    pc = next_pc;
+                    continue;
+                } else if size == 2 {
+                    // 32-bit St
+                    if is_load {
+                        let v = vfresh(&mut gb, &mut next_vtmp);
+                        gb.effects.push(Effect::VLoadD { out: v, addr });
+                        write_v(&mut gb, rt, v);
+                    } else {
+                        let v = read_v(&mut gb, &mut next_vtmp, rt);
+                        gb.effects.push(Effect::VStoreD { addr, src: v });
+                    }
+                    pc = next_pc;
+                    continue;
+                }
+            }
+
+            // SIMD/FP Load/Store (unscaled / pre-index / post-index): LDUR/STUR/LDR/STR St/Dt/Qt
+            if insn & 0x3f20_0c00 == 0x3c00_0000
+                || insn & 0x3f20_0c00 == 0x3c00_0400
+                || insn & 0x3f20_0c00 == 0x3c00_0c00
+            {
+                let size = (insn >> 30) & 3;
+                let opc = (insn >> 22) & 3;
+                let imm9 = sext(((insn >> 12) & 0x1ff) as u64, 9);
+                let rn = ((insn >> 5) & 31) as u8;
+                let rt = (insn & 31) as u8;
+                let mode_bits = (insn >> 10) & 3;
+                let post = mode_bits == 1;
+                let pre = mode_bits == 3;
+                let is_q = size == 0 && (opc & 2) != 0;
+                let is_load = (opc & 1) == 1;
+                if is_q || size == 2 || size == 3 {
+                    let base = read_x(&mut gb, rn, 64, true);
+                    let addr = if post {
+                        base
+                    } else {
+                        gb.add_imm(base, imm9, 64)
+                    };
+                    if is_q {
+                        if is_load {
+                            let v = vfresh(&mut gb, &mut next_vtmp);
+                            gb.effects.push(Effect::VLoad {
+                                out: v,
+                                addr,
+                                alignment: 1,
+                            });
+                            write_v(&mut gb, rt, v);
+                        } else {
+                            let v = read_v(&mut gb, &mut next_vtmp, rt);
+                            gb.effects.push(Effect::VStore {
+                                addr,
+                                src: v,
+                                alignment: 1,
+                            });
+                        }
+                    } else if size == 3 {
+                        if is_load {
+                            let v = vfresh(&mut gb, &mut next_vtmp);
+                            gb.effects.push(Effect::VLoadQ { out: v, addr });
+                            write_v(&mut gb, rt, v);
+                        } else {
+                            let v = read_v(&mut gb, &mut next_vtmp, rt);
+                            gb.effects.push(Effect::VStoreQ { addr, src: v });
+                        }
+                    } else if is_load {
+                        let v = vfresh(&mut gb, &mut next_vtmp);
+                        gb.effects.push(Effect::VLoadD { out: v, addr });
+                        write_v(&mut gb, rt, v);
+                    } else {
+                        let v = read_v(&mut gb, &mut next_vtmp, rt);
+                        gb.effects.push(Effect::VStoreD { addr, src: v });
+                    }
+                    if pre || post {
+                        let updated = gb.add_imm(base, imm9, 64);
+                        write_x(&mut gb, rn, updated, true);
+                    }
+                    pc = next_pc;
+                    continue;
+                }
+            }
+
+            // SIMD/FP LDP / STP (S, D, Q pairs)
+            if (insn >> 27) & 7 == 5 && (insn >> 26) & 1 == 1 {
+                let opc = (insn >> 30) & 3;
+                let mode = (insn >> 23) & 3;
+                let is_load = (insn >> 22) & 1 == 1;
+                let imm7 = sext(((insn >> 15) & 0x7f) as u64, 7);
+                let rt2 = ((insn >> 10) & 31) as u8;
+                let rn = ((insn >> 5) & 31) as u8;
+                let rt = (insn & 31) as u8;
+                let post = mode == 1;
+                let offset = mode == 2;
+                let pre = mode == 3;
+                if (offset || pre || post) && opc <= 2 {
+                    let scale = match opc {
+                        0 => 2i64,
+                        1 => 3i64,
+                        _ => 4i64,
+                    };
+                    let stride = 1i64 << scale;
+                    let disp = imm7 << scale;
+                    let base = read_x(&mut gb, rn, 64, true);
+                    let addr = if post {
+                        base
+                    } else {
+                        gb.add_imm(base, disp, 64)
+                    };
+                    let addr2 = gb.add_imm(addr, stride, 64);
+                    for (r_target, a) in [(rt, addr), (rt2, addr2)] {
+                        if is_load {
+                            let v = vfresh(&mut gb, &mut next_vtmp);
+                            match opc {
+                                0 => gb.effects.push(Effect::VLoadD { out: v, addr: a }),
+                                1 => gb.effects.push(Effect::VLoadQ { out: v, addr: a }),
+                                _ => gb.effects.push(Effect::VLoad {
+                                    out: v,
+                                    addr: a,
+                                    alignment: 1,
+                                }),
+                            }
+                            write_v(&mut gb, r_target, v);
+                        } else {
+                            let v = read_v(&mut gb, &mut next_vtmp, r_target);
+                            match opc {
+                                0 => gb.effects.push(Effect::VStoreD { addr: a, src: v }),
+                                1 => gb.effects.push(Effect::VStoreQ { addr: a, src: v }),
+                                _ => gb.effects.push(Effect::VStore {
+                                    addr: a,
+                                    src: v,
+                                    alignment: 1,
+                                }),
+                            }
+                        }
+                    }
+                    if pre || post {
+                        let updated = gb.add_imm(base, disp, 64);
+                        write_x(&mut gb, rn, updated, true);
+                    }
+                    pc = next_pc;
+                    continue;
+                }
+            }
+
+            // SIMD/FP literal LDR (St/Dt/Qt)
+            if insn & 0x3f00_0000 == 0x1c00_0000 {
+                let opc = (insn >> 30) & 3;
+                let rt = (insn & 31) as u8;
+                let imm = sext(((insn >> 5) & 0x7ffff) as u64, 19) << 2;
+                let addr = Atom::int((pc as i64).wrapping_add(imm) as u64, 64);
+                if opc <= 2 {
+                    let v = vfresh(&mut gb, &mut next_vtmp);
+                    match opc {
+                        0 => gb.effects.push(Effect::VLoadD { out: v, addr }),
+                        1 => gb.effects.push(Effect::VLoadQ { out: v, addr }),
+                        _ => gb.effects.push(Effect::VLoad {
+                            out: v,
+                            addr,
+                            alignment: 1,
+                        }),
+                    }
+                    write_v(&mut gb, rt, v);
+                    pc = next_pc;
+                    continue;
+                }
+            }
+
+            // Scalar FP data-processing (2 source): FADD/FSUB/FMUL/FDIV/FMAX/FMIN
+            if insn & 0x5f20_0c00 == 0x1e20_0800 {
+                let ftype = (insn >> 22) & 3;
+                let rm = ((insn >> 16) & 31) as u8;
+                let opcode = (insn >> 12) & 15;
+                let rn = ((insn >> 5) & 31) as u8;
+                let rd = (insn & 31) as u8;
+                let op_name = match opcode {
+                    0 => Some("mul"),
+                    1 => Some("div"),
+                    2 => Some("add"),
+                    3 => Some("sub"),
+                    4 => Some("max"),
+                    5 => Some("min"),
+                    _ => None,
+                };
+                if let (Some(op), true) = (op_name, ftype == 0 || ftype == 1) {
+                    let lhs = read_v(&mut gb, &mut next_vtmp, rn);
+                    let rhs = read_v(&mut gb, &mut next_vtmp, rm);
+                    let out = vfresh(&mut gb, &mut next_vtmp);
+                    if ftype == 1 {
+                        gb.effects.push(Effect::VF64Bin {
+                            out,
+                            fop: op.into(),
+                            lhs,
+                            rhs,
+                        });
+                    } else {
+                        gb.effects.push(Effect::VF32Bin {
+                            out,
+                            fop: op.into(),
+                            lhs,
+                            rhs,
+                        });
+                    }
+                    write_v(&mut gb, rd, out);
+                    pc = next_pc;
+                    continue;
+                }
+            }
+
+            // Scalar FP data-processing (1 source): FMOV/FABS/FNEG/FSQRT/FCVT/FRINT*
+            if insn & 0x5f20_7c00 == 0x1e20_4000 {
+                let ftype = (insn >> 22) & 3;
+                let opcode = (insn >> 15) & 63;
+                let rn = ((insn >> 5) & 31) as u8;
+                let rd = (insn & 31) as u8;
+                if ftype == 0 || ftype == 1 {
+                    let src_v = read_v(&mut gb, &mut next_vtmp, rn);
+                    match opcode {
+                        0x00 => {
+                            // FMOV Dd, Dn / Sd, Sn
+                            write_v(&mut gb, rd, src_v);
+                            pc = next_pc;
+                            continue;
+                        }
+                        0x01 | 0x02 => {
+                            // FABS (0x01) / FNEG (0x02) via mask
+                            let mut bytes = [0u8; 16];
+                            if ftype == 1 {
+                                let m: u64 = if opcode == 0x01 {
+                                    0x7fff_ffff_ffff_ffff
+                                } else {
+                                    0x8000_0000_0000_0000
+                                };
+                                bytes[..8].copy_from_slice(&m.to_le_bytes());
+                            } else {
+                                let m: u32 = if opcode == 0x01 {
+                                    0x7fff_ffff
+                                } else {
+                                    0x8000_0000
+                                };
+                                bytes[..4].copy_from_slice(&m.to_le_bytes());
+                            }
+                            let mask_v = vfresh(&mut gb, &mut next_vtmp);
+                            gb.effects.push(Effect::VConst {
+                                out: mask_v,
+                                data: bytes.to_vec(),
+                            });
+                            let out = vfresh(&mut gb, &mut next_vtmp);
+                            if opcode == 0x01 {
+                                gb.effects.push(Effect::VAnd {
+                                    out,
+                                    lhs: src_v,
+                                    rhs: mask_v,
+                                });
+                            } else {
+                                gb.effects.push(Effect::VXor {
+                                    out,
+                                    lhs: src_v,
+                                    rhs: mask_v,
+                                });
+                            }
+                            write_v(&mut gb, rd, out);
+                            pc = next_pc;
+                            continue;
+                        }
+                        0x03 => {
+                            // FSQRT
+                            let out = vfresh(&mut gb, &mut next_vtmp);
+                            if ftype == 1 {
+                                gb.effects.push(Effect::VF64Sqrt {
+                                    out,
+                                    dst: src_v,
+                                    src: src_v,
+                                });
+                            } else {
+                                gb.effects.push(Effect::VF32Sqrt {
+                                    out,
+                                    dst: src_v,
+                                    src: src_v,
+                                });
+                            }
+                            write_v(&mut gb, rd, out);
+                            pc = next_pc;
+                            continue;
+                        }
+                        0x04 if ftype == 1 => {
+                            // FCVT Sd, Dn (f64 -> f32)
+                            let out = vfresh(&mut gb, &mut next_vtmp);
+                            gb.effects.push(Effect::VF64ToF32 {
+                                out,
+                                dst: src_v,
+                                src: src_v,
+                            });
+                            write_v(&mut gb, rd, out);
+                            pc = next_pc;
+                            continue;
+                        }
+                        0x05 if ftype == 0 => {
+                            // FCVT Dd, Sn (f32 -> f64)
+                            let out = vfresh(&mut gb, &mut next_vtmp);
+                            gb.effects.push(Effect::VF32ToF64 {
+                                out,
+                                dst: src_v,
+                                src: src_v,
+                            });
+                            write_v(&mut gb, rd, out);
+                            pc = next_pc;
+                            continue;
+                        }
+                        0x08..=0x0b if ftype == 1 => {
+                            // FRINTN(0)/FRINTP(2)/FRINTM(1)/FRINTZ(3) -> VF64Round
+                            let mode: u8 = match opcode {
+                                0x08 => 0,
+                                0x09 => 2,
+                                0x0a => 1,
+                                _ => 3,
+                            };
+                            let out = vfresh(&mut gb, &mut next_vtmp);
+                            gb.effects.push(Effect::VF64Round {
+                                out,
+                                dst: src_v,
+                                src: src_v,
+                                mode,
+                            });
+                            write_v(&mut gb, rd, out);
+                            pc = next_pc;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // Scalar FP <-> Integer conversions & FMOV GPR<->FP: SCVTF, FCVTZS, FMOV
+            if insn & 0x5f20_fc00 == 0x1e20_0000 {
+                let sf = (insn >> 31) & 1 == 1;
+                let ftype = (insn >> 22) & 3;
+                let rmode = (insn >> 19) & 3;
+                let opcode = (insn >> 16) & 7;
+                let rn = ((insn >> 5) & 31) as u8;
+                let rd = (insn & 31) as u8;
+                let int_bits = if sf { 64 } else { 32 };
+                if ftype == 0 || ftype == 1 {
+                    match (rmode, opcode) {
+                        (0, 2) => {
+                            // SCVTF (signed int -> f32/f64)
+                            let iv = read_x(&mut gb, rn, int_bits, false);
+                            let zero_v = vfresh(&mut gb, &mut next_vtmp);
+                            gb.effects.push(Effect::VConst {
+                                out: zero_v,
+                                data: vec![0u8; 16],
+                            });
+                            let out = vfresh(&mut gb, &mut next_vtmp);
+                            if ftype == 1 {
+                                gb.effects.push(Effect::VF64FromInt {
+                                    out,
+                                    dst: zero_v,
+                                    src: iv,
+                                });
+                            } else {
+                                gb.effects.push(Effect::VF32FromInt {
+                                    out,
+                                    dst: zero_v,
+                                    src: iv,
+                                });
+                            }
+                            write_v(&mut gb, rd, out);
+                            pc = next_pc;
+                            continue;
+                        }
+                        (3, 0) => {
+                            // FCVTZS (f32/f64 -> signed int, truncate)
+                            let fv = read_v(&mut gb, &mut next_vtmp, rn);
+                            let out = gb.fresh(Ty::Bits(int_bits));
+                            if ftype == 1 {
+                                gb.effects.push(Effect::VF64ToInt {
+                                    out,
+                                    src: fv,
+                                    trunc: true,
+                                });
+                            } else {
+                                gb.effects.push(Effect::VF32ToInt {
+                                    out,
+                                    src: fv,
+                                    trunc: true,
+                                });
+                            }
+                            write_x(&mut gb, rd, Gb::atom(out), false);
+                            pc = next_pc;
+                            continue;
+                        }
+                        (0, 6) if (ftype == 0 && !sf) || (ftype == 1 && sf) => {
+                            // FMOV Wt, Sn or FMOV Xt, Dn (FP -> GPR)
+                            let fv = read_v(&mut gb, &mut next_vtmp, rn);
+                            if ftype == 0 {
+                                let out = gb.fresh(Ty::Bits(32));
+                                gb.effects.push(Effect::VExtractD { out, src: fv });
+                                write_x(&mut gb, rd, Gb::atom(out), false);
+                            } else {
+                                // Store to stack scratch or VExtractD/lo+hi via VExtractD+VShuffle
+                                let lo = gb.fresh(Ty::Bits(32));
+                                gb.effects.push(Effect::VExtractD { out: lo, src: fv });
+                                let shuf = vfresh(&mut gb, &mut next_vtmp);
+                                gb.effects.push(Effect::VShuffle {
+                                    out: shuf,
+                                    lhs: fv,
+                                    rhs: fv,
+                                    kind: "pshufd".into(),
+                                    imm8: 0x01,
+                                    width: 128,
+                                });
+                                let hi = gb.fresh(Ty::Bits(32));
+                                gb.effects.push(Effect::VExtractD { out: hi, src: shuf });
+                                let lo64 = gb.resize(Gb::atom(lo), 64);
+                                let hi64_ext = gb.resize(Gb::atom(hi), 64);
+                                let hi64 = gb.alu("shl", hi64_ext, Atom::int(32, 64), 64);
+                                let full = gb.alu("or", lo64, hi64, 64);
+                                write_x(&mut gb, rd, full, false);
+                            }
+                            pc = next_pc;
+                            continue;
+                        }
+                        (0, 7) if (ftype == 0 && !sf) || (ftype == 1 && sf) => {
+                            // FMOV Sd, Wn or FMOV Dd, Xn (GPR -> FP)
+                            if ftype == 0 {
+                                let iv = read_x(&mut gb, rn, 32, false);
+                                let out = vfresh(&mut gb, &mut next_vtmp);
+                                gb.effects.push(Effect::VMovD { out, src: iv });
+                                write_v(&mut gb, rd, out);
+                            } else {
+                                let iv = read_x(&mut gb, rn, 64, false);
+                                let lo32 = gb.resize(iv, 32);
+                                let hi64 = gb.alu("lshr", iv, Atom::int(32, 64), 64);
+                                let hi32 = gb.resize(hi64, 32);
+                                let vlo = vfresh(&mut gb, &mut next_vtmp);
+                                gb.effects.push(Effect::VMovD {
+                                    out: vlo,
+                                    src: lo32,
+                                });
+                                let vhi = vfresh(&mut gb, &mut next_vtmp);
+                                gb.effects.push(Effect::VMovD {
+                                    out: vhi,
+                                    src: hi32,
+                                });
+                                let out = vfresh(&mut gb, &mut next_vtmp);
+                                gb.effects.push(Effect::VShuffle {
+                                    out,
+                                    lhs: vlo,
+                                    rhs: vhi,
+                                    kind: "punpckldq".into(),
+                                    imm8: 0,
+                                    width: 128,
+                                });
+                                write_v(&mut gb, rd, out);
+                            }
+                            pc = next_pc;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // Scalar FP Compare: FCMP / FCMPE (register or #0.0)
+            if insn & 0x5f20_fc07 == 0x1e20_2000 {
+                let ftype = (insn >> 22) & 3;
+                let rm = ((insn >> 16) & 31) as u8;
+                let rn = ((insn >> 5) & 31) as u8;
+                let is_zero = (insn >> 3) & 1 == 1;
+                if ftype == 0 || ftype == 1 {
+                    let lhs = read_v(&mut gb, &mut next_vtmp, rn);
+                    let rhs = if is_zero {
+                        let zv = vfresh(&mut gb, &mut next_vtmp);
+                        gb.effects.push(Effect::VConst {
+                            out: zv,
+                            data: vec![0u8; 16],
+                        });
+                        zv
+                    } else {
+                        read_v(&mut gb, &mut next_vtmp, rm)
+                    };
+                    let zf = gb.fresh(Ty::Bool);
+                    let pf = gb.fresh(Ty::Bool);
+                    let cf = gb.fresh(Ty::Bool);
+                    if ftype == 1 {
+                        gb.effects.push(Effect::VF64Cmp {
+                            lhs,
+                            rhs,
+                            zf,
+                            pf,
+                            cf,
+                        });
+                    } else {
+                        gb.effects.push(Effect::VF32Cmp {
+                            lhs,
+                            rhs,
+                            zf,
+                            pf,
+                            cf,
+                        });
+                    }
+                    // Map x86 UCOMIS (ZF,PF,CF) to ARM FCMP (N,Z,C,V):
+                    // UO: ZF=1,PF=1,CF=1 -> N=0,Z=0,C=1,V=1
+                    // LT: ZF=0,PF=0,CF=1 -> N=1,Z=0,C=0,V=0
+                    // EQ: ZF=1,PF=0,CF=0 -> N=0,Z=1,C=1,V=0
+                    // GT: ZF=0,PF=0,CF=0 -> N=0,Z=0,C=1,V=0
+                    let not_pf = gb.bool_not(Gb::atom(pf));
+                    let arm_n = gb.bool_and(Gb::atom(cf), not_pf);
+                    let arm_z = gb.bool_and(Gb::atom(zf), not_pf);
+                    let arm_c = gb.bool_not(arm_n);
+                    let arm_v = Gb::atom(pf);
+                    gb.write_flag("SF", Some(arm_n));
+                    gb.write_flag("ZF", Some(arm_z));
+                    gb.write_flag("CF", Some(arm_c));
+                    gb.write_flag("OF", Some(arm_v));
+                    pc = next_pc;
+                    continue;
+                }
+            }
+
+            // NEON bitwise (AND/ORR/EOR/BIC 128-bit & 64-bit, including MOV Vd.16B, Vn.16B)
+            if insn & 0x9f20_fc00 == 0x0e20_1c00 {
+                let u = (insn >> 29) & 1;
+                let size = (insn >> 22) & 3;
+                let rm = ((insn >> 16) & 31) as u8;
+                let rn = ((insn >> 5) & 31) as u8;
+                let rd = (insn & 31) as u8;
+                let lhs = read_v(&mut gb, &mut next_vtmp, rn);
+                let rhs = read_v(&mut gb, &mut next_vtmp, rm);
+                let out = vfresh(&mut gb, &mut next_vtmp);
+                match (u, size) {
+                    (0, 0) => gb.effects.push(Effect::VAnd { out, lhs, rhs }),
+                    (0, 1) => gb.effects.push(Effect::VPandN {
+                        out,
+                        lhs: rhs,
+                        rhs: lhs,
+                    }),
+                    (0, 2) => gb.effects.push(Effect::VOr { out, lhs, rhs }),
+                    (1, 0) => gb.effects.push(Effect::VXor { out, lhs, rhs }),
+                    _ => {}
+                }
+                if matches!((u, size), (0, 0) | (0, 1) | (0, 2) | (1, 0)) {
+                    write_v(&mut gb, rd, out);
+                    pc = next_pc;
+                    continue;
+                }
+            }
+
+            // NEON MOVI Vd, #0 (zero vector register)
+            if insn & 0x9ff8_9c00 == 0x0f00_0400 {
+                let rd = (insn & 31) as u8;
+                let abc = (insn >> 16) & 7;
+                let defgh = (insn >> 5) & 31;
+                let imm8 = ((abc << 5) | defgh) as u8;
+                let out = vfresh(&mut gb, &mut next_vtmp);
+                gb.effects.push(Effect::VConst {
+                    out,
+                    data: vec![imm8; 16],
+                });
+                write_v(&mut gb, rd, out);
+                pc = next_pc;
+                continue;
+            }
+
             // Unsupported encoding: fail closed (or trap when opted in).
             break unsupported(pc, raw, cfg, &mut unimplemented_pcs)?;
         };
@@ -1156,6 +2248,13 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
         .map(|i| (format!("x{i}"), 0u64, u64::MAX))
         .collect();
     initial_regs.push(("sp".into(), stack_top, u64::MAX));
+    initial_regs.push(("tpidr_el0".into(), 0, u64::MAX));
+    initial_regs.push(("lr_addr".into(), 0, u64::MAX));
+    initial_regs.push(("lr_size".into(), 0, u64::MAX));
+    initial_regs.push(("fpcr".into(), 0, u64::MAX));
+    initial_regs.push(("fpsr".into(), 0, u64::MAX));
+    initial_regs.push(("fpcr".into(), 0, u64::MAX));
+    initial_regs.push(("fpsr".into(), 0, u64::MAX));
 
     let program = Program {
         registers: all_reg_decls(),
@@ -1176,8 +2275,10 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
         }),
         entry: entry_key,
         blocks,
-        vector_registers: Vec::new(),
-        initial_vectors: Vec::new(),
+        vector_registers: all_vreg_decls(),
+        initial_vectors: (0..32)
+            .map(|i| (format!("v{i}"), Some(vec![0u8; 16])))
+            .collect(),
         linux_runtime: cfg.linux_runtime,
         // Linux guests start with a real argc/argv/envp/auxv process stack.
         process_entry: if cfg.linux_runtime && image.phdr.is_some() {
@@ -1209,34 +2310,34 @@ fn lower_load_store(
     raw: &[u8],
     cfg: &LiftConfig,
     unimplemented: &mut Vec<u64>,
-) -> Result<(), LiftError> {
+) -> Result<Option<Terminator>, LiftError> {
     let width = (8u8 << size).min(64);
     match opc {
         0 => {
             // STR / STRB / STRH
             let src = read_x(gb, rt, width, false);
             gb.store(addr, src);
-            Ok(())
+            Ok(None)
         }
         1 => {
             // LDR (zero-extend)
             let v = gb.load(addr, width);
             write_x(gb, rt, v, false);
-            Ok(())
+            Ok(None)
         }
         2 if size < 3 => {
             // LDRSB / LDRSH / LDRSW
             let v = gb.load(addr, width);
             let s = gb.sext(v, 64);
             write_x(gb, rt, s, false);
-            Ok(())
+            Ok(None)
         }
         3 if size == 3 => {
             // PRFM: architectural no-op
-            Ok(())
+            Ok(None)
         }
         _ => match unsupported(pc, raw, cfg, unimplemented) {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(None),
             Err(e) => Err(e),
         },
     }

@@ -1824,6 +1824,38 @@ fn apply_effect(
                 "and" => old & sv,
                 "or" => old | sv,
                 "xor" => old ^ sv,
+                "smin" => {
+                    let so = ((old << (64 - w)) as i64) >> (64 - w);
+                    let ss = ((sv << (64 - w)) as i64) >> (64 - w);
+                    if ss < so {
+                        sv
+                    } else {
+                        old
+                    }
+                }
+                "smax" => {
+                    let so = ((old << (64 - w)) as i64) >> (64 - w);
+                    let ss = ((sv << (64 - w)) as i64) >> (64 - w);
+                    if ss > so {
+                        sv
+                    } else {
+                        old
+                    }
+                }
+                "umin" => {
+                    if sv < old {
+                        sv
+                    } else {
+                        old
+                    }
+                }
+                "umax" => {
+                    if sv > old {
+                        sv
+                    } else {
+                        old
+                    }
+                }
                 _ => return Err(Fault::InvalidIr(format!("unknown atomic_rmw op {rmw_op}"))),
             } & mask(w);
             state.memory.write_le(a, (w / 8) as usize, new, pc)?;

@@ -668,6 +668,17 @@ uint64_t chimera_rt_atomic_rmw(ChimeraVm *vm, uint64_t addr, uint64_t src, uint6
             case 3: return __atomic_fetch_and(p, src, __ATOMIC_SEQ_CST);
             case 4: return __atomic_fetch_or(p, src, __ATOMIC_SEQ_CST);
             case 5: return __atomic_fetch_xor(p, src, __ATOMIC_SEQ_CST);
+            case 6: case 7: case 8: case 9: {
+                uint64_t cur = __atomic_load_n(p, __ATOMIC_SEQ_CST);
+                for (;;) {
+                    uint64_t want = cur;
+                    if (op_id == 6) want = ((int64_t)src < (int64_t)cur) ? src : cur;
+                    else if (op_id == 7) want = ((int64_t)src > (int64_t)cur) ? src : cur;
+                    else if (op_id == 8) want = (src < cur) ? src : cur;
+                    else want = (src > cur) ? src : cur;
+                    if (__atomic_compare_exchange_n(p, &cur, want, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return cur;
+                }
+            }
             default: return __atomic_load_n(p, __ATOMIC_SEQ_CST);
         }
     } else if (size == 4 && ((uintptr_t)ptr & 3U) == 0) {
@@ -680,6 +691,17 @@ uint64_t chimera_rt_atomic_rmw(ChimeraVm *vm, uint64_t addr, uint64_t src, uint6
             case 3: return (uint64_t)__atomic_fetch_and(p, s32, __ATOMIC_SEQ_CST);
             case 4: return (uint64_t)__atomic_fetch_or(p, s32, __ATOMIC_SEQ_CST);
             case 5: return (uint64_t)__atomic_fetch_xor(p, s32, __ATOMIC_SEQ_CST);
+            case 6: case 7: case 8: case 9: {
+                uint32_t cur = __atomic_load_n(p, __ATOMIC_SEQ_CST);
+                for (;;) {
+                    uint32_t want = cur;
+                    if (op_id == 6) want = ((int32_t)s32 < (int32_t)cur) ? s32 : cur;
+                    else if (op_id == 7) want = ((int32_t)s32 > (int32_t)cur) ? s32 : cur;
+                    else if (op_id == 8) want = (s32 < cur) ? s32 : cur;
+                    else want = (s32 > cur) ? s32 : cur;
+                    if (__atomic_compare_exchange_n(p, &cur, want, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return (uint64_t)cur;
+                }
+            }
             default: return (uint64_t)__atomic_load_n(p, __ATOMIC_SEQ_CST);
         }
     } else if (size == 1) {
@@ -2152,6 +2174,8 @@ int canopus_guest_run(int argc, char **argv, void *bridge_ctx) {
             let vidx: usize = name
                 .trim_start_matches("xmm")
                 .trim_start_matches("ymm")
+                .trim_start_matches('v')
+                .trim_start_matches('f')
                 .parse()
                 .unwrap_or(0);
             if vidx < MAX_VREGS {
@@ -2317,6 +2341,13 @@ int canopus_guest_run(int argc, char **argv, void *bridge_ctx) {
         }
     }
 
+    if let Some(&tpidr_idx) = reg_map.get("tpidr_el0") {
+        writeln!(
+            c,
+            "    /* Seed AArch64 TPIDR_EL0 after TCB init below (reg index {tpidr_idx}) */"
+        )
+        .unwrap();
+    }
     c.push_str(
         r#"    /* Initialize Linux x86-64 TCB (fs_base) with stack canary and Win64 TEB/PEB (gs_base) (Canopus V4 P2). */
     if (vm.fs_base == 0) {
@@ -2345,6 +2376,20 @@ int canopus_guest_run(int argc, char **argv, void *bridge_ctx) {
     /* Invoke DT_INIT_ARRAY / TLS guest constructors before entry */
 "#,
     );
+    if let Some(&tpidr_idx) = reg_map.get("tpidr_el0") {
+        writeln!(
+            c,
+            "    if (vm.regs[{tpidr_idx}][0] == 0 && vm.fs_base != 0) {{ vm.regs[{tpidr_idx}][0] = vm.fs_base; vm.regs[{tpidr_idx}][1] = ~0ULL; }}"
+        )
+        .unwrap();
+    }
+    if let Some(&tp_idx) = reg_map.get("tp") {
+        writeln!(
+            c,
+            "    if (vm.regs[{tp_idx}][0] == 0 && vm.fs_base != 0) {{ vm.regs[{tp_idx}][0] = vm.fs_base; vm.regs[{tp_idx}][1] = ~0ULL; }}"
+        )
+        .unwrap();
+    }
     for &ctor_pc in &program.init_array {
         writeln!(c, "    if (!vm.exit_requested) (void)chimera_guest_call_sysv(&vm, 0x{ctor_pc:016x}ULL, 0, NULL);").unwrap();
     }

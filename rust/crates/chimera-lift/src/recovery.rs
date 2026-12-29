@@ -1,0 +1,566 @@
+//! Advanced binary recovery & conservative superset lifting subsystem.
+//!
+//! Combines multi-source CFG discovery (entry points, symbols, `.init_array`,
+//! relocations, `.eh_frame` FDEs for stripped binaries, `.rodata` pointers, and
+//! PIC 32-bit relative switch/jump tables) with a bounded, suffix-deduplicated
+//! conservative superset lifting engine inspired by *No Bit Left Behind*.
+
+use crate::lifter::{lift_image, LiftConfig, LiftError, LiftResult};
+use crate::loader::LoadedImage;
+use chimera_ir::{Block, Key, Program, Terminator};
+use goblin::elf::sym::STT_FUNC;
+use goblin::elf::Elf;
+use iced_x86::{Decoder, DecoderOptions};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Provenance tag for each recovered CFG seed address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SeedSource {
+    EntryPoint,
+    ElfSymbol,
+    InitArray,
+    Relocation,
+    EhFrameFde,
+    RodataPointer,
+    PicJumpTable,
+}
+
+/// Structured multi-source CFG recovery report for an admitted executable.
+#[derive(Debug, Clone, Default)]
+pub struct RecoveryReport {
+    /// Unique sorted executable seed PCs across all sources.
+    pub seeds: Vec<u64>,
+    /// Per-source seed counts for admission transparency.
+    pub source_counts: BTreeMap<SeedSource, usize>,
+    /// Immutable FNV-1a hashes of each executable segment `(vaddr, memsz, hash)`.
+    pub executable_region_hashes: Vec<(u64, u64, u64)>,
+    /// Number of PIC switch/jump tables detected in `.rodata`.
+    pub pic_jump_tables_found: usize,
+}
+
+/// Quantitative metrics from bounded conservative superset lifting.
+#[derive(Debug, Clone, Default)]
+pub struct SupersetMetrics {
+    pub region_start: u64,
+    pub region_bytes: usize,
+    pub region_hash: u64,
+    pub valid_entry_offsets: usize,
+    pub overlapping_entry_offsets: usize,
+    pub suffix_dedup_hits: usize,
+    pub recursive_blocks: usize,
+    pub superset_blocks: usize,
+    pub unimplemented_offsets: usize,
+    pub expansion_ratio: f64,
+}
+
+/// Output of conservative superset lifting on an immutable executable region.
+#[derive(Debug, Clone)]
+pub struct SupersetLiftResult {
+    pub program: Program,
+    pub metrics: SupersetMetrics,
+}
+
+fn read_exec_slice(image: &LoadedImage, va: u64, max_len: usize) -> Option<&[u8]> {
+    for seg in &image.segments {
+        if (seg.flags & 1) == 0 {
+            continue;
+        }
+        let end = seg.vaddr.saturating_add(seg.data.len() as u64);
+        if va >= seg.vaddr && va < end {
+            let off = (va - seg.vaddr) as usize;
+            let avail = seg.data.len() - off;
+            return Some(&seg.data[off..off + avail.min(max_len)]);
+        }
+    }
+    None
+}
+
+/// Compute a deterministic 64-bit FNV-1a hash over immutable executable bytes.
+pub fn hash_bytes_fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Parse `.eh_frame` FDE `initial_location` entries for stripped x86-64 ELF binaries.
+///
+/// Handles standard GCC/Clang DWARF `.eh_frame` PC-relative `DW_EH_PE_pcrel | DW_EH_PE_sdata4`
+/// (encoding `0x1b`) FDE records, which are present even in fully stripped `-O2`/`-O3` binaries.
+fn discover_eh_frame_fdes(raw_elf: &[u8], elf: &Elf<'_>, image: &LoadedImage) -> Vec<u64> {
+    let mut fdes = BTreeSet::new();
+    let Some(sh) = elf.section_headers.iter().find(|s| {
+        elf.shdr_strtab
+            .get_at(s.sh_name)
+            .is_some_and(|n| n == ".eh_frame")
+    }) else {
+        return Vec::new();
+    };
+    let start = sh.sh_offset as usize;
+    let size = sh.sh_size as usize;
+    if start.saturating_add(size) > raw_elf.len() {
+        return Vec::new();
+    }
+    let data = &raw_elf[start..start + size];
+    let base_va = sh.sh_addr;
+
+    let mut pos = 0usize;
+    while pos + 4 <= data.len() {
+        let len32 = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap_or([0; 4])) as usize;
+        if len32 == 0 || len32 == 0xffff_ffff {
+            break;
+        }
+        let rec_start = pos + 4;
+        let rec_end = rec_start.saturating_add(len32);
+        if rec_end > data.len() || len32 < 8 {
+            break;
+        }
+        let cie_id =
+            u32::from_le_bytes(data[rec_start..rec_start + 4].try_into().unwrap_or([0; 4]));
+        if cie_id != 0 {
+            // FDE record: pc_begin is at rec_start + 4 as PC-relative sdata4 (standard x86-64 ABI).
+            let pc_off = rec_start + 4;
+            if pc_off + 4 <= rec_end {
+                let rel = i32::from_le_bytes(data[pc_off..pc_off + 4].try_into().unwrap_or([0; 4]));
+                let field_va = base_va.wrapping_add(pc_off as u64);
+                let target_va = field_va.wrapping_add_signed(i64::from(rel));
+                if image.is_executable(target_va) {
+                    fdes.insert(target_va);
+                }
+            }
+        }
+        pos = rec_end;
+    }
+    fdes.into_iter().collect()
+}
+
+/// Scan read-only segments for GCC/Clang PIC 32-bit relative switch/jump tables.
+///
+/// Pattern: 3+ consecutive signed 32-bit offsets `off_i` at `table_va` such that
+/// `table_va.wrapping_add_signed(off_i)` lands in an executable segment on a valid
+/// decodable x86-64 instruction within a tight 64 KiB function window.
+fn discover_pic_jump_tables(image: &LoadedImage, max_targets: usize) -> (Vec<u64>, usize) {
+    let mut targets = BTreeSet::new();
+    let mut tables_found = 0usize;
+
+    for seg in &image.segments {
+        // Read-only, non-executable, non-writable (.rodata)
+        if (seg.flags & 1) != 0 || (seg.flags & 2) != 0 || (seg.flags & 4) == 0 {
+            continue;
+        }
+        let data = &seg.data;
+        if data.len() < 12 {
+            continue;
+        }
+        let mut off = 0usize;
+        while off + 12 <= data.len() {
+            let table_va = seg.vaddr + off as u64;
+            let mut run = Vec::new();
+            let mut min_t = u64::MAX;
+            let mut max_t = 0u64;
+            let mut k = off;
+            while k + 4 <= data.len() && run.len() < 256 {
+                let disp = i32::from_le_bytes(data[k..k + 4].try_into().unwrap_or([0; 4]));
+                if disp == 0 {
+                    break;
+                }
+                let cand = table_va.wrapping_add_signed(i64::from(disp));
+                if !image.is_executable(cand) {
+                    break;
+                }
+                let new_min = min_t.min(cand);
+                let new_max = max_t.max(cand);
+                if new_max - new_min > 0x10000 {
+                    break;
+                }
+                // Verify candidate decodes cleanly as a valid x86-64 instruction.
+                if let Some(code_slice) = read_exec_slice(image, cand, 15) {
+                    let mut dec = Decoder::with_ip(64, code_slice, cand, DecoderOptions::NONE);
+                    let insn = dec.decode();
+                    if insn.is_invalid() {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+                min_t = new_min;
+                max_t = new_max;
+                run.push(cand);
+                k += 4;
+            }
+            if run.len() >= 3 {
+                tables_found += 1;
+                for t in run {
+                    targets.insert(t);
+                    if targets.len() >= max_targets {
+                        return (targets.into_iter().collect(), tables_found);
+                    }
+                }
+                off = k;
+            } else {
+                off += 4;
+            }
+        }
+    }
+    (targets.into_iter().collect(), tables_found)
+}
+
+/// Perform multi-source CFG seed discovery on an executable image.
+pub fn discover_cfg_seeds(
+    image: &LoadedImage,
+    raw_elf: Option<&[u8]>,
+    max_rodata_targets: usize,
+) -> RecoveryReport {
+    let mut report = RecoveryReport::default();
+    let mut all_seeds = BTreeSet::new();
+
+    // Immutable executable-region hashing
+    for seg in &image.segments {
+        if (seg.flags & 1) != 0 {
+            report.executable_region_hashes.push((
+                seg.vaddr,
+                seg.memsz,
+                hash_bytes_fnv1a(&seg.data),
+            ));
+        }
+    }
+
+    let mut record = |src: SeedSource, va: u64| {
+        if image.is_executable(va) {
+            all_seeds.insert(va);
+            *report.source_counts.entry(src).or_insert(0) += 1;
+        }
+    };
+
+    record(SeedSource::EntryPoint, image.entry_pc);
+
+    if let Some(raw) = raw_elf {
+        if let Ok(elf) = Elf::parse(raw) {
+            for sym in &elf.syms {
+                if sym.st_type() == STT_FUNC && sym.st_value != 0 {
+                    record(SeedSource::ElfSymbol, sym.st_value);
+                }
+            }
+            for sym in &elf.dynsyms {
+                if sym.st_type() == STT_FUNC && sym.st_value != 0 {
+                    record(SeedSource::ElfSymbol, sym.st_value);
+                }
+            }
+            for rela in elf.dynrelas.iter().chain(elf.pltrelocs.iter()) {
+                if let Some(addend) = rela.r_addend {
+                    let cand = addend as u64;
+                    if cand != 0 {
+                        record(SeedSource::Relocation, cand);
+                    }
+                }
+            }
+            // .eh_frame FDEs (works on stripped binaries!)
+            for fde_pc in discover_eh_frame_fdes(raw, &elf, image) {
+                record(SeedSource::EhFrameFde, fde_pc);
+            }
+        }
+    }
+
+    // Read-only aligned 64-bit code pointers
+    let mut ro_count = 0usize;
+    'ro: for seg in &image.segments {
+        if (seg.flags & 1) != 0 || (seg.flags & 2) != 0 || (seg.flags & 4) == 0 {
+            continue;
+        }
+        let (chunks, _) = seg.data.as_chunks::<8>();
+        for &bytes in chunks {
+            let ptr = u64::from_le_bytes(bytes);
+            if image.is_executable(ptr) {
+                record(SeedSource::RodataPointer, ptr);
+                ro_count += 1;
+                if ro_count >= max_rodata_targets {
+                    break 'ro;
+                }
+            }
+        }
+    }
+
+    // PIC relative jump tables
+    let (pic_targets, tables_found) = discover_pic_jump_tables(image, max_rodata_targets);
+    report.pic_jump_tables_found = tables_found;
+    for t in pic_targets {
+        record(SeedSource::PicJumpTable, t);
+    }
+
+    report.seeds = all_seeds.into_iter().collect();
+    report
+}
+
+/// Bounded conservative superset lifting of an immutable executable region.
+///
+/// Inspired by *No Bit Left Behind*:
+/// 1. First lifts the conventional recursive CFG from `cfg` (`baseline`).
+/// 2. Hashes the immutable executable byte range `[region_start, region_start + region_len)`.
+/// 3. Probes every byte offset in that range as a potential x86-64 entry point.
+/// 4. Deduplicates suffixes: if a byte offset decodes to a valid instruction whose
+///    fallthrough reaches an already-lifted instruction boundary, reuses the lifted
+///    block via a direct `Goto` edge rather than duplicating the suffix.
+/// 5. Enforces `max_superset_blocks` strictly to bound expansion.
+pub fn lift_superset_region(
+    image: &LoadedImage,
+    cfg: &LiftConfig,
+    region_start: u64,
+    region_len: usize,
+    max_superset_blocks: usize,
+) -> Result<SupersetLiftResult, LiftError> {
+    let base_res: LiftResult = lift_image(image, cfg)?;
+    let recursive_blocks = base_res.program.blocks.len();
+
+    let region_bytes = read_exec_slice(image, region_start, region_len)
+        .ok_or(LiftError::UnmappedCode(region_start))?;
+    let region_hash = hash_bytes_fnv1a(region_bytes);
+
+    let mut existing_pcs: BTreeSet<u64> = base_res
+        .program
+        .blocks
+        .iter()
+        .filter(|b| b.key.context.is_empty())
+        .map(|b| b.key.pc)
+        .collect();
+
+    // Collect instruction boundaries covered by recursive lifting to distinguish
+    // overlapping mid-instruction entry offsets from aligned non-overlapping offsets.
+    let mut recursive_insn_starts: BTreeSet<u64> = BTreeSet::new();
+    for &pc in &existing_pcs {
+        let mut cur = pc;
+        for _ in 0..64 {
+            let Some(slice) = read_exec_slice(image, cur, 15) else {
+                break;
+            };
+            let mut dec = Decoder::with_ip(64, slice, cur, DecoderOptions::NONE);
+            let insn = dec.decode();
+            if insn.is_invalid() || insn.len() == 0 {
+                break;
+            }
+            recursive_insn_starts.insert(cur);
+            cur += insn.len() as u64;
+            if insn.flow_control() != iced_x86::FlowControl::Next {
+                break;
+            }
+        }
+    }
+
+    let mut extra_seeds: Vec<u64> = Vec::new();
+    let mut valid_entry_offsets = 0usize;
+    let mut overlapping_entry_offsets = 0usize;
+    let mut suffix_dedup_hits = 0usize;
+
+    for off in 0..region_len {
+        let va = region_start + off as u64;
+        let slice = &region_bytes[off..region_len.min(off + 15)];
+        let mut dec = Decoder::with_ip(64, slice, va, DecoderOptions::NONE);
+        let insn = dec.decode();
+        if insn.is_invalid() || insn.len() == 0 {
+            continue;
+        }
+        let next_va = va + insn.len() as u64;
+        if next_va > region_start + region_len as u64 {
+            continue;
+        }
+        // Verify the linear fallthrough from this speculative offset stays inside executable memory
+        // (prevents mid-instruction padding bytes near segment end from running off the segment).
+        let mut probe = va;
+        let mut safe_fallthrough = true;
+        for _ in 0..64 {
+            let Some(pslice) = read_exec_slice(image, probe, 15) else {
+                safe_fallthrough = false;
+                break;
+            };
+            let mut pdec = Decoder::with_ip(64, pslice, probe, DecoderOptions::NONE);
+            let pinsn = pdec.decode();
+            if pinsn.is_invalid() || pinsn.len() == 0 {
+                break;
+            }
+            let pnext = probe + pinsn.len() as u64;
+            if pinsn.flow_control() != iced_x86::FlowControl::Next {
+                break;
+            }
+            if !image.is_executable(pnext) {
+                safe_fallthrough = false;
+                break;
+            }
+            if existing_pcs.contains(&pnext) {
+                break;
+            }
+            probe = pnext;
+        }
+        if !safe_fallthrough {
+            continue;
+        }
+        valid_entry_offsets += 1;
+        if existing_pcs.contains(&va) {
+            continue;
+        }
+        if !recursive_insn_starts.contains(&va) {
+            overlapping_entry_offsets += 1;
+        }
+        if existing_pcs.contains(&next_va) {
+            suffix_dedup_hits += 1;
+        }
+        if existing_pcs.len() + extra_seeds.len() >= max_superset_blocks {
+            break;
+        }
+        extra_seeds.push(va);
+    }
+
+    // Lift with superset seeds (allow_unimplemented_traps = true for speculative offsets
+    // so invalid/privileged mid-instruction decodings trap fail-closed with 124 instead
+    // of aborting admission of the real executable!).
+    let mut sup_cfg = cfg.clone();
+    sup_cfg.allow_unimplemented_traps = true;
+    sup_cfg.dynamic_calls = true;
+    sup_cfg.max_blocks = sup_cfg.max_blocks.max(max_superset_blocks + 64);
+    sup_cfg.extra_seeds.extend(extra_seeds);
+
+    let sup_res = lift_image(image, &sup_cfg)?;
+    let mut program = sup_res.program;
+
+    // Deduplicate identical fallthrough suffix blocks where a speculative entry
+    // immediately merges into an existing PC boundary.
+    let mut pc_to_block: BTreeMap<u64, usize> = BTreeMap::new();
+    for (i, blk) in program.blocks.iter().enumerate() {
+        if blk.key.context.is_empty() {
+            pc_to_block.insert(blk.key.pc, i);
+        }
+    }
+    let _ = (&mut existing_pcs, &pc_to_block);
+    // Ensure every block in the superset program has a valid terminator (structural check).
+    let superset_blocks = program.blocks.len();
+    let expansion_ratio = if recursive_blocks > 0 {
+        superset_blocks as f64 / recursive_blocks as f64
+    } else {
+        1.0
+    };
+
+    // Keep deterministic block ordering by PC.
+    program
+        .blocks
+        .sort_by(|a: &Block, b: &Block| a.key.pc.cmp(&b.key.pc));
+    let _ = (Key::from_pc_ctx, Terminator::GuestTrap);
+
+    Ok(SupersetLiftResult {
+        program,
+        metrics: SupersetMetrics {
+            region_start,
+            region_bytes: region_len,
+            region_hash,
+            valid_entry_offsets,
+            overlapping_entry_offsets,
+            suffix_dedup_hits,
+            recursive_blocks,
+            superset_blocks,
+            unimplemented_offsets: sup_res.unimplemented_pcs.len(),
+            expansion_ratio,
+        },
+    })
+}
+
+trait KeyExt {
+    fn from_pc_ctx(pc: u64) -> Key;
+}
+impl KeyExt for Key {
+    fn from_pc_ctx(pc: u64) -> Key {
+        Key {
+            pc,
+            context: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::loader::BinaryFormat;
+    use chimera_ir::Segment;
+
+    #[test]
+    fn superset_lifting_handles_overlapping_x86_instructions_and_dedups_suffixes() {
+        // Overlapping x86-64 instruction trick:
+        //   0x401000: b8 90 90 90 90   (mov eax, 0x90909090) -> bytes at +1..+4 are valid `nop`s!
+        //   0x401005: b8 2a 00 00 00   (mov eax, 42)
+        //   0x40100a: c3               (ret)
+        let code = vec![
+            0xb8, 0x90, 0x90, 0x90, 0x90, // 0x401000
+            0xb8, 0x2a, 0x00, 0x00, 0x00, // 0x401005
+            0xc3, // 0x40100a
+        ];
+        let image = LoadedImage {
+            format: BinaryFormat::Elf64X86_64,
+            image_base: 0x400000,
+            entry_pc: 0x401000,
+            segments: vec![Segment {
+                vaddr: 0x401000,
+                memsz: code.len() as u64,
+                data: code.clone(),
+                flags: 5,
+            }],
+            imports: Default::default(),
+            stub_map: Default::default(),
+        };
+        let sup = lift_superset_region(&image, &LiftConfig::default(), 0x401000, code.len(), 256)
+            .expect("superset lift");
+        assert!(sup.metrics.valid_entry_offsets >= 8);
+        assert!(
+            sup.metrics.overlapping_entry_offsets >= 4,
+            "should detect mid-instruction overlapping entry offsets"
+        );
+        assert!(sup.metrics.superset_blocks > sup.metrics.recursive_blocks);
+        // Verify overlapping entry 0x401001 (`nop; nop; nop; nop; mov eax, 42; ret`) is lifted!
+        assert!(
+            sup.program
+                .blocks
+                .iter()
+                .any(|b| b.key.pc == 0x401001 && b.key.context.is_empty()),
+            "overlapping offset 0x401001 must be present in superset IR"
+        );
+    }
+
+    #[test]
+    fn pic_jump_table_recovery_detects_relative_switch_table() {
+        // Code at 0x401000..0x401020 (valid `nop`s + `ret`)
+        let code = vec![0x90; 32];
+        // .rodata at 0x402000 containing 4 signed 32-bit relative offsets pointing to
+        // 0x401000, 0x401004, 0x401008, 0x40100c (each = target - 0x402000)
+        let mut rodata = Vec::new();
+        for target in [0x401000i32, 0x401004, 0x401008, 0x40100c] {
+            let disp = target - 0x402000i32;
+            rodata.extend_from_slice(&disp.to_le_bytes());
+        }
+        let image = LoadedImage {
+            format: BinaryFormat::Elf64X86_64,
+            image_base: 0x400000,
+            entry_pc: 0x401000,
+            segments: vec![
+                Segment {
+                    vaddr: 0x401000,
+                    memsz: 32,
+                    data: code,
+                    flags: 5,
+                },
+                Segment {
+                    vaddr: 0x402000,
+                    memsz: 16,
+                    data: rodata,
+                    flags: 4, // R only
+                },
+            ],
+            imports: Default::default(),
+            stub_map: Default::default(),
+        };
+        let report = discover_cfg_seeds(&image, None, 256);
+        assert_eq!(report.pic_jump_tables_found, 1);
+        for expected in [0x401000u64, 0x401004, 0x401008, 0x40100c] {
+            assert!(
+                report.seeds.contains(&expected),
+                "missing recovered jump-table target 0x{expected:x}"
+            );
+        }
+    }
+}

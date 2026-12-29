@@ -1,0 +1,60 @@
+{
+  "schema": "canopus.v2.8.cdogs_android_apk.v1",
+  "device": {
+    "serial": "ZD2224M2ZX",
+    "model": "moto g51 5G",
+    "abi": "arm64-v8a",
+    "android_release": "12",
+    "sdk": 31,
+    "gpu": "Adreno (TM) 619",
+    "gles_driver": "/vendor/lib64/egl/libGLESv2_adreno.so"
+  },
+  "input_pe32_plus": {
+    "binary": "C-Dogs.SDL-2.3.2-win64/bin/cdogs-sdl.exe",
+    "recompiled_from_binary_only": true,
+    "sha256": "e99fa9fb20f9a9c9840bba96f169e917e06a4664d0f07297707397e384969d89"
+  },
+  "canopus_translation": {
+    "backend": "cranelift",
+    "target": "aarch64-linux-android",
+    "blocks": 50251,
+    "dispatch_entries": 50132,
+    "regions": 223,
+    "pic_jump_tables": 88,
+    "recovered_seeds": 4376,
+    "guest_so_sha256": "8c0f9d618e4dd9b0783dbb09f6e383f7ae959f37efec8e179b30388b573334bc"
+  },
+  "android_apk": {
+    "package": "dev.chimera.cdogs",
+    "activity": "dev.chimera.host.CanopusGameActivity",
+    "sdl2_version": "release-2.32.2",
+    "libsdl2_sha256": "51293fea395e14fdcda7979c80f05db167361bbe32bef2db3f196163ea28fb0c",
+    "sdl2_mixer_version": "release-2.8.1",
+    "libsdl2_mixer_sha256": "3835d70351c113488298eae1cbddd417e80d47b05ef3c1454e2228e2cfd0e118",
+    "assets_bundled": 3439,
+    "apk_size_bytes": 60235396,
+    "apk_sha256": "4669ec01ba254278616bfbaa7a82ef7d724189293b132eaca11b9268c6785146",
+    "zipalign_16kb_verified_post_sign": true
+  },
+  "live_verification": {
+    "installed_and_launched": true,
+    "pid_observed": 22022,
+    "renderer": "opengles2 (flags=0xa)",
+    "first_frame_presented": true,
+    "audio_init": "Mix_OpenAudioDevice(freq=44100, fmt=0x8010, ch=2, chunk=1024) -> 0",
+    "audio_flinger_receipt": "evidence/v2/cdogs-android/audio_flinger_excerpt.txt (FastMixer MIX_WRITE active, track 0 active, framesWritten=33169152+)",
+    "logcat_receipt": "evidence/v2/cdogs-android/logcat_excerpt.txt",
+    "screenshots": [
+      "evidence/v2/cdogs-android/cdogs_main_menu.png",
+      "evidence/v2/cdogs-android/cdogs_start_menu.png",
+      "evidence/v2/cdogs-android/cdogs_campaign_select.png",
+      "evidence/v2/cdogs-android/cdogs_sand_briefing.png",
+      "evidence/v2/cdogs-android/cdogs_player_join.png"
+    ],
+    "interactive_navigation_verified": "D-pad Down and SWITCH (KEYCODE_ENTER) navigated Main Menu -> Start -> Campaign -> Sand -> Press Fire to choose input device and join...",
+    "remaining_gaps": [
+      "Player join past 'Press Fire to choose input device and join...' did not trigger from touch FIRE (KEYCODE_SPACE) or SWITCH (KEYCODE_ENTER); Input.PlayerCodes0.button1 default keybind needs inspection/remapping",
+      "Active in-mission movement, weapon firing, in-game SFX/music triggers, and 5-minute active gameplay run not yet completed"
+    ]
+  }
+}

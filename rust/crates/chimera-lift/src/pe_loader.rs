@@ -720,7 +720,7 @@ impl LoaderState {
 
         let mut imports = Vec::with_capacity(pe.imports.len());
         for imp in &pe.imports {
-            let iat_va = actual_base.saturating_add(imp.rva as u64);
+            let iat_va = actual_base.saturating_add(imp.offset as u64);
             let sym = imp.name.as_ref();
 
             if let Some(dll_idx) = self.ensure_guest_dll_loaded(imp.dll)? {

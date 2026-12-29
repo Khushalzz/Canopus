@@ -242,6 +242,7 @@ fn syscall_id(service: &str) -> Option<u64> {
         "fstat" => Some(18),
         "brk" => Some(19),
         "clock_gettime" => Some(20),
+        "linux_raw" => Some(21),
         _ => None,
     }
 }

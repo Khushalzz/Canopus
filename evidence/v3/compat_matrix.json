@@ -1,0 +1,128 @@
+{
+  "schema": "canopus.v3.compat_matrix.v1",
+  "note": "qemu_aarch64_ms is emulated on x86-64 host and MUST NOT be interpreted as physical ARM64 hardware performance.",
+  "summary": {
+    "total": 10,
+    "passed": 7,
+    "held_out_total": 6,
+    "held_out_passed": 4,
+    "development_total": 4,
+    "development_passed": 3
+  },
+  "entries": [
+    {
+      "name": "siphash_arx",
+      "split": "development",
+      "format": "linux-elf-stripped",
+      "sha256": "8be661a93000892a",
+      "status": "PASS",
+      "compile_ms": 400.67,
+      "native_x86_ms": 1.03,
+      "qemu_aarch64_ms": 22.76,
+      "arm64_bytes": 1750280,
+      "output_preview": "SIPHASH=ecbd6ffa0bd98b7e"
+    },
+    {
+      "name": "bitscan_tree",
+      "split": "development",
+      "format": "linux-elf-stripped",
+      "sha256": "15f96d5c43788a05",
+      "status": "PASS",
+      "compile_ms": 398.52,
+      "native_x86_ms": 0.9,
+      "qemu_aarch64_ms": 15.7,
+      "arm64_bytes": 1748576,
+      "output_preview": "BITSCAN=5cae5dea71509b0c"
+    },
+    {
+      "name": "win_crc32_rle",
+      "split": "development",
+      "format": "windows-pe32+-stripped",
+      "sha256": "e8f89428c4d033cd",
+      "status": "PASS",
+      "compile_ms": 977.26,
+      "native_x86_ms": null,
+      "qemu_aarch64_ms": 71.59,
+      "arm64_bytes": 1794840,
+      "output_preview": "CRC_RAW=0x915afcee CRC_RLE=0x4a0db135"
+    },
+    {
+      "name": "prime_sieve",
+      "split": "held_out",
+      "format": "linux-elf-stripped",
+      "sha256": "08407d2eb818b4ae",
+      "status": "PASS",
+      "compile_ms": 787.25,
+      "native_x86_ms": 0.95,
+      "qemu_aarch64_ms": 23.79,
+      "arm64_bytes": 1750200,
+      "output_preview": "PRIMES=1229 SUM=5736396"
+    },
+    {
+      "name": "quicksort_int",
+      "split": "held_out",
+      "format": "linux-elf-stripped",
+      "sha256": "c40c83cb3a183561",
+      "status": "PASS",
+      "compile_ms": 795.49,
+      "native_x86_ms": 0.86,
+      "qemu_aarch64_ms": 17.43,
+      "arm64_bytes": 1754600,
+      "output_preview": "MIN=23 MAX=65488 HASH=2145cd3c5d8d88b6"
+    },
+    {
+      "name": "matmul_f64",
+      "split": "held_out",
+      "format": "linux-elf-stripped",
+      "sha256": "786f81c312698044",
+      "status": "FAIL_COMPILE",
+      "compile_ms": 5.9,
+      "error": "chimera-compile: lift error: unsupported x86-64 opcode at 0x40108c: [66]"
+    },
+    {
+      "name": "brainfuck_vm",
+      "split": "held_out",
+      "format": "linux-elf-stripped",
+      "sha256": "08e3a6b2987727e6",
+      "status": "FAIL_RUNTIME",
+      "compile_ms": 784.31,
+      "native_x86_ms": 0.87,
+      "qemu_aarch64_ms": 16.12,
+      "arm64_bytes": 1756264,
+      "output_preview": ""
+    },
+    {
+      "name": "json_tokenizer",
+      "split": "held_out",
+      "format": "linux-elf-stripped",
+      "sha256": "5a72a4c0a0081dc4",
+      "status": "PASS",
+      "compile_ms": 785.72,
+      "native_x86_ms": 0.9,
+      "qemu_aarch64_ms": 22.67,
+      "arm64_bytes": 1753264,
+      "output_preview": "STR=5 NUM=5 PUNCT=14"
+    },
+    {
+      "name": "crc32_rle_linux",
+      "split": "held_out",
+      "format": "linux-elf-stripped",
+      "sha256": "fc86d7865a7cbc03",
+      "status": "PASS",
+      "compile_ms": 793.06,
+      "native_x86_ms": 0.85,
+      "qemu_aarch64_ms": 23.02,
+      "arm64_bytes": 1748888,
+      "output_preview": "CRC32=5526a720"
+    },
+    {
+      "name": "sha256_bench",
+      "split": "development",
+      "format": "linux-elf-stripped",
+      "sha256": "db82dc2dbe0ccd38",
+      "status": "FAIL_COMPILE",
+      "compile_ms": 6.3,
+      "error": "chimera-compile: lift error: unsupported x86-64 opcode at 0x4010c7: [66]"
+    }
+  ]
+}

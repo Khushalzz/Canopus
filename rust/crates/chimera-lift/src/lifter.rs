@@ -931,8 +931,33 @@ pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, L
                     }
                 }
                 Op::Syscall => {
-                    let status = bb.read_reg(Reg64::Rdi, 64);
-                    break Terminator::Exit { status };
+                    if cfg.linux_runtime && !cfg.dynamic_calls && image.is_executable(next_pc) {
+                        let nr = bb.read_reg(Reg64::Rax, 64);
+                        let a0 = bb.read_reg(Reg64::Rdi, 64);
+                        let a1 = bb.read_reg(Reg64::Rsi, 64);
+                        let a2 = bb.read_reg(Reg64::Rdx, 64);
+                        let a3 = bb.read_reg(Reg64::R10, 64);
+                        let a4 = bb.read_reg(Reg64::R8, 64);
+                        let next_key = Key {
+                            pc: next_pc,
+                            context: key.context.clone(),
+                        };
+                        if visited.insert(next_key.clone()) {
+                            queue.push_back(next_key.clone());
+                        }
+                        break Terminator::Syscall {
+                            service: "linux_raw".into(),
+                            args: vec![nr, a0, a1, a2, a3, a4],
+                            result_reg: "rax".into(),
+                            set_regs: Vec::new(),
+                            undef_regs: Vec::new(),
+                            undef_flags: Vec::new(),
+                            next: next_key,
+                        };
+                    } else {
+                        let status = bb.read_reg(Reg64::Rdi, 64);
+                        break Terminator::Exit { status };
+                    }
                 }
                 Op::Hlt => {
                     break Terminator::GuestTrap;

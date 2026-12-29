@@ -1145,6 +1145,20 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
             chimera_rt_store(vm, a1 + 8, 8, (uint64_t)(int64_t)ts.tv_nsec, pc);
             return 0;
         }
+        case 21: { /* linux_raw(nr=a0, rdi=a1, rsi=a2, rdx=a3, r10=a4, r8=a5) */
+            switch (a0) {
+                case 0: return chimera_rt_syscall(vm, 2, a1, a2, a3, 0, 0, 0, pc); /* read */
+                case 1: return chimera_rt_syscall(vm, 1, a1, a2, a3, 0, 0, 0, pc); /* write */
+                case 9: return chimera_rt_syscall(vm, 3, a1, a2, a3, a4, a5, 0, pc); /* mmap */
+                case 11: return 0; /* munmap */
+                case 12: return chimera_rt_syscall(vm, 19, a1, 0, 0, 0, 0, 0, pc); /* brk */
+                case 39: return 1; /* getpid */
+                case 60: case 231: _exit((int)(a1 & 0xffULL)); /* exit / exit_group */
+                case 158: return chimera_rt_syscall(vm, 4, a1, a2, 0, 0, 0, 0, pc); /* arch_prctl */
+                case 218: return 1; /* set_tid_address */
+                default: _exit((int)(a1 & 0xffULL)); /* legacy micro-test exit(rdi) fallback */
+            }
+        }
         default:
             chimera_rt_fault(124, pc, "service");
             return -38;

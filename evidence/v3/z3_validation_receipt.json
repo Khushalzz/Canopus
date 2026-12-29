@@ -1,0 +1,253 @@
+{
+  "schema": "canopus-v3-validation-receipt-1.0",
+  "solver": "Z3 5.5.0",
+  "semantic_model_version": "canopus-v3-qfbv-1.0",
+  "unopt_ir": "/tmp/canopus_v3_demo_b/win_unopt.ir.json",
+  "opt_ir": "/tmp/canopus_v3_demo_b/win_opt.ir.json",
+  "timeout_ms": 2000,
+  "assumptions": [
+    "Block-level pure register/flag/ALU QF_BV fragment",
+    "Live-out flag mask computed by conservative backward dataflow over CFG",
+    "Memory/FP/vector/syscall blocks classified explicitly as UNMODELED"
+  ],
+  "summary": {
+    "UNSAT": 11,
+    "SAT": 0,
+    "UNKNOWN": 0,
+    "UNMODELED": 27
+  },
+  "negative_control": {
+    "description": "Negative control: deliberate wrong constant (+5 vs +6)",
+    "expected": "SAT",
+    "observed": "SAT",
+    "passed": true,
+    "formula_sha256": "4ba9d4ca0ff536a42230059a1fa47505b587011a4c2002de4ebc90b34bb2ecb0"
+  },
+  "blocks": [
+    {
+      "pc": "0x140001090",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x140001000",
+      "outcome": "UNSAT",
+      "formula_sha256": "299b9bbb5aeda16eeb9435fb6dedd0878ab7e48d517de48380f3a04a5f849c2e",
+      "live_flags_checked": [
+        "AF",
+        "PF"
+      ],
+      "solve_ms": 1.1
+    },
+    {
+      "pc": "0x140001050",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x1400010a8",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x1400010b7",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x140001044",
+      "outcome": "UNSAT",
+      "formula_sha256": "bad8c5a095d1c4a29ec309e1fa16df4a9ba287326bfdb0ce088800bce09c34dc",
+      "live_flags_checked": [
+        "AF",
+        "CF",
+        "OF",
+        "PF",
+        "SF",
+        "ZF"
+      ],
+      "solve_ms": 0.13
+    },
+    {
+      "pc": "0x140001004",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x140001060",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x14000107e",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x1400010bd",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x140001041",
+      "outcome": "UNSAT",
+      "formula_sha256": "c0367fe5e43847087a0fd67f30c8ac1acd660802c4e29a0dfa83c7812c4a4d1d",
+      "live_flags_checked": [
+        "AF",
+        "CF",
+        "OF",
+        "PF",
+        "SF",
+        "ZF"
+      ],
+      "solve_ms": 0.12
+    },
+    {
+      "pc": "0x140001020",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x140001038",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x1400010d3",
+      "outcome": "UNSAT",
+      "formula_sha256": "de709863845d6ba412d1a18818ecd76c84ad94ceffc1fb36d0c9aaf7326d238e",
+      "live_flags_checked": [
+        "AF",
+        "PF"
+      ],
+      "solve_ms": 0.11
+    },
+    {
+      "pc": "0x140001010",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x14000126b",
+      "outcome": "UNSAT",
+      "formula_sha256": "7c9e0d166725e77429d8209710967d31f262858b7f7d9a4fd1debdf7046fe722",
+      "live_flags_checked": [
+        "AF",
+        "PF"
+      ],
+      "solve_ms": 0.1
+    },
+    {
+      "pc": "0x1400010de",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x140001162",
+      "outcome": "UNSAT",
+      "formula_sha256": "cdd19662e8f453faabd55ceee1eecbb9038fdf6d9ac3ae96e077bb7e38579605",
+      "live_flags_checked": [
+        "AF",
+        "PF"
+      ],
+      "solve_ms": 0.1
+    },
+    {
+      "pc": "0x140001144",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x1400010f0",
+      "outcome": "UNSAT",
+      "formula_sha256": "dba0063aac756c4e2225e97de44185116711318fb13eaccd70dfd8436fedfd45",
+      "live_flags_checked": [
+        "AF"
+      ],
+      "solve_ms": 0.1
+    },
+    {
+      "pc": "0x14000116c",
+      "outcome": "UNSAT",
+      "formula_sha256": "a4ebf46977fe530ae799c739b65bc0f7bcb48a6b9f9135df0c919f74052dcff8",
+      "live_flags_checked": [
+        "AF",
+        "PF"
+      ],
+      "solve_ms": 0.1
+    },
+    {
+      "pc": "0x14000111a",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x140001179",
+      "outcome": "UNSAT",
+      "formula_sha256": "1e172626b6996dc5e7eb429b5db86a1e76203ed30f3097c03aebab6edc621f20",
+      "live_flags_checked": [
+        "AF",
+        "PF"
+      ],
+      "solve_ms": 0.1
+    },
+    {
+      "pc": "0x140001100",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x140001123",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x140001188",
+      "outcome": "UNSAT",
+      "formula_sha256": "a3bf1a498333969b2e22bd7d72a052d538829588c1a17d1a0bee543290a1e427",
+      "live_flags_checked": [
+        "AF",
+        "PF"
+      ],
+      "solve_ms": 0.09
+    },
+    {
+      "pc": "0x140001261",
+      "outcome": "UNSAT",
+      "formula_sha256": "3a52e4fc29061c2de9d591efb6c7352359e281e8001d9a14a591518d9c340db3",
+      "live_flags_checked": [
+        "AF",
+        "PF"
+      ],
+      "solve_ms": 0.08
+    },
+    {
+      "pc": "0x14000110c",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x14000113a",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x140001195",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x140001150",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x1400011b0",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x1400011c4",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x1400011e8",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x1400011fc",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x140001226",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x140001246",
+      "outcome": "UNMODELED"
+    },
+    {
+      "pc": "0x140001254",
+      "outcome": "UNMODELED"
+    }
+  ]
+}

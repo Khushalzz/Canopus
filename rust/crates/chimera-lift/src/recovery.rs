@@ -238,27 +238,32 @@ pub fn discover_cfg_seeds(
 
     if let Some(raw) = raw_elf {
         if let Ok(elf) = Elf::parse(raw) {
+            let load_bias = if elf.header.e_type == goblin::elf::header::ET_DYN {
+                image.entry_pc.wrapping_sub(elf.header.e_entry)
+            } else {
+                0
+            };
             for sym in &elf.syms {
                 if sym.st_type() == STT_FUNC && sym.st_value != 0 {
-                    record(SeedSource::ElfSymbol, sym.st_value);
+                    record(SeedSource::ElfSymbol, sym.st_value.wrapping_add(load_bias));
                 }
             }
             for sym in &elf.dynsyms {
                 if sym.st_type() == STT_FUNC && sym.st_value != 0 {
-                    record(SeedSource::ElfSymbol, sym.st_value);
+                    record(SeedSource::ElfSymbol, sym.st_value.wrapping_add(load_bias));
                 }
             }
             for rela in elf.dynrelas.iter().chain(elf.pltrelocs.iter()) {
                 if let Some(addend) = rela.r_addend {
-                    let cand = addend as u64;
+                    let cand = (addend as u64).wrapping_add(load_bias);
                     if cand != 0 {
                         record(SeedSource::Relocation, cand);
                     }
                 }
             }
-            // .eh_frame FDEs (works on stripped binaries!)
+            // .eh_frame FDEs (works on stripped PIE and non-PIE binaries!)
             for fde_pc in discover_eh_frame_fdes(raw, &elf, image) {
-                record(SeedSource::EhFrameFde, fde_pc);
+                record(SeedSource::EhFrameFde, fde_pc.wrapping_add(load_bias));
             }
         }
     }

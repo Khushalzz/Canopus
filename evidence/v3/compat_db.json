@@ -1,0 +1,194 @@
+{
+  "schema": "canopus.v3.compat_db.v1",
+  "issues": {
+    "opcode:psrl": {
+      "root_cause_key": "opcode:psrl",
+      "category": "LIFT_UNSUPPORTED_OPCODE",
+      "status": "OPEN",
+      "first_seen_phase": "baseline_before_fix",
+      "affected_binaries": [
+        "sha256_bench"
+      ],
+      "sample_disasm": "4010c2:\t66 0f 71 d2 08       \tpsrlw  $0x8,%xmm2",
+      "sample_raw_bytes": "66",
+      "hint": "Generalize in rust/crates/chimera-lift/src/iced_lower.rs for Mnemonic::Psrl"
+    },
+    "opcode:rol": {
+      "root_cause_key": "opcode:rol",
+      "category": "LIFT_UNSUPPORTED_OPCODE",
+      "status": "RESOLVED",
+      "first_seen_phase": "baseline_before_fix",
+      "affected_binaries": [
+        "siphash_arx"
+      ],
+      "sample_disasm": "40108e:\t48 c1 c0 0d          \trol    $0xd,%rax",
+      "sample_raw_bytes": "48, c1, c0, 0d",
+      "hint": "Generalize in rust/crates/chimera-lift/src/iced_lower.rs for Mnemonic::Rol",
+      "resolved_in_phase": "after_generalized_fix"
+    },
+    "opcode:bsr": {
+      "root_cause_key": "opcode:bsr",
+      "category": "LIFT_UNSUPPORTED_OPCODE",
+      "status": "RESOLVED",
+      "first_seen_phase": "baseline_before_fix",
+      "affected_binaries": [
+        "bitscan_tree"
+      ],
+      "sample_disasm": "401082:\t48 0f bd f8          \tbsr    %rax,%rdi",
+      "sample_raw_bytes": "48, 0f, bd",
+      "hint": "Generalize in rust/crates/chimera-lift/src/iced_lower.rs for Mnemonic::Bsr",
+      "resolved_in_phase": "after_iteration_2"
+    },
+    "opcode:packusw": {
+      "root_cause_key": "opcode:packusw",
+      "category": "LIFT_UNSUPPORTED_OPCODE",
+      "status": "OPEN",
+      "first_seen_phase": "after_generalized_fix",
+      "affected_binaries": [
+        "sha256_bench"
+      ],
+      "sample_disasm": "4010c7:\t66 0f 67 d9          \tpackuswb %xmm1,%xmm3",
+      "sample_raw_bytes": "66",
+      "hint": "Generalize in rust/crates/chimera-lift/src/iced_lower.rs for Mnemonic::Packusw"
+    },
+    "compile_error": {
+      "root_cause_key": "compile_error",
+      "category": "COMPILE_OR_LINK_ERROR",
+      "status": "RESOLVED",
+      "first_seen_phase": "after_generalized_fix",
+      "affected_binaries": [
+        "bitscan_tree"
+      ],
+      "sample_disasm": null,
+      "sample_raw_bytes": null,
+      "hint": null,
+      "resolved_in_phase": "after_iteration_2"
+    }
+  },
+  "runs": [
+    {
+      "phase": "baseline_before_fix",
+      "timestamp_utc": "2026-12-28T17:01:45.516009+00:00",
+      "total": 3,
+      "passed": 0,
+      "failed": 3,
+      "results": [
+        {
+          "binary": "sha256_bench",
+          "sha256": "db82dc2dbe0ccd38",
+          "status": "FAIL",
+          "category": "LIFT_UNSUPPORTED_OPCODE",
+          "root_cause_key": "opcode:psrl",
+          "pc": "0x4010c2",
+          "raw_bytes": "66",
+          "disasm": "4010c2:\t66 0f 71 d2 08       \tpsrlw  $0x8,%xmm2",
+          "mnemonic": "psrlw",
+          "hint": "Generalize in rust/crates/chimera-lift/src/iced_lower.rs for Mnemonic::Psrl",
+          "stderr": "chimera-compile: lift error: unsupported x86-64 opcode at 0x4010c2: [66]"
+        },
+        {
+          "binary": "siphash_arx",
+          "sha256": "8be661a93000892a",
+          "status": "FAIL",
+          "category": "LIFT_UNSUPPORTED_OPCODE",
+          "root_cause_key": "opcode:rol",
+          "pc": "0x40108e",
+          "raw_bytes": "48, c1, c0, 0d",
+          "disasm": "40108e:\t48 c1 c0 0d          \trol    $0xd,%rax",
+          "mnemonic": "rol",
+          "hint": "Generalize in rust/crates/chimera-lift/src/iced_lower.rs for Mnemonic::Rol",
+          "stderr": "chimera-compile: lift error: unsupported x86-64 opcode at 0x40108e: [48, c1, c0, 0d]"
+        },
+        {
+          "binary": "bitscan_tree",
+          "sha256": "15f96d5c43788a05",
+          "status": "FAIL",
+          "category": "LIFT_UNSUPPORTED_OPCODE",
+          "root_cause_key": "opcode:bsr",
+          "pc": "0x401082",
+          "raw_bytes": "48, 0f, bd",
+          "disasm": "401082:\t48 0f bd f8          \tbsr    %rax,%rdi",
+          "mnemonic": "bsr",
+          "hint": "Generalize in rust/crates/chimera-lift/src/iced_lower.rs for Mnemonic::Bsr",
+          "stderr": "chimera-compile: lift error: unsupported x86-64 opcode at 0x401082: [48, 0f, bd]"
+        }
+      ]
+    },
+    {
+      "phase": "after_generalized_fix",
+      "timestamp_utc": "2026-12-28T17:07:52.405482+00:00",
+      "total": 3,
+      "passed": 1,
+      "failed": 2,
+      "results": [
+        {
+          "binary": "sha256_bench",
+          "sha256": "db82dc2dbe0ccd38",
+          "status": "FAIL",
+          "category": "LIFT_UNSUPPORTED_OPCODE",
+          "root_cause_key": "opcode:packusw",
+          "pc": "0x4010c7",
+          "raw_bytes": "66",
+          "disasm": "4010c7:\t66 0f 67 d9          \tpackuswb %xmm1,%xmm3",
+          "mnemonic": "packuswb",
+          "hint": "Generalize in rust/crates/chimera-lift/src/iced_lower.rs for Mnemonic::Packusw",
+          "stderr": "chimera-compile: lift error: unsupported x86-64 opcode at 0x4010c7: [66]"
+        },
+        {
+          "binary": "siphash_arx",
+          "sha256": "8be661a93000892a",
+          "status": "PASS",
+          "native_rc": 0,
+          "aarch64_rc": 0,
+          "stdout_sha256": "7556c9c59fc1378e"
+        },
+        {
+          "binary": "bitscan_tree",
+          "sha256": "15f96d5c43788a05",
+          "status": "FAIL",
+          "category": "COMPILE_OR_LINK_ERROR",
+          "root_cause_key": "compile_error",
+          "stderr": "chimera-compile: unsupported bit_op lzcnt"
+        }
+      ]
+    },
+    {
+      "phase": "after_iteration_2",
+      "timestamp_utc": "2026-12-28T17:10:06.110689+00:00",
+      "total": 3,
+      "passed": 2,
+      "failed": 1,
+      "results": [
+        {
+          "binary": "sha256_bench",
+          "sha256": "db82dc2dbe0ccd38",
+          "status": "FAIL",
+          "category": "LIFT_UNSUPPORTED_OPCODE",
+          "root_cause_key": "opcode:packusw",
+          "pc": "0x4010c7",
+          "raw_bytes": "66",
+          "disasm": "4010c7:\t66 0f 67 d9          \tpackuswb %xmm1,%xmm3",
+          "mnemonic": "packuswb",
+          "hint": "Generalize in rust/crates/chimera-lift/src/iced_lower.rs for Mnemonic::Packusw",
+          "stderr": "chimera-compile: lift error: unsupported x86-64 opcode at 0x4010c7: [66]"
+        },
+        {
+          "binary": "siphash_arx",
+          "sha256": "8be661a93000892a",
+          "status": "PASS",
+          "native_rc": 0,
+          "aarch64_rc": 0,
+          "stdout_sha256": "7556c9c59fc1378e"
+        },
+        {
+          "binary": "bitscan_tree",
+          "sha256": "15f96d5c43788a05",
+          "status": "PASS",
+          "native_rc": 0,
+          "aarch64_rc": 0,
+          "stdout_sha256": "d98169fcf59585bc"
+        }
+      ]
+    }
+  ]
+}

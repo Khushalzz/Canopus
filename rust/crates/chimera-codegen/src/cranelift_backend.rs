@@ -297,7 +297,9 @@ fn declare_rt_funcs(module: &mut ObjectModule) -> Result<RtFuncs, String> {
         )?,
         syscall: decl(
             "chimera_rt_syscall",
-            &[i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t],
+            &[
+                i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t,
+            ],
             Some(i64t),
         )?,
         dispatch_stub: decl("chimera_rt_dispatch_stub", &[i64t, i64t, i64t], Some(i64t))?,
@@ -2720,7 +2722,7 @@ where
             } => {
                 let sid = syscall_id(service)
                     .ok_or_else(|| format!("unsupported Cranelift syscall {service}"))?;
-                let mut call_args = Vec::with_capacity(10);
+                let mut call_args = Vec::with_capacity(11);
                 call_args.push(vm_ptr);
                 call_args.push(b.ins().iconst(types::I64, sid as i64));
                 for i in 0..7 {
@@ -2731,6 +2733,7 @@ where
                     }
                 }
                 call_args.push(b.ins().iconst(types::I64, pc as i64));
+                call_args.push(b.ins().iconst(types::I64, next.pc as i64));
                 let call = b.ins().call(fn_syscall, &call_args);
                 let rv = b.inst_results(call)[0];
                 let ridx = *reg_map
@@ -3046,15 +3049,13 @@ pub fn link_native_binary_with_opts(
         } else {
             cmd.arg("-pie");
         }
-        cmd.arg("-lm");
     } else {
-        cmd.args(["-O2", "-Wl,--build-id=none"]);
+        cmd.args(["-O2", "-pthread", "-Wl,--build-id=none"]);
         if opts.shared_lib {
             cmd.args(["-shared", "-fPIC", "-DCHIMERA_BUILD_SHARED"]);
         } else if opts.extra_libs.is_empty() {
             cmd.arg("-static");
         }
-        cmd.arg("-lm");
     }
     let inc_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
     cmd.arg("-I").arg(inc_dir);
@@ -3074,6 +3075,12 @@ pub fn link_native_binary_with_opts(
     }
     for lib in &opts.extra_libs {
         cmd.arg(format!("-l{lib}"));
+    }
+    if !is_zig {
+        cmd.arg("-lm");
+        if !target.is_android() {
+            cmd.arg("-lpthread");
+        }
     }
     cmd.arg("-o").arg(out_path);
     let out = cmd

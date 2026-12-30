@@ -3001,6 +3001,24 @@ int canopus_guest_run(int argc, char **argv, void *bridge_ctx) {
             )
             .unwrap();
             writeln!(c, "    }}").unwrap();
+        } else if let Some(&rsp_idx) = reg_map.get("rsp").or_else(|| reg_map.get("sp")) {
+            writeln!(
+                c,
+                "    if (CHIMERA_STACK_SIZE >= 32ULL && vm.regs[{rsp_idx}][0] == CHIMERA_STACK_BASE + CHIMERA_STACK_SIZE) {{"
+            )
+            .unwrap();
+            writeln!(c, "        vm.regs[{rsp_idx}][0] -= 16ULL;").unwrap();
+            writeln!(
+                c,
+                "        chimera_rt_store(&vm, vm.regs[{rsp_idx}][0], 8, CHIMERA_CALLBACK_RET_PC, CHIMERA_ENTRY_PC);"
+            )
+            .unwrap();
+            writeln!(
+                c,
+                "        chimera_rt_shadow_push(&vm, CHIMERA_CALLBACK_RET_PC, vm.regs[{rsp_idx}][0], CHIMERA_ENTRY_PC);"
+            )
+            .unwrap();
+            writeln!(c, "    }}").unwrap();
         }
     }
 

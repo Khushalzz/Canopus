@@ -1063,14 +1063,19 @@ int chimera_vulkan_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc,
             || gci.sType != VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO
             || gci.pNext != 0
             || gci.queueCreateInfoCount == 0 || gci.queueCreateInfoCount > 8U
-            || gci.enabledLayerCount > 0 || gci.enabledExtensionCount > 0
-            || gci.pEnabledFeatures != 0) {
+            || gci.enabledLayerCount > 0 || gci.enabledExtensionCount > 0) {
             res = VK_ERROR_INITIALIZATION_FAILED;
             snprintf(detail, sizeof(detail), "invalid_device_create_info");
         } else {
             HostVkDeviceQueueCreateInfo hqi[8];
             float prios[8][16];
+            uint32_t hfeatures[55];
             int q_ok = 1;
+            if (gci.pEnabledFeatures != 0) {
+                if (!vk_guest_read(vm, gci.pEnabledFeatures, hfeatures, sizeof(hfeatures), pc)) {
+                    q_ok = 0;
+                }
+            }
             for (uint32_t i = 0; i < gci.queueCreateInfoCount; i++) {
                 GuestVkDeviceQueueCreateInfo gq;
                 if (!vk_guest_read(vm, gci.pQueueCreateInfos + (uint64_t)i * sizeof(gq), &gq, sizeof(gq), pc)
@@ -1097,6 +1102,7 @@ int chimera_vulkan_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc,
                 hci.flags = gci.flags;
                 hci.queueCreateInfoCount = gci.queueCreateInfoCount;
                 hci.pQueueCreateInfos = hqi;
+                hci.pEnabledFeatures = gci.pEnabledFeatures ? hfeatures : NULL;
                 HostVkDevice hdev = NULL;
                 res = g_vk.vkCreateDevice((HostVkPhysicalDevice)(uintptr_t)pe->host_handle, &hci, NULL, &hdev);
                 if (res == VK_SUCCESS && hdev) {
@@ -1141,7 +1147,7 @@ int chimera_vulkan_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc,
             || !vk_guest_read(vm, a[1], &gci, sizeof(gci), pc)
             || gci.sType != VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO
             || gci.pNext != 0
-            || gci.size == 0 || gci.size > (64ULL * 1024ULL * 1024ULL)
+            || gci.size == 0 || gci.size > (256ULL * 1024ULL * 1024ULL)
             || gci.queueFamilyIndexCount > 16U) {
             res = VK_ERROR_INITIALIZATION_FAILED;
         } else {
@@ -1201,7 +1207,7 @@ int chimera_vulkan_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc,
             || !vk_guest_read(vm, a[1], &gai, sizeof(gai), pc)
             || gai.sType != VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO
             || gai.pNext != 0
-            || gai.allocationSize == 0 || gai.allocationSize > (64ULL * 1024ULL * 1024ULL)) {
+            || gai.allocationSize == 0 || gai.allocationSize > (256ULL * 1024ULL * 1024ULL)) {
             res = VK_ERROR_INITIALIZATION_FAILED;
         } else {
             HostVkMemoryAllocateInfo hai;
@@ -1253,7 +1259,7 @@ int chimera_vulkan_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc,
             uint64_t off = a[2];
             uint64_t req_sz = a[3];
             uint64_t actual_sz = (req_sz == VK_WHOLE_SIZE) ? (me->alloc_size > off ? me->alloc_size - off : 0) : req_sz;
-            if (actual_sz == 0 || off > me->alloc_size || actual_sz > me->alloc_size - off || actual_sz > (16ULL * 1024ULL * 1024ULL)) {
+            if (actual_sz == 0 || off > me->alloc_size || actual_sz > me->alloc_size - off || actual_sz > (256ULL * 1024ULL * 1024ULL)) {
                 res = VK_ERROR_MEMORY_MAP_FAILED;
             } else {
                 void *hptr = NULL;

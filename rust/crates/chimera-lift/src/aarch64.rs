@@ -1694,6 +1694,24 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                     }
                     pc = next_pc;
                     continue;
+                } else if size == 0 || size == 1 {
+                    // 8-bit Bt or 16-bit Ht
+                    let bits: u8 = if size == 0 { 8 } else { 16 };
+                    if is_load {
+                        let raw_val = gb.load(addr, bits);
+                        let val32 = gb.resize(raw_val, 32);
+                        let v = vfresh(&mut gb, &mut next_vtmp);
+                        gb.effects.push(Effect::VMovD { out: v, src: val32 });
+                        write_v(&mut gb, rt, v);
+                    } else {
+                        let v = read_v(&mut gb, &mut next_vtmp, rt);
+                        let d = gb.fresh(Ty::Bits(32));
+                        gb.effects.push(Effect::VExtractD { out: d, src: v });
+                        let val = gb.resize(Gb::atom(d), bits);
+                        gb.store(addr, val);
+                    }
+                    pc = next_pc;
+                    continue;
                 }
             }
 
@@ -1847,8 +1865,8 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                 }
             }
 
-            // AdvSIMD scalar FCVTZS Sd/Dd, Sn/Dn (float -> signed int in FP reg)
-            if insn & 0x7fbf_fc00 == 0x5ea1_b800 {
+            // AdvSIMD scalar FCVTZS/FCVTZU Sd/Dd, Sn/Dn (float -> signed/unsigned int in FP reg)
+            if insn & 0x5fbf_fc00 == 0x5ea1_b800 {
                 let sz = (insn >> 22) & 1; // 0 = f32->i32, 1 = f64->i64
                 let rn = ((insn >> 5) & 31) as u8;
                 let rd = (insn & 31) as u8;
@@ -2197,7 +2215,66 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                 }
             }
 
-            // Scalar FP <-> Integer conversions & FMOV GPR<->FP: SCVTF, FCVTZS, FMOV
+            // Scalar fixed-point to FP conversion: SCVTF (fixed-point, scalar)
+            // Encoding: sf 0 0 11110 ftype 0 00 010 scale[5:0] Rn Rd
+            if insn & 0x5f3f_0000 == 0x1e02_0000 {
+                let sf = (insn >> 31) & 1 == 1;
+                let ftype = (insn >> 22) & 3;
+                let scale = ((insn >> 10) & 0x3f) as i32;
+                let fbits = 64 - scale;
+                let rn = ((insn >> 5) & 31) as u8;
+                let rd = (insn & 31) as u8;
+                let int_bits = if sf { 64 } else { 32 };
+                if (ftype == 0 || ftype == 1) && fbits > 0 && fbits <= 64 {
+                    let iv = read_x(&mut gb, rn, int_bits, false);
+                    let zero_v = vfresh(&mut gb, &mut next_vtmp);
+                    gb.effects.push(Effect::VConst {
+                        out: zero_v,
+                        data: vec![0u8; 16],
+                    });
+                    let conv = vfresh(&mut gb, &mut next_vtmp);
+                    let scale_v = vfresh(&mut gb, &mut next_vtmp);
+                    let out = vfresh(&mut gb, &mut next_vtmp);
+                    if ftype == 1 {
+                        gb.effects.push(Effect::VF64FromInt {
+                            out: conv,
+                            dst: zero_v,
+                            src: iv,
+                        });
+                        let factor: f64 = 2.0_f64.powi(-fbits);
+                        let mut data = vec![0u8; 16];
+                        data[..8].copy_from_slice(&factor.to_le_bytes());
+                        gb.effects.push(Effect::VConst { out: scale_v, data });
+                        gb.effects.push(Effect::VF64Bin {
+                            out,
+                            fop: "mul".into(),
+                            lhs: conv,
+                            rhs: scale_v,
+                        });
+                    } else {
+                        gb.effects.push(Effect::VF32FromInt {
+                            out: conv,
+                            dst: zero_v,
+                            src: iv,
+                        });
+                        let factor: f32 = 2.0_f32.powi(-fbits);
+                        let mut data = vec![0u8; 16];
+                        data[..4].copy_from_slice(&factor.to_le_bytes());
+                        gb.effects.push(Effect::VConst { out: scale_v, data });
+                        gb.effects.push(Effect::VF32Bin {
+                            out,
+                            fop: "mul".into(),
+                            lhs: conv,
+                            rhs: scale_v,
+                        });
+                    }
+                    write_v(&mut gb, rd, out);
+                    pc = next_pc;
+                    continue;
+                }
+            }
+
+            // Scalar FP <-> Integer conversions & FMOV GPR<->FP: SCVTF, FCVTZS, FCVTNS, FCVTPS, FCVTMS, FMOV
             if insn & 0x5f20_fc00 == 0x1e20_0000 {
                 let sf = (insn >> 31) & 1 == 1;
                 let ftype = (insn >> 22) & 3;
@@ -2231,6 +2308,31 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                                 });
                             }
                             write_v(&mut gb, rd, out);
+                            pc = next_pc;
+                            continue;
+                        }
+                        (0, 0) | (1, 0) | (2, 0) if ftype == 1 => {
+                            // FCVTNS (rmode=0 -> nearest/0), FCVTPS (rmode=1 -> +inf/2), FCVTMS (rmode=2 -> -inf/1)
+                            let fv = read_v(&mut gb, &mut next_vtmp, rn);
+                            let mode: u8 = match rmode {
+                                0 => 0,
+                                1 => 2,
+                                _ => 1,
+                            };
+                            let rounded = vfresh(&mut gb, &mut next_vtmp);
+                            gb.effects.push(Effect::VF64Round {
+                                out: rounded,
+                                dst: fv,
+                                src: fv,
+                                mode,
+                            });
+                            let out = gb.fresh(Ty::Bits(int_bits));
+                            gb.effects.push(Effect::VF64ToInt {
+                                out,
+                                src: rounded,
+                                trunc: true,
+                            });
+                            write_x(&mut gb, rd, Gb::atom(out), false);
                             pc = next_pc;
                             continue;
                         }
@@ -2412,20 +2514,141 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                 }
             }
 
-            // NEON MOVI Vd, #0 (zero vector register)
-            if insn & 0x9ff8_9c00 == 0x0f00_0400 {
+            // NEON UMOV Wd/Xd, Vn.<Ts>[index] (0 Q 001110000 imm5 001111 Rn Rd)
+            if insn & 0xbfe0_fc00 == 0x0e00_3c00 {
+                let q = (insn >> 30) & 1;
+                let imm5 = (insn >> 16) & 0x1f;
+                let rn = ((insn >> 5) & 31) as u8;
+                let rd = (insn & 31) as u8;
+                let tz = imm5.trailing_zeros();
+                if tz <= 3 {
+                    let esize_bytes = 1u32 << tz; // 1, 2, 4, or 8
+                    let index = imm5 >> (tz + 1);
+                    let byte_off = index * esize_bytes;
+                    let src_v = read_v(&mut gb, &mut next_vtmp, rn);
+                    let lane64_lo = byte_off < 8;
+                    let lane_byte = if lane64_lo { byte_off } else { byte_off - 8 };
+                    let v_sel = if lane64_lo {
+                        src_v
+                    } else {
+                        let shuf = vfresh(&mut gb, &mut next_vtmp);
+                        gb.effects.push(Effect::VShuffle {
+                            out: shuf,
+                            lhs: src_v,
+                            rhs: src_v,
+                            kind: "pshufd".into(),
+                            imm8: 0xee,
+                            width: 128,
+                        });
+                        shuf
+                    };
+                    let d_lo = gb.fresh(Ty::Bits(32));
+                    gb.effects.push(Effect::VExtractD {
+                        out: d_lo,
+                        src: v_sel,
+                    });
+                    let shuf_hi = vfresh(&mut gb, &mut next_vtmp);
+                    gb.effects.push(Effect::VShuffle {
+                        out: shuf_hi,
+                        lhs: v_sel,
+                        rhs: v_sel,
+                        kind: "pshufd".into(),
+                        imm8: 0x55,
+                        width: 128,
+                    });
+                    let d_hi = gb.fresh(Ty::Bits(32));
+                    gb.effects.push(Effect::VExtractD {
+                        out: d_hi,
+                        src: shuf_hi,
+                    });
+                    let lo64 = gb.resize(Gb::atom(d_lo), 64);
+                    let hi64 = gb.resize(Gb::atom(d_hi), 64);
+                    let hi_sh = gb.alu("shl", hi64, Atom::int(32, 64), 64);
+                    let word64 = gb.alu("or", lo64, hi_sh, 64);
+                    let shifted = if lane_byte == 0 {
+                        word64
+                    } else {
+                        gb.alu("lshr", word64, Atom::int((lane_byte * 8) as u64, 64), 64)
+                    };
+                    let res = match esize_bytes {
+                        1 => gb.alu("and", shifted, Atom::int(0xff, 64), 64),
+                        2 => gb.alu("and", shifted, Atom::int(0xffff, 64), 64),
+                        4 => gb.alu("and", shifted, Atom::int(0xffff_ffff, 64), 64),
+                        _ => shifted,
+                    };
+                    let _ = q;
+                    write_x(&mut gb, rd, res, false);
+                    pc = next_pc;
+                    continue;
+                }
+            }
+
+            // NEON MOVI Vd, #imm (modified immediate: 0 Q op 0111100000 a b c cmode 01 d e f g h Rd)
+            if insn & 0x9ff8_0c00 == 0x0f00_0400 {
+                let q = (insn >> 30) & 1;
+                let op = (insn >> 29) & 1;
+                let cmode = (insn >> 12) & 0xf;
                 let rd = (insn & 31) as u8;
                 let abc = (insn >> 16) & 7;
                 let defgh = (insn >> 5) & 31;
                 let imm8 = ((abc << 5) | defgh) as u8;
-                let out = vfresh(&mut gb, &mut next_vtmp);
-                gb.effects.push(Effect::VConst {
-                    out,
-                    data: vec![imm8; 16],
-                });
-                write_v(&mut gb, rd, out);
-                pc = next_pc;
-                continue;
+                let lanes_bytes = if q == 1 { 16 } else { 8 };
+                let mut data = vec![0u8; 16];
+                let mut handled = true;
+                if op == 0 && (cmode & 0b1001) == 0b0000 {
+                    // 32-bit shifted immediate (cmode = 0000, 0010, 0100, 0110)
+                    let shift = ((cmode >> 1) & 3) * 8;
+                    let val = (imm8 as u32) << shift;
+                    let b = val.to_le_bytes();
+                    for off in (0..lanes_bytes).step_by(4) {
+                        data[off..off + 4].copy_from_slice(&b);
+                    }
+                } else if op == 0 && (cmode == 0b1000 || cmode == 0b1010) {
+                    // 16-bit shifted immediate
+                    let shift = ((cmode >> 1) & 1) * 8;
+                    let val = (imm8 as u16) << shift;
+                    let b = val.to_le_bytes();
+                    for off in (0..lanes_bytes).step_by(2) {
+                        data[off..off + 2].copy_from_slice(&b);
+                    }
+                } else if op == 0 && (cmode == 0b1100 || cmode == 0b1101) {
+                    // 32-bit shifting ones
+                    let val = if cmode == 0b1100 {
+                        ((imm8 as u32) << 8) | 0xff
+                    } else {
+                        ((imm8 as u32) << 16) | 0xffff
+                    };
+                    let b = val.to_le_bytes();
+                    for off in (0..lanes_bytes).step_by(4) {
+                        data[off..off + 4].copy_from_slice(&b);
+                    }
+                } else if op == 0 && cmode == 0b1110 {
+                    // 8-bit replicated immediate
+                    for item in data.iter_mut().take(lanes_bytes) {
+                        *item = imm8;
+                    }
+                } else if op == 1 && cmode == 0b1110 {
+                    // 64-bit bytemask immediate
+                    let mut val: u64 = 0;
+                    for bit in 0..8 {
+                        if (imm8 >> bit) & 1 != 0 {
+                            val |= 0xffu64 << (bit * 8);
+                        }
+                    }
+                    let b = val.to_le_bytes();
+                    for off in (0..lanes_bytes).step_by(8) {
+                        data[off..off + 8].copy_from_slice(&b);
+                    }
+                } else {
+                    handled = false;
+                }
+                if handled {
+                    let out = vfresh(&mut gb, &mut next_vtmp);
+                    gb.effects.push(Effect::VConst { out, data });
+                    write_v(&mut gb, rd, out);
+                    pc = next_pc;
+                    continue;
+                }
             }
 
             // Unsupported encoding: fail closed (or trap when opted in).

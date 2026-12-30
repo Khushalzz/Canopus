@@ -62,7 +62,7 @@ pub fn emit_runtime_c(program: &Program, reg_map: &HashMap<String, usize>) -> St
 #endif
 
 #define CHIMERA_ARENA_BASE       0x0000600000000000ULL
-#define CHIMERA_ARENA_SIZE       (64U * 1024U * 1024U)
+#define CHIMERA_ARENA_SIZE       (512U * 1024U * 1024U)
 #define CHIMERA_ARENA32_BASE     0x0000000050000000ULL
 #define CHIMERA_ARENA32_SIZE     (16U * 1024U * 1024U)
 #define CHIMERA_SHADOW_MAX       4096U
@@ -353,6 +353,15 @@ typedef struct {
     writeln!(c, "#define CHIMERA_REG_RSP {rsp_idx}").unwrap();
     writeln!(c, "#define CHIMERA_REG_RDI {rdi_idx}").unwrap();
     writeln!(c, "#define CHIMERA_REG_RSI {rsi_idx}").unwrap();
+    let is_aarch64_guest = reg_map.contains_key("x30") && reg_map.contains_key("sp");
+    let lr_idx = reg_map.get("x30").copied().unwrap_or(0);
+    writeln!(
+        c,
+        "#define CHIMERA_GUEST_IS_AARCH64 {}",
+        usize::from(is_aarch64_guest)
+    )
+    .unwrap();
+    writeln!(c, "#define CHIMERA_REG_LR {lr_idx}").unwrap();
     for (macro_name, rname) in [
         ("CHIMERA_TV_RAX", "rax"),
         ("CHIMERA_TV_RBX", "rbx"),
@@ -914,12 +923,21 @@ int64_t chimera_guest_call_sysv(ChimeraVm *vm, uint64_t fn_pc, int nargs, const 
     memcpy(saved_regs, vm->regs, sizeof(saved_regs));
     memcpy(saved_flags, vm->flags, sizeof(saved_flags));
     memcpy(saved_vregs, vm->vregs, sizeof(saved_vregs));
+#if CHIMERA_GUEST_IS_AARCH64
+    for (int i = 0; i < nargs && i < 6; i++) {
+        vm->regs[i][0] = args[i];
+        vm->regs[i][1] = ~0ULL;
+    }
+    vm->regs[CHIMERA_REG_LR][0] = CHIMERA_CALLBACK_RET_PC;
+    vm->regs[CHIMERA_REG_LR][1] = ~0ULL;
+#else
     for (int i = 0; i < nargs && i < 6; i++) {
         vm->regs[SYSV_ARG_REGS[i]][0] = args[i];
         vm->regs[SYSV_ARG_REGS[i]][1] = ~0ULL;
     }
-    chimera_rt_push64(vm, 4, CHIMERA_CALLBACK_RET_PC, fn_pc);
-    chimera_rt_shadow_push(vm, CHIMERA_CALLBACK_RET_PC, vm->regs[4][0], fn_pc);
+    chimera_rt_push64(vm, CHIMERA_REG_RSP, CHIMERA_CALLBACK_RET_PC, fn_pc);
+    chimera_rt_shadow_push(vm, CHIMERA_CALLBACK_RET_PC, vm->regs[CHIMERA_REG_RSP][0], fn_pc);
+#endif
     int64_t ret = chimera_guest_enter(vm, fn_pc);
     if (!vm->exit_requested) {
         memcpy(vm->regs, saved_regs, sizeof(saved_regs));

@@ -504,6 +504,379 @@ pub fn publish_cached_exe(
     false
 }
 
+const PREFLIGHT_ALIAS_SCHEMA: &str = "canopus-velocity-preflight-alias-v1";
+
+fn resolve_executable_on_path(cmd: &str) -> Option<PathBuf> {
+    let p = Path::new(cmd);
+    if p.components().count() > 1 {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let cand = dir.join(cmd);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Complete domain-separated inputs for the M9 exact-input preflight alias cache.
+pub struct PreflightAliasInputs<'a> {
+    pub raw_binary: &'a [u8],
+    pub target: &'a str,
+    pub guest_isa: &'a str,
+    pub android: bool,
+    pub do_opt: bool,
+    pub emit_block_checkpoints: bool,
+    pub region_budget: usize,
+    pub lift_mode: &'a str,
+    pub recover_seeds: bool,
+    pub dynamic_elf: bool,
+    pub allow_traps: bool,
+    pub max_blocks: usize,
+    pub extra_seeds: &'a [u64],
+    pub lib_paths: &'a [PathBuf],
+    pub dll_dirs: &'a [PathBuf],
+    pub plugin_dsos: &'a [PathBuf],
+    pub host_bridge_libs: &'a [String],
+    pub compiler: &'a str,
+    pub link_opts: &'a LinkOptions,
+}
+
+/// Computes a versioned, domain-separated SHA-256 preflight alias key over all inputs.
+/// Returns `None` when untracked wrappers/env vars are detected so the caller falls back
+/// cleanly to the M8 region+exe cache.
+pub fn compute_preflight_alias_key(inputs: &PreflightAliasInputs<'_>) -> Option<String> {
+    // Untracked wrapper/environment bypass -> fall back to M8 region+exe cache
+    if std::env::var("CHIMERA_DISABLE_PREFLIGHT_CACHE").as_deref() == Ok("1") {
+        return None;
+    }
+    for untracked in ["LD_PRELOAD", "CC_WRAPPER", "RUSTC_WRAPPER"] {
+        if std::env::var(untracked)
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+        {
+            return None;
+        }
+    }
+    let cc_path = resolve_executable_on_path(inputs.compiler)?;
+    let cc_canon = fs::canonicalize(&cc_path).unwrap_or_else(|_| cc_path.clone());
+    let cc_bytes = fs::read(&cc_canon).ok()?;
+    // If compiler is a shell/script wrapper (#!), fall back to M8 region+exe cache
+    if cc_bytes.len() < 4 || &cc_bytes[..2] == b"#!" || &cc_bytes[..4] != b"\x7fELF" {
+        return None;
+    }
+
+    let mut h = Sha256::new();
+    h.update_len_prefixed("domain", PREFLIGHT_ALIAS_SCHEMA.as_bytes());
+    h.update_len_prefixed("schema", CACHE_SCHEMA_VERSION.as_bytes());
+    h.update_len_prefixed("compiler_ver", env!("CARGO_PKG_VERSION").as_bytes());
+    h.update_len_prefixed("ir_schema", IR_SCHEMA_VERSION.as_bytes());
+    h.update_len_prefixed("runtime_rt", RUNTIME_RT_SOURCE.as_bytes());
+    h.update_len_prefixed("backend_src", BACKEND_SOURCE.as_bytes());
+    h.update_len_prefixed("runtime_spec", RUNTIME_SPEC_SOURCE.as_bytes());
+    h.update_len_prefixed("target", inputs.target.as_bytes());
+    h.update_len_prefixed("guest_isa", inputs.guest_isa.as_bytes());
+
+    let flags = format!(
+        "android={}|opt={}|ckpt={}|rb={}|lm={}|rs={}|dyn={}|traps={}|maxb={}|shared={}",
+        inputs.android,
+        inputs.do_opt,
+        inputs.emit_block_checkpoints,
+        inputs.region_budget,
+        inputs.lift_mode,
+        inputs.recover_seeds,
+        inputs.dynamic_elf,
+        inputs.allow_traps,
+        inputs.max_blocks,
+        inputs.link_opts.shared_lib,
+    );
+    h.update_len_prefixed("flags", flags.as_bytes());
+
+    let mut seeds = inputs.extra_seeds.to_vec();
+    seeds.sort_unstable();
+    h.update_len_prefixed("seed_count", &(seeds.len() as u64).to_le_bytes());
+    for s in seeds {
+        h.update(&s.to_le_bytes());
+    }
+
+    // Exact guest bytes
+    h.update_len_prefixed("guest_bin", inputs.raw_binary);
+
+    // Preserve EXACT search-path precedence and symlink resolution for lib_paths and dll_dirs
+    h.update_len_prefixed(
+        "lib_path_count",
+        &(inputs.lib_paths.len() as u64).to_le_bytes(),
+    );
+    for (idx, lp) in inputs.lib_paths.iter().enumerate() {
+        h.update_len_prefixed("lib_path_idx", &(idx as u64).to_le_bytes());
+        h.update_len_prefixed("lib_path_raw", lp.to_string_lossy().as_bytes());
+        let canon = fs::canonicalize(lp).unwrap_or_else(|_| lp.clone());
+        h.update_len_prefixed("lib_path_canon", canon.to_string_lossy().as_bytes());
+        if lp.is_file() {
+            let bytes = fs::read(&canon).ok()?;
+            h.update_len_prefixed("lib_file_bytes", &bytes);
+        } else if lp.is_dir() {
+            // Hash directory entries (name + symlink target + size/content for bounded closure)
+            let mut entries: Vec<PathBuf> = fs::read_dir(lp)
+                .ok()?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.contains(".so"))
+                        .unwrap_or(false)
+                })
+                .collect();
+            entries.sort();
+            h.update_len_prefixed("lib_dir_so_count", &(entries.len() as u64).to_le_bytes());
+            if entries.len() > 256 {
+                // Large system lib dir (e.g. /lib/x86_64-linux-gnu): hash metadata + symlink target
+                // for all .so entries so any symlink/file change invalidates cleanly.
+                for ent in &entries {
+                    let name = ent
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let target_p = fs::canonicalize(ent).unwrap_or_else(|_| ent.clone());
+                    let meta = fs::metadata(&target_p).ok();
+                    let sz = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                    let mtime = meta
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    h.update_len_prefixed(
+                        "so_ent",
+                        format!("{name}|{}|{sz}|{mtime}", target_p.to_string_lossy()).as_bytes(),
+                    );
+                }
+            } else {
+                for ent in &entries {
+                    let name = ent
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let target_p = fs::canonicalize(ent).unwrap_or_else(|_| ent.clone());
+                    h.update_len_prefixed("so_name", name.as_bytes());
+                    h.update_len_prefixed("so_target", target_p.to_string_lossy().as_bytes());
+                    if let Ok(bytes) = fs::read(&target_p) {
+                        h.update_len_prefixed("so_bytes", &bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    h.update_len_prefixed(
+        "dll_dir_count",
+        &(inputs.dll_dirs.len() as u64).to_le_bytes(),
+    );
+    for (idx, dir) in inputs.dll_dirs.iter().enumerate() {
+        h.update_len_prefixed("dll_dir_idx", &(idx as u64).to_le_bytes());
+        let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        h.update_len_prefixed("dll_dir_canon", canon.to_string_lossy().as_bytes());
+        if let Ok(rd) = fs::read_dir(dir) {
+            let mut files: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .collect();
+            files.sort();
+            for f in files {
+                let fc = fs::canonicalize(&f).unwrap_or_else(|_| f.clone());
+                h.update_len_prefixed("dll_file", fc.to_string_lossy().as_bytes());
+                if let Ok(b) = fs::read(&fc) {
+                    h.update_len_prefixed("dll_bytes", &b);
+                }
+            }
+        }
+    }
+
+    for p in inputs.plugin_dsos {
+        let pc = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        h.update_len_prefixed("plugin_path", pc.to_string_lossy().as_bytes());
+        let b = fs::read(&pc).ok()?;
+        h.update_len_prefixed("plugin_bytes", &b);
+    }
+    for lib in inputs.host_bridge_libs {
+        h.update_len_prefixed("host_bridge_lib", lib.as_bytes());
+    }
+
+    // Toolchain binary + version + sysroot + env vars
+    h.update_len_prefixed("cc_canon", cc_canon.to_string_lossy().as_bytes());
+    h.update_len_prefixed("cc_bin_sha", Sha256::digest_hex(&cc_bytes).as_bytes());
+    let cc_id = query_compiler_identity(inputs.compiler);
+    h.update_len_prefixed("toolchain", cc_id.as_bytes());
+    for env_key in [
+        "CFLAGS",
+        "LDFLAGS",
+        "CPATH",
+        "LIBRARY_PATH",
+        "COMPILER_PATH",
+    ] {
+        if let Ok(val) = std::env::var(env_key) {
+            h.update_len_prefixed(&format!("env:{env_key}"), val.as_bytes());
+        }
+    }
+
+    // Link options and runtime C sources/headers
+    for c_file in &inputs.link_opts.extra_c_files {
+        let fc = fs::canonicalize(c_file).unwrap_or_else(|_| c_file.clone());
+        h.update_len_prefixed("extra_c_path", fc.to_string_lossy().as_bytes());
+        let bytes = fs::read(&fc).ok()?;
+        h.update_len_prefixed("extra_c_bytes", &bytes);
+    }
+    for inc in &inputs.link_opts.include_dirs {
+        h.update_len_prefixed("inc_dir", inc.to_string_lossy().as_bytes());
+        let vm_h = inc.join("chimera_vm.h");
+        if let Ok(hb) = fs::read(&vm_h) {
+            h.update_len_prefixed("chimera_vm_h", &hb);
+        }
+    }
+    for ldir in &inputs.link_opts.lib_dirs {
+        h.update_len_prefixed("lib_dir", ldir.to_string_lossy().as_bytes());
+    }
+    for lib in &inputs.link_opts.extra_libs {
+        h.update_len_prefixed("extra_lib", lib.as_bytes());
+    }
+    for cflag in &inputs.link_opts.extra_cflags {
+        h.update_len_prefixed("extra_cflag", cflag.as_bytes());
+    }
+
+    Some(h.finalize_hex())
+}
+
+/// Attempts a deterministic warm hit via the M9 preflight alias cache:
+/// validates alias JSON + full-bytes SHA-256 + ELF e_machine once in memory,
+/// and atomically installs the exact verified bytes to `out_path`.
+pub fn try_install_preflight_alias(
+    cache_dir: &Path,
+    preflight_key: &str,
+    out_path: &Path,
+    target: NativeTarget,
+    shared_lib: bool,
+) -> (ExeCacheLookup, Option<serde_json::Value>) {
+    let alias_path = cache_dir
+        .join("preflight")
+        .join(format!("{preflight_key}.alias.json"));
+    if !alias_path.exists() {
+        return (ExeCacheLookup::Miss, None);
+    }
+    let parsed = (|| -> Option<(String, String, serde_json::Value)> {
+        let raw = fs::read_to_string(&alias_path).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        if v.get("schema")?.as_str()? != PREFLIGHT_ALIAS_SCHEMA {
+            return None;
+        }
+        let exe_key = v.get("exe_key")?.as_str()?.to_string();
+        let exe_sha256 = v.get("exe_sha256")?.as_str()?.to_string();
+        if exe_key.len() != 64 || exe_sha256.len() != 64 {
+            return None;
+        }
+        let summary = v.get("summary").cloned().unwrap_or(serde_json::Value::Null);
+        Some((exe_key, exe_sha256, summary))
+    })();
+
+    let Some((exe_key, expected_sha, summary)) = parsed else {
+        let _ = fs::remove_file(&alias_path);
+        return (ExeCacheLookup::CorruptRecovered, None);
+    };
+
+    let bin_path = cache_dir.join("exe").join(format!("{exe_key}.bin"));
+    let sha_path = cache_dir.join("exe").join(format!("{exe_key}.sha256"));
+    let verified = (|| -> Option<Vec<u8>> {
+        let sidecar_sha = fs::read_to_string(&sha_path).ok()?;
+        if sidecar_sha.trim() != expected_sha {
+            return None;
+        }
+        let bytes = fs::read(&bin_path).ok()?;
+        if !chimera_codegen::validate_elf_exe_bytes(
+            &bytes,
+            chimera_codegen::expected_elf_machine(target),
+            shared_lib,
+        ) {
+            return None;
+        }
+        if Sha256::digest_hex(&bytes) != expected_sha {
+            return None;
+        }
+        Some(bytes)
+    })();
+
+    let Some(bytes) = verified else {
+        let _ = fs::remove_file(&alias_path);
+        let _ = fs::remove_file(&bin_path);
+        let _ = fs::remove_file(&sha_path);
+        return (ExeCacheLookup::CorruptRecovered, None);
+    };
+
+    if let Some(parent) = out_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_out = out_path.with_extension(format!("canopus.{pid}.{nanos}.tmp"));
+    if fs::write(&tmp_out, &bytes).is_err() {
+        let _ = fs::remove_file(&tmp_out);
+        return (ExeCacheLookup::Miss, None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_out, fs::Permissions::from_mode(0o755));
+    }
+    if fs::rename(&tmp_out, out_path).is_err() {
+        let _ = fs::remove_file(&tmp_out);
+        return (ExeCacheLookup::Miss, None);
+    }
+    (ExeCacheLookup::Hit, Some(summary))
+}
+
+/// Atomically publishes a preflight alias entry referencing an already-published exe cache entry.
+pub fn publish_preflight_alias(
+    cache_dir: &Path,
+    preflight_key: &str,
+    exe_key: &str,
+    out_path: &Path,
+    summary: serde_json::Value,
+) -> bool {
+    let pre_dir = cache_dir.join("preflight");
+    if ensure_private_dir(cache_dir).is_err() || ensure_private_dir(&pre_dir).is_err() {
+        return false;
+    }
+    let Ok(bytes) = fs::read(out_path) else {
+        return false;
+    };
+    let digest = Sha256::digest_hex(&bytes);
+    let doc = serde_json::json!({
+        "schema": PREFLIGHT_ALIAS_SCHEMA,
+        "exe_key": exe_key,
+        "exe_sha256": digest,
+        "summary": summary,
+    });
+    let Ok(json_bytes) = serde_json::to_vec_pretty(&doc) else {
+        return false;
+    };
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = pre_dir.join(format!("{preflight_key}.{pid}.{nanos}.alias.tmp"));
+    let dst = pre_dir.join(format!("{preflight_key}.alias.json"));
+    if write_private_file(&tmp, &json_bytes).is_ok() && fs::rename(&tmp, &dst).is_ok() {
+        return true;
+    }
+    let _ = fs::remove_file(&tmp);
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

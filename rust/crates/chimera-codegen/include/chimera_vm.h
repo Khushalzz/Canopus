@@ -112,6 +112,8 @@ void     chimera_rt_unregister_host_region(ChimeraVm *vm, uint64_t base);
 uint8_t *chimera_rt_host_ptr(ChimeraVm *vm, uint64_t addr, uint64_t len, int write, uint64_t pc);
 uint64_t chimera_rt_alloc_arena(ChimeraVm *vm, uint64_t size, uint64_t align);
 char    *chimera_rt_copy_cstr(ChimeraVm *vm, uint64_t addr, char *dst, size_t max_len, uint64_t pc);
+uint32_t chimera_rt_seg_count(void);
+int      chimera_rt_seg_info(uint32_t idx, uint64_t *vaddr_out, uint64_t *memsz_out, uint32_t *flags_out);
 
 /* Guest entrypoints emitted by Cranelift AOT backend */
 int64_t  chimera_guest_main(ChimeraVm *vm);

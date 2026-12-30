@@ -1028,3 +1028,145 @@ fn velocity_disk_spilled_cache_and_selective_invalidation_e2e() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Linux ELF execution requires qemu-user; mandatory on both Linux CI runners"
+)]
+fn velocity_streaming_vs_monolithic_ir_and_native_parity() {
+    use chimera_codegen::{
+        compile_native_object, compile_streaming_native_object, link_native_binary_with_opts,
+        partition_cfg_nodes, CfgNodeInfo, LinkOptions, NativeTarget,
+    };
+    use chimera_lift::{build_program_shell, discover_cfg_index, lift_region_blocks};
+    use std::collections::BTreeMap;
+
+    // Non-trivial x86-64 program with loop, function call, conditional branch, and exit value.
+    #[rustfmt::skip]
+    let code: &[u8] = &[
+        0x31, 0xc0,                   // xor eax, eax
+        0xb9, 0x06, 0x00, 0x00, 0x00, // mov ecx, 6
+        // loop (0x401007):
+        0xe8, 0x0e, 0x00, 0x00, 0x00, // call helper (+14 -> 0x40101a)
+        0x83, 0xe9, 0x01,             // sub ecx, 1
+        0x75, 0xf6,                   // jnz loop
+        0x89, 0xc7,                   // mov edi, eax
+        0xb8, 0x3c, 0x00, 0x00, 0x00, // mov eax, 60 (SYS_exit)
+        0x0f, 0x05,                   // syscall
+        // helper (0x40101a):
+        0x83, 0xc0, 0x07,             // add eax, 7
+        0xc3,                         // ret
+    ];
+
+    let img = synthetic_image(code.to_vec(), vec![0; 64]);
+    let lcfg = LiftConfig {
+        dynamic_calls: true,
+        ..Default::default()
+    };
+
+    // 1. Old monolithic lift
+    let mono = lift_image(&img, &lcfg).expect("monolithic lift");
+    let mono_map: BTreeMap<Key, (usize, String)> = mono
+        .program
+        .blocks
+        .iter()
+        .map(|b| (b.key.clone(), (b.effects.len(), format!("{:?}", b.effects))))
+        .collect();
+
+    // 2. New two-pass streaming lift (Pass 1 CFG index -> partition -> Pass 2 lazy region lift)
+    let cfg_index = discover_cfg_index(&img, &lcfg).expect("pass-1 discover_cfg_index");
+    let nodes: Vec<CfgNodeInfo> = cfg_index
+        .blocks
+        .iter()
+        .map(|b| CfgNodeInfo {
+            key: b.key.clone(),
+            successors: b.successors.clone(),
+            is_call_root: b.is_call_target,
+        })
+        .collect();
+    let plan = partition_cfg_nodes(&cfg_index.entry, &[], &nodes, 2);
+    let all_keys: Vec<Key> = cfg_index.blocks.iter().map(|b| b.key.clone()).collect();
+    assert_eq!(all_keys.len(), mono.program.blocks.len());
+
+    let mut stream_map: BTreeMap<Key, (usize, String)> = BTreeMap::new();
+    for r in &plan.regions {
+        let blks = lift_region_blocks(&img, &lcfg, &cfg_index, &r.block_indices)
+            .expect("pass-2 lift_region_blocks");
+        for b in blks {
+            stream_map.insert(b.key.clone(), (b.effects.len(), format!("{:?}", b.effects)));
+        }
+    }
+    assert_eq!(
+        mono_map, stream_map,
+        "streamed normalized IR must match monolithic IR bit-for-bit"
+    );
+
+    // 3. Compare native ARM64 execution: monolithic vs streaming cold vs streaming warm
+    let tmp = std::env::temp_dir().join(format!("canopus_stream_parity_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let cdir = tmp.join("cache");
+    std::fs::create_dir_all(&cdir).unwrap();
+
+    let cl_mono = CraneliftConfig {
+        android: false,
+        target: NativeTarget::Aarch64Linux,
+        opt_level: "none",
+        region_budget: 2,
+        cache_dir: None,
+    };
+    let art_mono = compile_native_object(&mono.program, &cl_mono).expect("mono compile");
+    let bin_mono = tmp.join("mono.aarch64");
+    link_native_binary_with_opts(
+        &art_mono,
+        &bin_mono,
+        "aarch64-linux-gnu-gcc",
+        &LinkOptions::default(),
+    )
+    .expect("link mono");
+    let rc_mono = std::process::Command::new("qemu-aarch64")
+        .arg(&bin_mono)
+        .status()
+        .expect("run mono")
+        .code();
+
+    let shell = build_program_shell(&img, &lcfg);
+    let cl_stream = CraneliftConfig {
+        android: false,
+        target: NativeTarget::Aarch64Linux,
+        opt_level: "none",
+        region_budget: 2,
+        cache_dir: Some(cdir),
+    };
+    let art_cold = compile_streaming_native_object(&shell, &plan, &all_keys, &cl_stream, |r| {
+        lift_region_blocks(&img, &lcfg, &cfg_index, &r.block_indices).map_err(|e| e.to_string())
+    })
+    .expect("streaming cold compile");
+    assert_eq!(art_cold.telemetry.cache_hits, 0);
+    assert_eq!(art_cold.telemetry.cache_misses, plan.regions.len());
+
+    let art_warm = compile_streaming_native_object(&shell, &plan, &all_keys, &cl_stream, |r| {
+        lift_region_blocks(&img, &lcfg, &cfg_index, &r.block_indices).map_err(|e| e.to_string())
+    })
+    .expect("streaming warm compile");
+    assert_eq!(art_warm.telemetry.cache_hits, plan.regions.len());
+    assert_eq!(art_warm.telemetry.cache_misses, 0);
+
+    let bin_stream = tmp.join("stream.aarch64");
+    link_native_binary_with_opts(
+        &art_warm,
+        &bin_stream,
+        "aarch64-linux-gnu-gcc",
+        &LinkOptions::default(),
+    )
+    .expect("link stream");
+    let rc_stream = std::process::Command::new("qemu-aarch64")
+        .arg(&bin_stream)
+        .status()
+        .expect("run stream")
+        .code();
+
+    assert_eq!(rc_mono, Some(42));
+    assert_eq!(rc_stream, rc_mono);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

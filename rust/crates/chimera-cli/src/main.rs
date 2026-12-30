@@ -7,12 +7,14 @@
 //! -> native AArch64 ELF64 / Android PIE / shared object.
 
 use chimera_codegen::{
-    compile_native_object, emit_aarch64, link_native_binary_with_opts, CraneliftConfig,
-    LinkOptions, NativeTarget,
+    compile_native_object, compile_streaming_native_object, emit_aarch64,
+    link_native_binary_with_opts, partition_cfg_nodes, CfgNodeInfo, CraneliftConfig, LinkOptions,
+    NativeTarget,
 };
 use chimera_lift::{
-    discover_cfg_seeds, lift_image, lift_superset_region, load_binary, load_pe32_plus_from_path,
-    resolve_dyn_closure, DynLoadConfig, LiftConfig, PeLoadOptions,
+    build_program_shell, discover_cfg_index, discover_cfg_seeds, lift_image, lift_region_blocks,
+    lift_superset_region, load_binary, load_pe32_plus_from_path, resolve_dyn_closure,
+    write_cfg_index_disk, DynLoadConfig, LiftConfig, PeLoadOptions,
 };
 use chimera_opt::optimize_program;
 use goblin::elf::sym::STT_FUNC;
@@ -67,6 +69,7 @@ fn run() -> Result<(), String> {
     let mut max_blocks: usize = 131_072;
     let mut lib_paths: Vec<PathBuf> = Vec::new();
     let mut host_bridge_libs: Vec<String> = Vec::new();
+    let mut force_streaming = false;
     let mut dll_dirs: Vec<PathBuf> = Vec::new();
     let mut extra_seeds: Vec<u64> = Vec::new();
     let mut link_opts = LinkOptions::default();
@@ -120,6 +123,7 @@ fn run() -> Result<(), String> {
             "--host-bridge-lib" => {
                 host_bridge_libs.push(args.next().ok_or("--host-bridge-lib requires a soname")?)
             }
+            "--streaming" => force_streaming = true,
             "--lib-path" => lib_paths.push(PathBuf::from(
                 args.next().ok_or("missing --lib-path value")?,
             )),
@@ -362,6 +366,121 @@ fn run() -> Result<(), String> {
         extra_seeds: extra_seeds.clone(),
         ..Default::default()
     };
+
+    let is_x86_guest = matches!(
+        image.format,
+        chimera_lift::BinaryFormat::Elf64X86_64 | chimera_lift::BinaryFormat::Pe32PlusX86_64
+    );
+    let use_streaming = matches!(backend, Backend::Cranelift)
+        && matches!(lift_mode, LiftMode::Recursive)
+        && emit_ir.is_none()
+        && is_x86_guest
+        && (force_streaming || max_blocks > 16_384);
+
+    if use_streaming {
+        if emit_asm.is_some() {
+            return Err(
+                "--emit-asm is only supported with --backend legacy-asm; use --emit-obj for Cranelift"
+                    .into(),
+            );
+        }
+        let t_disc = std::time::Instant::now();
+        let cfg_index = discover_cfg_index(&image, &cfg).map_err(|e| format!("lift error: {e}"))?;
+        let discover_ms = t_disc.elapsed().as_millis() as u64;
+        if let Some(cdir) = &cache_dir {
+            let _ = fs::create_dir_all(cdir);
+            let _ = write_cfg_index_disk(&cdir.join("cfg_index.bin"), &cfg_index);
+        }
+
+        let t_part = std::time::Instant::now();
+        let nodes: Vec<CfgNodeInfo> = cfg_index
+            .blocks
+            .iter()
+            .map(|b| CfgNodeInfo {
+                key: b.key.clone(),
+                successors: b.successors.clone(),
+                is_call_root: b.is_call_target,
+            })
+            .collect();
+        let plan = partition_cfg_nodes(&cfg_index.entry, &init_array, &nodes, region_budget);
+        let partition_ms = t_part.elapsed().as_millis() as u64;
+        let all_keys: Vec<chimera_ir::Key> =
+            cfg_index.blocks.iter().map(|b| b.key.clone()).collect();
+        drop(nodes);
+
+        let mut shell = build_program_shell(&image, &cfg);
+        shell.external_stubs = ext_stubs;
+        shell.guest_imports = guest_imports;
+        shell.init_array = init_array;
+        shell.initial_fs_base = initial_fs_base;
+
+        let cl_cfg = CraneliftConfig {
+            android,
+            target: native_target,
+            opt_level: if do_opt { "speed" } else { "none" },
+            region_budget,
+            cache_dir: cache_dir.clone(),
+        };
+        let artifact =
+            compile_streaming_native_object(&shell, &plan, &all_keys, &cl_cfg, |region| {
+                lift_region_blocks(&image, &cfg, &cfg_index, &region.block_indices)
+                    .map_err(|e| format!("streaming region {} lift error: {e}", region.id))
+            })?;
+        let mut link_ms = 0u64;
+        if let Some(obj_path) = &emit_obj {
+            fs::write(obj_path, &artifact.object_bytes).map_err(|e| e.to_string())?;
+        }
+        if let Some(out_path) = &output {
+            if let Some(compiler) = &cc {
+                let abs_out = if out_path.is_absolute() {
+                    out_path.clone()
+                } else {
+                    env::current_dir()
+                        .map_err(|e| e.to_string())?
+                        .join(out_path)
+                };
+                let t_link = std::time::Instant::now();
+                link_native_binary_with_opts(&artifact, &abs_out, compiler, &link_opts)?;
+                link_ms = t_link.elapsed().as_millis() as u64;
+            } else {
+                fs::write(out_path, &artifact.object_bytes).map_err(|e| e.to_string())?;
+            }
+        }
+        if json_out {
+            let v = &artifact.telemetry;
+            println!(
+                "{}",
+                json!({
+                    "ok": true,
+                    "streaming": true,
+                    "format": format_label,
+                    "backend": backend.as_str(),
+                    "target": target,
+                    "destination_arch": native_target.arch_label(),
+                    "target_triple": native_target.cranelift_triple(),
+                    "blocks": all_keys.len(),
+                    "regions": artifact.region_count,
+                    "cache_hit": v.cache_misses == 0 && v.cache_hits > 0,
+                    "velocity": {
+                        "discover_ms": discover_ms,
+                        "partition_ms": partition_ms,
+                        "compile_ms": v.compile_ms,
+                        "link_ms": link_ms,
+                        "region_cache_hits": v.cache_hits,
+                        "region_cache_misses": v.cache_misses,
+                        "spilled_object_bytes": v.spilled_object_bytes,
+                        "peak_rss_kib": chimera_codegen::read_peak_rss_kib(),
+                        "cgroup_memory_bytes": chimera_codegen::read_cgroup_memory_bytes(),
+                    },
+                    "dispatch_entries": all_keys.len(),
+                    "recovered_seeds": recovered_seed_count,
+                    "pic_jump_tables": pic_jump_tables,
+                    "unimplemented_pcs": cfg_index.unimplemented_pcs.len(),
+                })
+            );
+        }
+        return Ok(());
+    }
 
     let (mut lifted_program, dispatch_entries, unimplemented_pcs) = match lift_mode {
         LiftMode::Recursive => {

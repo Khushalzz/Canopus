@@ -18,10 +18,14 @@ mod runtime;
 mod startup;
 
 pub use cranelift_backend::{
-    compile_aarch64_object, compile_native_object, link_aarch64_binary,
-    link_aarch64_binary_with_opts, link_native_binary_with_opts, read_cgroup_memory_bytes,
-    read_peak_rss_kib, velocity_region_cache_key, CraneliftArtifact, CraneliftConfig, LinkOptions,
-    NativeTarget, VelocityTelemetry, VELOCITY_IR_SCHEMA_VERSION, VELOCITY_RUNTIME_ABI_VERSION,
+    compile_aarch64_object, compile_native_object, compile_streaming_native_object,
+    link_aarch64_binary, link_aarch64_binary_with_opts, link_native_binary_with_opts,
+    read_cgroup_memory_bytes, read_peak_rss_kib, velocity_region_cache_key, CraneliftArtifact,
+    CraneliftConfig, LinkOptions, NativeTarget, VelocityTelemetry, VELOCITY_IR_SCHEMA_VERSION,
+    VELOCITY_RUNTIME_ABI_VERSION,
 };
 pub use legacy_asm::emit_aarch64;
-pub use region::{partition_program, tarjan_scc, CompilationRegion, RegionPlan};
+pub use region::{
+    hash_region_blocks, partition_cfg_nodes, partition_program, tarjan_scc, CfgNodeInfo,
+    CompilationRegion, RegionPlan,
+};

@@ -20,7 +20,11 @@ pub use dyn_elf::{
     DynLoadConfig, ElfDynSym, ElfRela, GuestLibrary, ResolvedDynClosure, BRIDGED_NATIVE_LIBS,
     GUEST_SO_BASE, GUEST_SO_END, LINUX_DYN_STUB_BASE, LINUX_DYN_STUB_END, LINUX_DYN_STUB_STRIDE,
 };
-pub use lifter::{lift_image, IndirectDispatchTable, LiftConfig, LiftError, LiftResult};
+pub use lifter::{
+    build_program_shell, discover_cfg_index, discover_rodata_jump_targets, lift_image,
+    lift_region_blocks, write_cfg_index_disk, CfgBlockMeta, CfgIndex, IndirectDispatchTable,
+    LiftConfig, LiftError, LiftResult,
+};
 pub use loader::{load_binary, BinaryFormat, BoundImport, LoadError, LoadedImage};
 pub use pcode_rules::{PcodeRule, PcodeRuleTable};
 pub use pe_loader::{

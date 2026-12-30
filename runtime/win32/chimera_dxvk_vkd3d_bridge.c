@@ -72,6 +72,12 @@ typedef struct {
     void    *fn_dxvk_d3d11_create_dev;
     void    *fn_dxvk_create_factory1;
     void    *fn_vkd3d_create_dev;
+    void    *vulkan_handle;
+    int      vulkan_available;
+    uint32_t vulkan_api_version;
+    uint32_t vulkan_vk11_ext_hits;
+    char     vulkan_device_name[128];
+    const char *backend_identity;
 } CanopusNativeStack;
 
 typedef struct {
@@ -231,6 +237,76 @@ static void probe_native_wine_dxvk_vkd3d(void) {
         }
     }
     g_bridge.native.wine_handle = try_dlopen_list("CANOPUS_WINE_SO", wine_names);
+    /* Live runtime Vulkan capability probe via dlopen(libvulkan.so.1) without compile-time SDK dependency */
+    static const char *const vulkan_names[] = { "libvulkan.so.1", "libvulkan.so", NULL };
+    g_bridge.native.vulkan_handle = try_dlopen_list("CANOPUS_VULKAN_SO", vulkan_names);
+    snprintf(g_bridge.native.vulkan_device_name, sizeof(g_bridge.native.vulkan_device_name), "none");
+    if (g_bridge.native.vulkan_handle) {
+        typedef int32_t (*PFN_vkCreateInstance)(const void *, const void *, void **);
+        typedef void (*PFN_vkDestroyInstance)(void *, const void *);
+        typedef int32_t (*PFN_vkEnumeratePhysicalDevices)(void *, uint32_t *, void **);
+        typedef void (*PFN_vkGetPhysicalDeviceProperties)(void *, void *);
+        typedef int32_t (*PFN_vkEnumerateDeviceExtensionProperties)(void *, const char *, uint32_t *, void *);
+        PFN_vkCreateInstance pCreate = (PFN_vkCreateInstance)dlsym(g_bridge.native.vulkan_handle, "vkCreateInstance");
+        PFN_vkDestroyInstance pDestroy = (PFN_vkDestroyInstance)dlsym(g_bridge.native.vulkan_handle, "vkDestroyInstance");
+        PFN_vkEnumeratePhysicalDevices pEnumDev = (PFN_vkEnumeratePhysicalDevices)dlsym(g_bridge.native.vulkan_handle, "vkEnumeratePhysicalDevices");
+        PFN_vkGetPhysicalDeviceProperties pGetProps = (PFN_vkGetPhysicalDeviceProperties)dlsym(g_bridge.native.vulkan_handle, "vkGetPhysicalDeviceProperties");
+        PFN_vkEnumerateDeviceExtensionProperties pEnumExt = (PFN_vkEnumerateDeviceExtensionProperties)dlsym(g_bridge.native.vulkan_handle, "vkEnumerateDeviceExtensionProperties");
+        if (pCreate && pDestroy && pEnumDev && pGetProps) {
+            struct { uint32_t sType; uint32_t _p0; const void *pNext; const char *appName; uint32_t appVer; const char *engName; uint32_t engVer; uint32_t apiVer; } app_info;
+            memset(&app_info, 0, sizeof(app_info));
+            app_info.sType = 0; app_info.appName = "CanopusSpectra"; app_info.engName = "Canopus"; app_info.apiVer = (1U << 22) | (1U << 12);
+            struct { uint32_t sType; uint32_t _p0; const void *pNext; uint32_t flags; uint32_t _p1; const void *pAppInfo; uint32_t nLayers; uint32_t _p2; const char *const *ppLayers; uint32_t nExt; uint32_t _p3; const char *const *ppExt; } ci;
+            memset(&ci, 0, sizeof(ci));
+            ci.sType = 1; ci.pAppInfo = &app_info;
+            void *inst = NULL;
+            if (pCreate(&ci, NULL, &inst) == 0 && inst) {
+                uint32_t dev_count = 0;
+                if (pEnumDev(inst, &dev_count, NULL) == 0 && dev_count > 0) {
+                    void *devs[8];
+                    if (dev_count > 8) dev_count = 8;
+                    if (pEnumDev(inst, &dev_count, devs) == 0 && dev_count > 0) {
+                        uint8_t props[1024];
+                        memset(props, 0, sizeof(props));
+                        pGetProps(devs[0], props);
+                        uint32_t api_ver = 0;
+                        memcpy(&api_ver, props, 4);
+                        g_bridge.native.vulkan_available = 1;
+                        g_bridge.native.vulkan_api_version = api_ver;
+                        /* VkPhysicalDeviceProperties.deviceName is at offset 20 (256 bytes) */
+                        snprintf(g_bridge.native.vulkan_device_name, sizeof(g_bridge.native.vulkan_device_name), "%.127s", (const char *)(props + 20));
+                        if (pEnumExt) {
+                            uint32_t ext_cnt = 0;
+                            if (pEnumExt(devs[0], NULL, &ext_cnt, NULL) == 0 && ext_cnt > 0) {
+                                uint8_t *exts = (uint8_t *)calloc(ext_cnt, 260U);
+                                if (exts && pEnumExt(devs[0], NULL, &ext_cnt, exts) == 0) {
+                                    static const char *const req[] = {
+                                        "VK_KHR_swapchain", "VK_KHR_maintenance1", "VK_KHR_maintenance2",
+                                        "VK_KHR_maintenance3", "VK_KHR_dedicated_allocation",
+                                        "VK_KHR_get_memory_requirements2", "VK_KHR_bind_memory2",
+                                        "VK_KHR_descriptor_update_template", "VK_KHR_sampler_ycbcr_conversion", NULL
+                                    };
+                                    for (int r = 0; req[r]; r++) {
+                                        for (uint32_t e = 0; e < ext_cnt; e++) {
+                                            if (strcmp((const char *)(exts + (size_t)e * 260U), req[r]) == 0) {
+                                                g_bridge.native.vulkan_vk11_ext_hits++;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                free(exts);
+                            }
+                        }
+                    }
+                }
+                pDestroy(inst, NULL);
+            }
+        }
+    }
+    g_bridge.native.backend_identity = (g_bridge.native.dxvk_d3d11_handle && g_bridge.native.vulkan_available)
+        ? "dxvk_native_vulkan"
+        : (g_bridge.native.dxvk_d3d11_handle ? "dxvk_native_no_vulkan" : "headless_sw_rasterizer");
     if (g_bridge.trace) {
         fprintf(stderr,
                 "CANOPUS_BRIDGE: dxvk_d3d11=%s dxvk_dxgi=%s vkd3d=%s wine=%s\n",
@@ -418,7 +494,7 @@ static void spectra_trace_log(const char *iface, const char *method, uint64_t ob
     if (!path || !path[0]) return;
     FILE *f = fopen(path, "a");
     if (!f) return;
-    const char *backend = g_bridge.native.dxvk_d3d11_handle ? "dxvk_native" : "headless_sw_rasterizer";
+    const char *backend = g_bridge.native.backend_identity ? g_bridge.native.backend_identity : "headless_sw_rasterizer";
     fprintf(
         f,
         "{\"backend\":\"%s\",\"iface\":\"%s\",\"method\":\"%s\",\"obj\":\"0x%llx\",\"arg0\":%llu,\"hr\":\"0x%llx\"}\n",

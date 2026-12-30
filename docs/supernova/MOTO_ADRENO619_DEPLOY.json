@@ -1,10 +1,18 @@
 {
-  "target_device": "Moto G34 5G (Qualcomm Snapdragon 695 / Adreno 619)",
+  "target_device": "Moto G51 5G (Qualcomm Snapdragon 480+ / Adreno 619)",
   "vulkan_api_version": "1.1.128",
   "selected_dx_backend": "DXVK Native 1.10.3 (Vulkan 1.1 branch; DXVK 2.x requires Vulkan 1.3+)",
+  "backend_identities": {
+    "hardware_vulkan": "dxvk_native_vulkan",
+    "dxvk_without_vulkan": "dxvk_native_no_vulkan",
+    "headless_fallback": "headless_sw_rasterizer"
+  },
   "hardware_verification_status": "pending_physical_device",
-  "sandbox_verification_status": "verified_headless_sw_rasterizer_arm64_aot",
-  "sandbox_limitation": "x86-64 Linux sandbox has Mesa Lavapipe x86-64 ICD only; no ARM64 libdxvk_d3d11.so or physical Adreno 619 GPU ICD is present in sandbox.",
+  "sandbox_verification_status": {
+    "x86_64_vulkan_probe": "verified_mesa_lavapipe_vk11_extensions",
+    "arm64_pe32_d3d11_aot": "verified_headless_sw_rasterizer_arm64_aot",
+    "arm64_dxvk_native_build": "blocked_offline_sandbox_missing_ndk_meson_sdl2_dxvk_source"
+  },
   "required_vulkan_1_1_extensions": [
     "VK_KHR_swapchain",
     "VK_KHR_maintenance1",
@@ -16,15 +24,10 @@
     "VK_KHR_descriptor_update_template",
     "VK_KHR_sampler_ycbcr_conversion"
   ],
-  "optional_extensions_with_fallback": [
-    "VK_EXT_transform_feedback",
-    "VK_EXT_robustness2",
-    "VK_EXT_custom_border_color"
-  ],
   "android_deployment_steps": [
-    "Compile target PE32+ with: chimera-compile <app.exe> --target aarch64-linux-android --backend cranelift --allow-unimplemented-traps --recover-seeds --output <app_arm64>",
-    "Push <app_arm64>, libdxvk_d3d11.so (1.10.3 ARM64), and libdxvk_dxgi.so (1.10.3 ARM64) to /data/local/tmp/canopus/",
-    "Run with CANOPUS_DXVK_D3D11_SO=/data/local/tmp/canopus/libdxvk_d3d11.so CANOPUS_D3D11_TRACE_LOG=/data/local/tmp/canopus/trace.jsonl",
-    "Confirm trace.jsonl reports backend=dxvk_native and compare readback pixels against headless_sw_rasterizer reference"
+    "Run tools/supernova/deploy_moto_g51_5g.sh <d3d11_arm64_bin> <dxvk_1.10.3_arm64_dir>",
+    "Script pushes binary, vulkan_cap_probe_arm64, libdxvk_d3d11.so, and libdxvk_dxgi.so to /data/local/tmp/canopus/",
+    "Verifies Adreno 619 Vulkan 1.1.128 extensions via vulkan_cap_probe_arm64",
+    "Runs translated PE32+ with CANOPUS_DXVK_D3D11_SO and confirms trace.jsonl reports backend=dxvk_native_vulkan"
   ]
 }

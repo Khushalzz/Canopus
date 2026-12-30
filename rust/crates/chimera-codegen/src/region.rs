@@ -532,6 +532,7 @@ mod tests {
             guest_imports: Vec::new(),
             init_array: Vec::new(),
             initial_fs_base: 0,
+            plugin_modules: vec![],
         }
     }
 

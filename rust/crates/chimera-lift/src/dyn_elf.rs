@@ -7,7 +7,9 @@
 //! with zero `unsafe` code (`#![forbid(unsafe_code)]`).
 
 use crate::loader::{BinaryFormat, LoadedImage};
-use chimera_ir::{ExternalStub, GuestGlobalImport, Segment, StubAbi};
+use chimera_ir::{
+    ExternalStub, GuestGlobalImport, GuestPluginExport, GuestPluginModule, Segment, StubAbi,
+};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -175,6 +177,8 @@ pub struct DynLoadConfig {
     pub guest_so_base: u64,
     /// Exclusive end VA of the guest-to-guest `.so` arena.
     pub guest_so_end: u64,
+    /// Precompiled guest plugin DSOs loaded for runtime `dlopen`/`dlsym`/`dlclose`.
+    pub plugin_dsos: Vec<PathBuf>,
 }
 
 impl Default for DynLoadConfig {
@@ -188,6 +192,7 @@ impl Default for DynLoadConfig {
             pie_base: DEFAULT_PIE_BASE,
             guest_so_base: GUEST_SO_BASE,
             guest_so_end: GUEST_SO_END,
+            plugin_dsos: Vec::new(),
         }
     }
 }
@@ -358,6 +363,8 @@ pub struct ResolvedDynClosure {
     pub plt_stub_map: BTreeMap<u64, u64>,
     /// Initial Variant-II static TLS thread pointer (`fs_base`), or 0 if no PT_TLS.
     pub initial_fs_base: u64,
+    /// AOT-precompiled guest plugin DSOs available to runtime `dlopen`/`dlsym`/`dlclose`.
+    pub plugin_modules: Vec<GuestPluginModule>,
 }
 
 /// Return true if `va` lies inside `[0x7100_0000, 0x7110_0000)`.
@@ -1481,7 +1488,10 @@ fn infer_bridged_library(sym: &ElfDynSym, bridged_needed: &[String]) -> String {
             return l;
         }
     }
-    if matches!(name, "dlopen" | "dlsym" | "dlclose" | "dlerror" | "dladdr") {
+    if matches!(
+        name,
+        "dlopen" | "dlsym" | "dlvsym" | "dlclose" | "dlerror" | "dladdr"
+    ) {
         if let Some(l) = pick("libdl.so.2") {
             return l;
         }
@@ -1604,6 +1614,7 @@ struct LoadedModuleWork {
     min_va: u64,
     max_va: u64,
     info: DynElfInfo,
+    is_plugin: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1670,6 +1681,7 @@ pub fn resolve_dyn_closure(
         min_va: root_min,
         max_va: root_max,
         info: root_info,
+        is_plugin: false,
     }];
 
     let mut bridged_libraries: Vec<String> = Vec::new();
@@ -1761,8 +1773,136 @@ pub fn resolve_dyn_closure(
             min_va: next_guest_va,
             max_va: placed_end,
             info: so_info,
+            is_plugin: false,
         });
         next_guest_va = placed_end;
+    }
+
+    // Load AOT-precompiled guest plugin DSOs (--plugin-dso) into the unified guest VA space.
+    for plugin_path in &cfg.plugin_dsos {
+        let p_bytes = fs::read(plugin_path).map_err(|source| DynElfError::Io {
+            path: plugin_path.display().to_string(),
+            source,
+        })?;
+        let raw_p = parse_raw_elf64(&p_bytes)?;
+        if !raw_p.is_shared_object {
+            return Err(DynElfError::Unsupported(format!(
+                "plugin `{}` is not an ET_DYN shared object",
+                plugin_path.display()
+            )));
+        }
+        next_guest_va = align_up(next_guest_va, GUEST_SO_ALIGN).ok_or_else(|| {
+            DynElfError::GuestSpaceExhausted {
+                library: plugin_path.display().to_string(),
+            }
+        })?;
+        let (min_raw, max_raw) = module_va_span(&raw_p)?;
+        let span = max_raw - min_raw;
+        let placed_end =
+            next_guest_va
+                .checked_add(span)
+                .ok_or_else(|| DynElfError::GuestSpaceExhausted {
+                    library: plugin_path.display().to_string(),
+                })?;
+        if placed_end > cfg.guest_so_end {
+            return Err(DynElfError::GuestSpaceExhausted {
+                library: plugin_path.display().to_string(),
+            });
+        }
+        let load_bias = next_guest_va.wrapping_sub(min_raw);
+        let p_info = parse_dyn_info_with_bias(&p_bytes, &raw_p, load_bias)?;
+        let p_name = p_info.soname.clone().unwrap_or_else(|| {
+            plugin_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| plugin_path.display().to_string())
+        });
+        let p_dir = plugin_path.parent();
+        let child_search = expand_search_paths(
+            &cfg.search_paths,
+            p_dir,
+            p_info.rpath.as_deref(),
+            p_info.runpath.as_deref(),
+        );
+        for dep in &p_info.needed {
+            queue.push_back((dep.clone(), p_name.clone(), child_search.clone()));
+        }
+        if let Some(soname) = &p_info.soname {
+            loaded_guest_set.insert(soname.clone());
+        }
+        loaded_guest_set.insert(p_name.clone());
+        modules.push(LoadedModuleWork {
+            name: p_name,
+            path: Some(plugin_path.clone()),
+            load_bias,
+            min_va: next_guest_va,
+            max_va: placed_end,
+            info: p_info,
+            is_plugin: true,
+        });
+        next_guest_va = placed_end;
+
+        while let Some((needed, required_by, search_dirs)) = queue.pop_front() {
+            if cfg.is_bridged(&needed) {
+                if bridged_set.insert(needed.clone()) {
+                    bridged_libraries.push(needed);
+                }
+                continue;
+            }
+            if loaded_guest_set.contains(&needed) {
+                continue;
+            }
+            let found_path = search_dirs
+                .iter()
+                .map(|d| d.join(&needed))
+                .find(|cand| cand.is_file())
+                .ok_or_else(|| DynElfError::MissingLibrary {
+                    needed: needed.clone(),
+                    required_by: required_by.clone(),
+                })?;
+            let so_bytes = fs::read(&found_path).map_err(|source| DynElfError::Io {
+                path: found_path.display().to_string(),
+                source,
+            })?;
+            let raw_so = parse_raw_elf64(&so_bytes)?;
+            next_guest_va = align_up(next_guest_va, GUEST_SO_ALIGN).ok_or_else(|| {
+                DynElfError::GuestSpaceExhausted {
+                    library: needed.clone(),
+                }
+            })?;
+            let (dmin, dmax) = module_va_span(&raw_so)?;
+            let dspan = dmax - dmin;
+            let dend = next_guest_va.checked_add(dspan).ok_or_else(|| {
+                DynElfError::GuestSpaceExhausted {
+                    library: needed.clone(),
+                }
+            })?;
+            let dbias = next_guest_va.wrapping_sub(dmin);
+            let dinfo = parse_dyn_info_with_bias(&so_bytes, &raw_so, dbias)?;
+            let dsearch = expand_search_paths(
+                &cfg.search_paths,
+                found_path.parent(),
+                dinfo.rpath.as_deref(),
+                dinfo.runpath.as_deref(),
+            );
+            for dep in &dinfo.needed {
+                queue.push_back((dep.clone(), needed.clone(), dsearch.clone()));
+            }
+            if let Some(soname) = &dinfo.soname {
+                loaded_guest_set.insert(soname.clone());
+            }
+            loaded_guest_set.insert(needed.clone());
+            modules.push(LoadedModuleWork {
+                name: needed,
+                path: Some(found_path),
+                load_bias: dbias,
+                min_va: next_guest_va,
+                max_va: dend,
+                info: dinfo,
+                is_plugin: false,
+            });
+            next_guest_va = dend;
+        }
     }
 
     // Build global symbol tables (unversioned default + GNU versioned) in ELF load order.
@@ -2213,10 +2353,64 @@ pub fn resolve_dyn_closure(
     check_no_segment_overlap(&merged_segments)?;
 
     for m in modules.iter().rev() {
-        init_array.extend_from_slice(&m.info.init_array);
+        if !m.is_plugin {
+            init_array.extend_from_slice(&m.info.init_array);
+        }
     }
     for m in &modules {
-        fini_array.extend_from_slice(&m.info.fini_array);
+        if !m.is_plugin {
+            fini_array.extend_from_slice(&m.info.fini_array);
+        }
+    }
+    let mut plugin_modules: Vec<GuestPluginModule> = Vec::new();
+    for (midx, m) in modules.iter().enumerate() {
+        if !m.is_plugin {
+            continue;
+        }
+        let mut aliases: Vec<String> = Vec::new();
+        aliases.push(m.name.clone());
+        if let Some(soname) = &m.info.soname {
+            if !aliases.contains(soname) {
+                aliases.push(soname.clone());
+            }
+        }
+        if let Some(pth) = &m.path {
+            let full = pth.display().to_string();
+            if !aliases.contains(&full) {
+                aliases.push(full);
+            }
+            if let Some(fname) = pth.file_name().map(|n| n.to_string_lossy().to_string()) {
+                if !aliases.contains(&fname) {
+                    aliases.push(fname);
+                }
+            }
+        }
+        let mut exports: Vec<GuestPluginExport> = Vec::new();
+        for sym in &m.info.syms {
+            if sym.is_exported() && !sym.name.is_empty() {
+                exports.push(GuestPluginExport {
+                    name: sym.name.clone(),
+                    version: sym.version.clone().unwrap_or_default(),
+                    va: sym.value.wrapping_add(m.load_bias),
+                });
+            }
+        }
+        plugin_modules.push(GuestPluginModule {
+            name: m.name.clone(),
+            min_va: m.min_va,
+            max_va: m.max_va,
+            tls_modid: (midx as u64) + 1,
+            tls_va: if let Some(off) = tls_tp_offsets[midx] {
+                initial_fs_base.wrapping_add(off as u64)
+            } else {
+                0
+            },
+            tls_memsz: m.info.tls_template.as_ref().map(|t| t.1).unwrap_or(0),
+            aliases,
+            init_array: m.info.init_array.clone(),
+            fini_array: m.info.fini_array.clone(),
+            exports,
+        });
     }
 
     let mut guest_libraries = Vec::with_capacity(modules.len().saturating_sub(1));
@@ -2267,6 +2461,7 @@ pub fn resolve_dyn_closure(
         stub_map,
         plt_stub_map,
         initial_fs_base,
+        plugin_modules,
     })
 }
 

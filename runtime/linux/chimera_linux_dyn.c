@@ -73,6 +73,55 @@ typedef struct {
     uint8_t  in_use;
 } ChimeraHeapBlock;
 
+
+/* ATLAS AOT-precompiled guest plugin module registry (dlopen/dlsym/dlvsym/dlclose/dlerror). */
+typedef struct {
+    const char *name;
+    const char *version;
+    uint64_t    va;
+} ChimeraPluginExport;
+
+typedef struct {
+    const char                *name;
+    uint64_t                   min_va;
+    uint64_t                   max_va;
+    uint64_t                   tls_modid;
+    uint64_t                   tls_va;
+    uint64_t                   tls_memsz;
+    const char *const         *aliases;
+    uint32_t                   alias_count;
+    const uint64_t            *init_array;
+    uint32_t                   init_count;
+    const uint64_t            *fini_array;
+    uint32_t                   fini_count;
+    const ChimeraPluginExport *exports;
+    uint32_t                   export_count;
+} ChimeraPluginModule;
+
+extern const ChimeraPluginModule chimera_plugin_modules[] __attribute__((weak));
+extern const uint32_t chimera_plugin_module_count __attribute__((weak));
+extern int64_t chimera_guest_call_sysv(ChimeraVm *vm, uint64_t fn_pc, int nargs, const uint64_t *args);
+extern void chimera_plugin_sync_writable(uint64_t min_va, uint64_t max_va, uint64_t tls_va, uint64_t tls_memsz, uint8_t **snap_ptr, size_t *snap_len, int restore) __attribute__((weak));
+
+#define CHIMERA_DL_HANDLE_BASE 0x0000000077000001ULL
+#define CHIMERA_MAX_PLUGINS    64U
+static uint32_t g_plugin_refcounts[CHIMERA_MAX_PLUGINS];
+static uint8_t *g_plugin_snaps[CHIMERA_MAX_PLUGINS];
+static size_t   g_plugin_snap_lens[CHIMERA_MAX_PLUGINS];
+static char     g_dlerror_msg[256];
+static int      g_dlerror_pending = 0;
+static uint64_t g_dlerror_guest_va = 0;
+
+static void atlas_set_dlerror(const char *msg) {
+    snprintf(g_dlerror_msg, sizeof(g_dlerror_msg), "%s", msg ? msg : "dl error");
+    g_dlerror_pending = 1;
+}
+
+static const char *atlas_basename(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash ? (slash + 1) : path;
+}
+
 /* Weak hooks allowing Android/desktop SDL2 and Vulkan bridges to plug straight in. */
 __attribute__((weak))
 int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, uint64_t *next_pc_out) {
@@ -2121,6 +2170,13 @@ static int dispatch_libc_or_libm(
     if (strcmp(sym, "__tls_get_addr") == 0) {
         uint64_t ti_module = chimera_rt_load(vm, a0, 8, pc);
         uint64_t ti_offset = chimera_rt_load(vm, a0 + 8ULL, 8, pc);
+        uint32_t nplugs = (&chimera_plugin_module_count != NULL) ? chimera_plugin_module_count : 0U;
+        for (uint32_t i = 0; i < nplugs; i++) {
+            if (chimera_plugin_modules[i].tls_modid == ti_module && chimera_plugin_modules[i].tls_va != 0ULL) {
+                sysv_set_ret_u64(vm, chimera_plugin_modules[i].tls_va + ti_offset);
+                return 1;
+            }
+        }
         if (ti_module >= CHIMERA_MAX_DYN_TLS_MODS) {
             chimera_rt_fault(125, pc, "__tls_get_addr module id out of range");
             return 1;
@@ -2246,6 +2302,146 @@ static int dispatch_libc_or_libm(
             if (last_rc != 0) break;
         }
         sysv_set_ret_u64(vm, (uint64_t)last_rc);
+        return 1;
+    }
+    if (strcmp(sym, "dlopen") == 0) {
+        if (a0 == 0) {
+            atlas_set_dlerror("dlopen(NULL) main-program handle not supported");
+            sysv_set_ret_u64(vm, 0ULL);
+            return 1;
+        }
+        char req[512];
+        chimera_rt_copy_cstr(vm, a0, req, sizeof(req), pc);
+        const char *req_base = atlas_basename(req);
+        uint32_t nmods = (&chimera_plugin_module_count != NULL) ? chimera_plugin_module_count : 0U;
+        if (nmods > CHIMERA_MAX_PLUGINS) nmods = CHIMERA_MAX_PLUGINS;
+        int found = -1;
+        for (uint32_t i = 0; i < nmods; i++) {
+            const ChimeraPluginModule *m = &chimera_plugin_modules[i];
+            if (m->name && (strcmp(m->name, req) == 0 || strcmp(m->name, req_base) == 0)) {
+                found = (int)i;
+                break;
+            }
+            for (uint32_t a = 0; a < m->alias_count; a++) {
+                if (m->aliases[a] && (strcmp(m->aliases[a], req) == 0 || strcmp(m->aliases[a], req_base) == 0)) {
+                    found = (int)i;
+                    break;
+                }
+            }
+            if (found >= 0) break;
+        }
+        if (found < 0) {
+            atlas_set_dlerror("ATLAS fail-closed: unknown or uncompiled guest plugin module");
+            sysv_set_ret_u64(vm, 0ULL);
+            return 1;
+        }
+        uint32_t idx = (uint32_t)found;
+        g_plugin_refcounts[idx]++;
+        if (g_plugin_refcounts[idx] == 1U) {
+            const ChimeraPluginModule *m = &chimera_plugin_modules[idx];
+            if (chimera_plugin_sync_writable) {
+                chimera_plugin_sync_writable(m->min_va, m->max_va, m->tls_va, m->tls_memsz, &g_plugin_snaps[idx], &g_plugin_snap_lens[idx], 0);
+            }
+            for (uint32_t k = 0; k < m->init_count; k++) {
+                if (m->init_array[k] != 0ULL) {
+                    chimera_guest_call_sysv(vm, m->init_array[k], 0, NULL);
+                }
+            }
+        }
+        g_dlerror_pending = 0;
+        sysv_set_ret_u64(vm, CHIMERA_DL_HANDLE_BASE + (uint64_t)idx);
+        return 1;
+    }
+    if (strcmp(sym, "dlsym") == 0 || strcmp(sym, "dlvsym") == 0) {
+        uint32_t nmods = (&chimera_plugin_module_count != NULL) ? chimera_plugin_module_count : 0U;
+        if (nmods > CHIMERA_MAX_PLUGINS) nmods = CHIMERA_MAX_PLUGINS;
+        if (a0 < CHIMERA_DL_HANDLE_BASE || (a0 - CHIMERA_DL_HANDLE_BASE) >= (uint64_t)nmods) {
+            atlas_set_dlerror("dlsym: invalid plugin handle");
+            sysv_set_ret_u64(vm, 0ULL);
+            return 1;
+        }
+        uint32_t idx = (uint32_t)(a0 - CHIMERA_DL_HANDLE_BASE);
+        if (g_plugin_refcounts[idx] == 0U) {
+            atlas_set_dlerror("dlsym: plugin module is closed");
+            sysv_set_ret_u64(vm, 0ULL);
+            return 1;
+        }
+        char qsym[256];
+        char qver[128];
+        chimera_rt_copy_cstr(vm, a1, qsym, sizeof(qsym), pc);
+        int want_ver = (strcmp(sym, "dlvsym") == 0 && a2 != 0ULL);
+        if (want_ver) {
+            chimera_rt_copy_cstr(vm, a2, qver, sizeof(qver), pc);
+        } else {
+            qver[0] = '\0';
+        }
+        const ChimeraPluginModule *m = &chimera_plugin_modules[idx];
+        uint64_t found_va = 0ULL;
+        for (uint32_t e = 0; e < m->export_count; e++) {
+            const ChimeraPluginExport *ex = &m->exports[e];
+            if (!ex->name || strcmp(ex->name, qsym) != 0) continue;
+            if (want_ver) {
+                if (ex->version && strcmp(ex->version, qver) == 0) {
+                    found_va = ex->va;
+                    break;
+                }
+            } else {
+                found_va = ex->va;
+                break;
+            }
+        }
+        if (found_va == 0ULL) {
+            atlas_set_dlerror("dlsym: symbol not found in guest plugin");
+        } else {
+            g_dlerror_pending = 0;
+        }
+        sysv_set_ret_u64(vm, found_va);
+        return 1;
+    }
+    if (strcmp(sym, "dlclose") == 0) {
+        uint32_t nmods = (&chimera_plugin_module_count != NULL) ? chimera_plugin_module_count : 0U;
+        if (nmods > CHIMERA_MAX_PLUGINS) nmods = CHIMERA_MAX_PLUGINS;
+        if (a0 < CHIMERA_DL_HANDLE_BASE || (a0 - CHIMERA_DL_HANDLE_BASE) >= (uint64_t)nmods) {
+            atlas_set_dlerror("dlclose: invalid plugin handle");
+            sysv_set_ret_u64(vm, (uint64_t)(int64_t)-1);
+            return 1;
+        }
+        uint32_t idx = (uint32_t)(a0 - CHIMERA_DL_HANDLE_BASE);
+        if (g_plugin_refcounts[idx] == 0U) {
+            atlas_set_dlerror("dlclose: plugin already closed");
+            sysv_set_ret_u64(vm, (uint64_t)(int64_t)-1);
+            return 1;
+        }
+        g_plugin_refcounts[idx]--;
+        if (g_plugin_refcounts[idx] == 0U) {
+            const ChimeraPluginModule *m = &chimera_plugin_modules[idx];
+            for (uint32_t k = m->fini_count; k > 0U; k--) {
+                if (m->fini_array[k - 1U] != 0ULL) {
+                    chimera_guest_call_sysv(vm, m->fini_array[k - 1U], 0, NULL);
+                }
+            }
+            if (chimera_plugin_sync_writable) {
+                chimera_plugin_sync_writable(m->min_va, m->max_va, m->tls_va, m->tls_memsz, &g_plugin_snaps[idx], &g_plugin_snap_lens[idx], 1);
+            }
+        }
+        g_dlerror_pending = 0;
+        sysv_set_ret_u64(vm, 0ULL);
+        return 1;
+    }
+    if (strcmp(sym, "dlerror") == 0) {
+        if (!g_dlerror_pending) {
+            sysv_set_ret_u64(vm, 0ULL);
+            return 1;
+        }
+        g_dlerror_pending = 0;
+        if (g_dlerror_guest_va == 0ULL) {
+            g_dlerror_guest_va = chimera_rt_alloc_arena(vm, sizeof(g_dlerror_msg), 8);
+        }
+        uint8_t *hp = chimera_rt_host_ptr(vm, g_dlerror_guest_va, sizeof(g_dlerror_msg), 1, pc);
+        if (hp) {
+            memcpy(hp, g_dlerror_msg, sizeof(g_dlerror_msg));
+        }
+        sysv_set_ret_u64(vm, g_dlerror_guest_va);
         return 1;
     }
     if (strcmp(sym, "__cxa_thread_atexit_impl") == 0) {

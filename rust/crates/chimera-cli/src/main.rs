@@ -69,6 +69,7 @@ fn run() -> Result<(), String> {
     let mut max_blocks: usize = 131_072;
     let mut lib_paths: Vec<PathBuf> = Vec::new();
     let mut host_bridge_libs: Vec<String> = Vec::new();
+    let mut plugin_dsos: Vec<PathBuf> = Vec::new();
     let mut force_streaming = false;
     let mut dll_dirs: Vec<PathBuf> = Vec::new();
     let mut extra_seeds: Vec<u64> = Vec::new();
@@ -123,6 +124,10 @@ fn run() -> Result<(), String> {
             "--host-bridge-lib" => {
                 host_bridge_libs.push(args.next().ok_or("--host-bridge-lib requires a soname")?)
             }
+            "--plugin-dso" => plugin_dsos.push(PathBuf::from(
+                args.next()
+                    .ok_or("--plugin-dso requires a shared-library path")?,
+            )),
             "--streaming" => force_streaming = true,
             "--lib-path" => lib_paths.push(PathBuf::from(
                 args.next().ok_or("missing --lib-path value")?,
@@ -196,7 +201,15 @@ fn run() -> Result<(), String> {
     let raw = fs::read(&input).map_err(|e| format!("failed to read {}: {e}", input.display()))?;
     let is_pe = raw.len() >= 2 && raw[0] == b'M' && raw[1] == b'Z';
 
-    let (image, ext_stubs, guest_imports, init_array, initial_fs_base, loaded_seeds) = if is_pe {
+    let (
+        image,
+        ext_stubs,
+        guest_imports,
+        init_array,
+        initial_fs_base,
+        loaded_seeds,
+        plugin_modules,
+    ) = if is_pe {
         let mut pe_opts = PeLoadOptions::default();
         if let Some(parent) = input.parent() {
             pe_opts.dll_search_dirs.push(parent.to_path_buf());
@@ -272,11 +285,13 @@ fn run() -> Result<(), String> {
             pe.init_array,
             0u64,
             seeds.into_iter().collect::<Vec<_>>(),
+            Vec::new(),
         )
     } else if dynamic_elf {
         let mut dcfg = DynLoadConfig::default();
         dcfg.search_paths.extend(lib_paths.iter().cloned());
         dcfg.bridged_libs.extend(host_bridge_libs.iter().cloned());
+        dcfg.plugin_dsos.extend(plugin_dsos.iter().cloned());
         let resolved = resolve_dyn_closure(&raw, Some(&input), &dcfg)
             .map_err(|e| format!("dyn_elf error: {e}"))?;
         let mut seeds: BTreeSet<u64> = BTreeSet::new();
@@ -287,6 +302,23 @@ fn run() -> Result<(), String> {
             for &va in lib.exported_symbols.values() {
                 if resolved.image.is_executable(va) {
                     seeds.insert(va);
+                }
+            }
+        }
+        for pm in &resolved.plugin_modules {
+            for &va in &pm.init_array {
+                if resolved.image.is_executable(va) {
+                    seeds.insert(va);
+                }
+            }
+            for &va in &pm.fini_array {
+                if resolved.image.is_executable(va) {
+                    seeds.insert(va);
+                }
+            }
+            for ex in &pm.exports {
+                if resolved.image.is_executable(ex.va) {
+                    seeds.insert(ex.va);
                 }
             }
         }
@@ -329,6 +361,7 @@ fn run() -> Result<(), String> {
             resolved.init_array,
             resolved.initial_fs_base,
             seeds.into_iter().collect::<Vec<_>>(),
+            resolved.plugin_modules,
         )
     } else {
         (
@@ -337,6 +370,7 @@ fn run() -> Result<(), String> {
             Vec::new(),
             Vec::new(),
             0u64,
+            Vec::new(),
             Vec::new(),
         )
     };
@@ -418,6 +452,7 @@ fn run() -> Result<(), String> {
         shell.guest_imports = guest_imports;
         shell.init_array = init_array;
         shell.initial_fs_base = initial_fs_base;
+        shell.plugin_modules = plugin_modules.clone();
 
         let cl_cfg = CraneliftConfig {
             android,
@@ -519,6 +554,7 @@ fn run() -> Result<(), String> {
     lifted_program.guest_imports = guest_imports;
     lifted_program.init_array = init_array;
     lifted_program.initial_fs_base = initial_fs_base;
+    lifted_program.plugin_modules = plugin_modules;
 
     let (program, opt_stats) = if do_opt {
         optimize_program(&lifted_program)

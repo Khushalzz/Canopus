@@ -23,6 +23,18 @@ pub enum IcedLowerOutcome {
     IndirectCall { target: Atom, next_pc: u64 },
     /// Instruction is a return (e.g. `repz ret`).
     Ret,
+    /// Direct unconditional jump to `target`.
+    DirectJump { target: u64 },
+    /// Direct conditional branch (`cond ? yes : no`).
+    CondBranch { cond: Atom, yes: u64, no: u64 },
+    /// 32-bit direct CALL (return address already pushed on 32-bit ESP).
+    DirectCall32 { target: u64, next_pc: u64 },
+    /// 32-bit indirect CALL (return address already pushed on 32-bit ESP).
+    IndirectCall32 { target: Atom, next_pc: u64 },
+    /// 32-bit RET / RET imm16 (return address already popped from 32-bit ESP).
+    DynamicRet32 { target: Atom },
+    /// Linux i386 `int 0x80` syscall.
+    LinuxSyscallI386 { next_pc: u64 },
     /// Instruction is unsupported; fail closed with human-readable mnemonic description.
     Unsupported { len: usize, text: String },
 }
@@ -174,20 +186,42 @@ impl<'a> LowerCtx<'a> {
         Self::atom(out)
     }
 
+    fn read_gpr_zext64(&mut self, reg: Register) -> Option<Atom> {
+        let (_, width, _) = gpr_info(reg)?;
+        let v = self.read_gpr(reg)?;
+        if width == 64 {
+            Some(v)
+        } else {
+            let z = self.fresh(Ty::Bits(64));
+            self.effects.push(Effect::Cast {
+                out: z,
+                src: v,
+                kind: "zext".into(),
+            });
+            Some(Self::atom(z))
+        }
+    }
+
     fn emit_mem_addr(&mut self, insn: &Instruction) -> Option<Atom> {
         let base = insn.memory_base();
         let index = insn.memory_index();
         let disp = insn.memory_displacement64() as i64;
-        if base == Register::RIP {
+        if base == Register::RIP || base == Register::EIP {
             return Some(Atom::int(insn.memory_displacement64(), 64));
         }
+        let is_addr32 = insn.memory_displ_size() == 4
+            && base == Register::None
+            && index == Register::None
+            && insn.code_size() == iced_x86::CodeSize::Code32
+            || (base != Register::None && base.size() == 4)
+            || (index != Register::None && index.size() == 4);
         let mut acc: Option<Atom> = if base != Register::None {
-            Some(self.read_gpr(base)?)
+            Some(self.read_gpr_zext64(base)?)
         } else {
             None
         };
         if index != Register::None {
-            let iv = self.read_gpr(index)?;
+            let iv = self.read_gpr_zext64(index)?;
             let scale = insn.memory_index_scale();
             let scaled = if scale > 1 {
                 let sh = scale.trailing_zeros() as u64;
@@ -205,6 +239,9 @@ impl<'a> LowerCtx<'a> {
             Some(prev) if disp == 0 => prev,
             Some(prev) => self.emit_alu("add", 64, prev, Atom::int(disp as u64, 64)),
         };
+        if is_addr32 {
+            ea = self.emit_alu("and", 64, ea, Atom::int(0xffff_ffff, 64));
+        }
         let seg = insn.segment_prefix();
         if matches!(seg, Register::FS | Register::GS) {
             let base_val = self.fresh(Ty::Bits(64));
@@ -407,61 +444,61 @@ impl<'a> LowerCtx<'a> {
             Self::atom(o)
         };
         match mnem {
-            Mnemonic::Cmove | Mnemonic::Sete => Some(self.read_flag(zf())),
-            Mnemonic::Cmovne | Mnemonic::Setne => {
+            Mnemonic::Cmove | Mnemonic::Sete | Mnemonic::Je => Some(self.read_flag(zf())),
+            Mnemonic::Cmovne | Mnemonic::Setne | Mnemonic::Jne => {
                 let z = self.read_flag(zf());
                 Some(not(self, z))
             }
-            Mnemonic::Cmovb | Mnemonic::Setb => Some(self.read_flag(cf())),
-            Mnemonic::Cmovae | Mnemonic::Setae => {
+            Mnemonic::Cmovb | Mnemonic::Setb | Mnemonic::Jb => Some(self.read_flag(cf())),
+            Mnemonic::Cmovae | Mnemonic::Setae | Mnemonic::Jae => {
                 let c = self.read_flag(cf());
                 Some(not(self, c))
             }
-            Mnemonic::Cmovbe | Mnemonic::Setbe => {
+            Mnemonic::Cmovbe | Mnemonic::Setbe | Mnemonic::Jbe => {
                 let c = self.read_flag(cf());
                 let z = self.read_flag(zf());
                 Some(b_or(self, c, z))
             }
-            Mnemonic::Cmova | Mnemonic::Seta => {
+            Mnemonic::Cmova | Mnemonic::Seta | Mnemonic::Ja => {
                 let c = self.read_flag(cf());
                 let z = self.read_flag(zf());
                 let cz = b_or(self, c, z);
                 Some(not(self, cz))
             }
-            Mnemonic::Cmovs | Mnemonic::Sets => Some(self.read_flag(sf())),
-            Mnemonic::Cmovns | Mnemonic::Setns => {
+            Mnemonic::Cmovs | Mnemonic::Sets | Mnemonic::Js => Some(self.read_flag(sf())),
+            Mnemonic::Cmovns | Mnemonic::Setns | Mnemonic::Jns => {
                 let s = self.read_flag(sf());
                 Some(not(self, s))
             }
-            Mnemonic::Cmovo | Mnemonic::Seto => Some(self.read_flag(of())),
-            Mnemonic::Cmovno | Mnemonic::Setno => {
+            Mnemonic::Cmovo | Mnemonic::Seto | Mnemonic::Jo => Some(self.read_flag(of())),
+            Mnemonic::Cmovno | Mnemonic::Setno | Mnemonic::Jno => {
                 let o = self.read_flag(of());
                 Some(not(self, o))
             }
-            Mnemonic::Cmovp | Mnemonic::Setp => Some(self.read_flag(pf())),
-            Mnemonic::Cmovnp | Mnemonic::Setnp => {
+            Mnemonic::Cmovp | Mnemonic::Setp | Mnemonic::Jp => Some(self.read_flag(pf())),
+            Mnemonic::Cmovnp | Mnemonic::Setnp | Mnemonic::Jnp => {
                 let p = self.read_flag(pf());
                 Some(not(self, p))
             }
-            Mnemonic::Cmovl | Mnemonic::Setl => {
+            Mnemonic::Cmovl | Mnemonic::Setl | Mnemonic::Jl => {
                 let s = self.read_flag(sf());
                 let o = self.read_flag(of());
                 Some(b_xor(self, s, o))
             }
-            Mnemonic::Cmovge | Mnemonic::Setge => {
+            Mnemonic::Cmovge | Mnemonic::Setge | Mnemonic::Jge => {
                 let s = self.read_flag(sf());
                 let o = self.read_flag(of());
                 let lt = b_xor(self, s, o);
                 Some(not(self, lt))
             }
-            Mnemonic::Cmovle | Mnemonic::Setle => {
+            Mnemonic::Cmovle | Mnemonic::Setle | Mnemonic::Jle => {
                 let s = self.read_flag(sf());
                 let o = self.read_flag(of());
                 let z = self.read_flag(zf());
                 let lt = b_xor(self, s, o);
                 Some(b_or(self, z, lt))
             }
-            Mnemonic::Cmovg | Mnemonic::Setg => {
+            Mnemonic::Cmovg | Mnemonic::Setg | Mnemonic::Jg => {
                 let s = self.read_flag(sf());
                 let o = self.read_flag(of());
                 let z = self.read_flag(zf());
@@ -482,7 +519,19 @@ pub fn try_lower_iced(
     dynamic_calls: bool,
     ctx: &mut LowerCtx<'_>,
 ) -> IcedLowerOutcome {
-    let mut decoder = Decoder::with_ip(64, bytes, pc, DecoderOptions::NONE);
+    try_lower_iced_with_bitness(64, bytes, pc, dynamic_calls, ctx)
+}
+
+/// Attempt to decode and lower one x86 (32-bit) or x86-64 (64-bit) instruction at `pc`.
+pub fn try_lower_iced_with_bitness(
+    bitness: u32,
+    bytes: &[u8],
+    pc: u64,
+    dynamic_calls: bool,
+    ctx: &mut LowerCtx<'_>,
+) -> IcedLowerOutcome {
+    let is_32 = bitness == 32;
+    let mut decoder = Decoder::with_ip(bitness, bytes, pc, DecoderOptions::NONE);
     let insn = decoder.decode();
     if insn.is_invalid() || insn.len() == 0 {
         return IcedLowerOutcome::Unsupported {
@@ -944,6 +993,24 @@ pub fn try_lower_iced(
             return IcedLowerOutcome::Continue { next_pc };
         }
         Mnemonic::Leave => {
+            if is_32 {
+                let ebp = ctx.read_gpr_by_name("rbp", 32);
+                let addr64 = ctx.fresh(Ty::Bits(64));
+                ctx.effects.push(Effect::Cast {
+                    out: addr64,
+                    src: ebp,
+                    kind: "zext".into(),
+                });
+                let saved_ebp = ctx.fresh(Ty::Bits(32));
+                ctx.effects.push(Effect::Load {
+                    out: saved_ebp,
+                    addr: LowerCtx::atom(addr64),
+                });
+                let new_esp = ctx.emit_alu("add", 32, ebp, Atom::int(4, 32));
+                ctx.write_gpr_by_name("rsp", 32, new_esp);
+                ctx.write_gpr_by_name("rbp", 32, LowerCtx::atom(saved_ebp));
+                return IcedLowerOutcome::Continue { next_pc };
+            }
             if let Some(rbp) = ctx.read_gpr(Register::RBP) {
                 if ctx.write_gpr(Register::RSP, rbp).is_some() {
                     let saved_rbp = ctx.fresh(Ty::Bits(64));
@@ -981,7 +1048,61 @@ pub fn try_lower_iced(
             }
         }
         Mnemonic::Ret => {
+            if is_32 {
+                let esp = ctx.read_gpr_by_name("rsp", 32);
+                let addr64 = ctx.fresh(Ty::Bits(64));
+                ctx.effects.push(Effect::Cast {
+                    out: addr64,
+                    src: esp,
+                    kind: "zext".into(),
+                });
+                let ret32 = ctx.fresh(Ty::Bits(32));
+                ctx.effects.push(Effect::Load {
+                    out: ret32,
+                    addr: LowerCtx::atom(addr64),
+                });
+                let extra = if insn.op_count() == 1 && insn.op_kind(0) == OpKind::Immediate16 {
+                    u64::from(insn.immediate16())
+                } else {
+                    0u64
+                };
+                let new_esp = ctx.emit_alu("add", 32, esp, Atom::int(4 + extra, 32));
+                ctx.write_gpr_by_name("rsp", 32, new_esp);
+                let ret64 = ctx.fresh(Ty::Bits(64));
+                ctx.effects.push(Effect::Cast {
+                    out: ret64,
+                    src: LowerCtx::atom(ret32),
+                    kind: "zext".into(),
+                });
+                return IcedLowerOutcome::DynamicRet32 {
+                    target: LowerCtx::atom(ret64),
+                };
+            }
             return IcedLowerOutcome::Ret;
+        }
+        Mnemonic::Int if is_32 && insn.op_count() == 1 && insn.immediate8() == 0x80 => {
+            return IcedLowerOutcome::LinuxSyscallI386 { next_pc };
+        }
+        Mnemonic::Lea if insn.op_count() == 2 && insn.op_kind(1) == OpKind::Memory => {
+            if let (Some(dw), Some(ea)) = (
+                LowerCtx::scalar_op_width(&insn, 0),
+                ctx.emit_mem_addr(&insn),
+            ) {
+                let val = if dw == 64 {
+                    ea
+                } else {
+                    let t = ctx.fresh(Ty::Bits(dw));
+                    ctx.effects.push(Effect::Cast {
+                        out: t,
+                        src: ea,
+                        kind: "trunc".into(),
+                    });
+                    LowerCtx::atom(t)
+                };
+                if ctx.write_scalar_op(&insn, 0, val).is_some() {
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
         }
         Mnemonic::Pause | Mnemonic::Lfence => {
             ctx.effects.push(Effect::Fence {
@@ -1070,20 +1191,130 @@ pub fn try_lower_iced(
         _ => {}
     }
 
-    // 2. Indirect JMP / CALL (dynamic_calls mode)
-    if dynamic_calls && mnem == Mnemonic::Jmp && insn.op_count() == 1 {
-        if let Some(target) = ctx.read_scalar_op(&insn, 0, 64) {
-            return IcedLowerOutcome::IndirectJump { target };
+    // 2. Direct & indirect JMP / Jcc / CALL
+    if mnem == Mnemonic::Jmp && insn.op_count() == 1 {
+        if matches!(
+            insn.op_kind(0),
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+        ) {
+            return IcedLowerOutcome::DirectJump {
+                target: insn.near_branch_target(),
+            };
+        }
+        if dynamic_calls || is_32 {
+            let w = if is_32 { 32 } else { 64 };
+            if let Some(raw_t) = ctx.read_scalar_op(&insn, 0, w) {
+                let target = if w == 64 {
+                    raw_t
+                } else {
+                    let z = ctx.fresh(Ty::Bits(64));
+                    ctx.effects.push(Effect::Cast {
+                        out: z,
+                        src: raw_t,
+                        kind: "zext".into(),
+                    });
+                    LowerCtx::atom(z)
+                };
+                return IcedLowerOutcome::IndirectJump { target };
+            }
         }
     }
-    if dynamic_calls && mnem == Mnemonic::Call && insn.op_count() == 1 {
-        if let Some(target) = ctx.read_scalar_op(&insn, 0, 64) {
-            return IcedLowerOutcome::IndirectCall { target, next_pc };
+    if matches!(
+        mnem,
+        Mnemonic::Je
+            | Mnemonic::Jne
+            | Mnemonic::Jb
+            | Mnemonic::Jae
+            | Mnemonic::Jbe
+            | Mnemonic::Ja
+            | Mnemonic::Js
+            | Mnemonic::Jns
+            | Mnemonic::Jo
+            | Mnemonic::Jno
+            | Mnemonic::Jp
+            | Mnemonic::Jnp
+            | Mnemonic::Jl
+            | Mnemonic::Jge
+            | Mnemonic::Jle
+            | Mnemonic::Jg
+    ) && insn.op_count() == 1
+        && matches!(
+            insn.op_kind(0),
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+        )
+    {
+        if let Some(cond) = ctx.eval_cond_mnemonic(mnem) {
+            return IcedLowerOutcome::CondBranch {
+                cond,
+                yes: insn.near_branch_target(),
+                no: next_pc,
+            };
+        }
+    }
+    if mnem == Mnemonic::Call && insn.op_count() == 1 {
+        if is_32 {
+            if matches!(insn.op_kind(0), OpKind::NearBranch16 | OpKind::NearBranch32) {
+                let esp = ctx.read_gpr_by_name("rsp", 32);
+                let new_esp = ctx.emit_alu("sub", 32, esp, Atom::int(4, 32));
+                ctx.write_gpr_by_name("rsp", 32, new_esp);
+                let addr64 = ctx.fresh(Ty::Bits(64));
+                ctx.effects.push(Effect::Cast {
+                    out: addr64,
+                    src: new_esp,
+                    kind: "zext".into(),
+                });
+                ctx.effects.push(Effect::Store {
+                    addr: LowerCtx::atom(addr64),
+                    src: Atom::int(next_pc & 0xffff_ffff, 32),
+                });
+                return IcedLowerOutcome::DirectCall32 {
+                    target: insn.near_branch_target(),
+                    next_pc,
+                };
+            }
+            // Read indirect target BEFORE modifying ESP (handles `call dword ptr [esp+off]`).
+            if let Some(raw_t) = ctx.read_scalar_op(&insn, 0, 32) {
+                let t64 = ctx.fresh(Ty::Bits(64));
+                ctx.effects.push(Effect::Cast {
+                    out: t64,
+                    src: raw_t,
+                    kind: "zext".into(),
+                });
+                let esp = ctx.read_gpr_by_name("rsp", 32);
+                let new_esp = ctx.emit_alu("sub", 32, esp, Atom::int(4, 32));
+                ctx.write_gpr_by_name("rsp", 32, new_esp);
+                let addr64 = ctx.fresh(Ty::Bits(64));
+                ctx.effects.push(Effect::Cast {
+                    out: addr64,
+                    src: new_esp,
+                    kind: "zext".into(),
+                });
+                ctx.effects.push(Effect::Store {
+                    addr: LowerCtx::atom(addr64),
+                    src: Atom::int(next_pc & 0xffff_ffff, 32),
+                });
+                return IcedLowerOutcome::IndirectCall32 {
+                    target: LowerCtx::atom(t64),
+                    next_pc,
+                };
+            }
+        } else if dynamic_calls {
+            if let Some(target) = ctx.read_scalar_op(&insn, 0, 64) {
+                return IcedLowerOutcome::IndirectCall { target, next_pc };
+            }
         }
     }
 
-    // 3. Segment-prefixed MOV (FS:/GS: loads & stores) and general MOVSX/MOVZX/MOVSXD
+    // 3. Segment-prefixed MOV (FS:/GS: loads & stores), segment selector loads, and MOVSX/MOVZX/MOVSXD
     if mnem == Mnemonic::Mov && insn.op_count() == 2 {
+        if insn.op_kind(0) == OpKind::Register
+            && matches!(
+                insn.op0_register(),
+                Register::FS | Register::GS | Register::DS | Register::ES | Register::SS
+            )
+        {
+            return IcedLowerOutcome::Continue { next_pc };
+        }
         if let Some(w) = LowerCtx::scalar_op_width(&insn, 0) {
             if let Some(val) = ctx.read_scalar_op(&insn, 1, w) {
                 if ctx.write_scalar_op(&insn, 0, val).is_some() {
@@ -3235,6 +3466,41 @@ pub fn try_lower_iced(
     // 10. General integer ops missing from fast decoder (PUSH/POP, IMUL, MUL, IDIV, DIV, NEG, NOT, SHL/SHR/SAR, mem-operand ALU/CMP/TEST)
     match mnem {
         Mnemonic::Push if insn.op_count() == 1 => {
+            if is_32 {
+                let sw = match insn.op_kind(0) {
+                    OpKind::Register | OpKind::Memory => {
+                        LowerCtx::scalar_op_width(&insn, 0).unwrap_or(32)
+                    }
+                    _ => 32,
+                };
+                if let Some(v) = ctx.read_scalar_op(&insn, 0, sw) {
+                    let v32 = if sw == 32 {
+                        v
+                    } else {
+                        let o = ctx.fresh(Ty::Bits(32));
+                        ctx.effects.push(Effect::Cast {
+                            out: o,
+                            src: v,
+                            kind: "sext".into(),
+                        });
+                        LowerCtx::atom(o)
+                    };
+                    let esp = ctx.read_gpr_by_name("rsp", 32);
+                    let new_esp = ctx.emit_alu("sub", 32, esp, Atom::int(4, 32));
+                    ctx.write_gpr_by_name("rsp", 32, new_esp);
+                    let addr64 = ctx.fresh(Ty::Bits(64));
+                    ctx.effects.push(Effect::Cast {
+                        out: addr64,
+                        src: new_esp,
+                        kind: "zext".into(),
+                    });
+                    ctx.effects.push(Effect::Store {
+                        addr: LowerCtx::atom(addr64),
+                        src: v32,
+                    });
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
             let sw = match insn.op_kind(0) {
                 OpKind::Register => LowerCtx::scalar_op_width(&insn, 0).unwrap_or(64),
                 OpKind::Memory => LowerCtx::scalar_op_width(&insn, 0).unwrap_or(64),
@@ -3260,6 +3526,37 @@ pub fn try_lower_iced(
             }
         }
         Mnemonic::Pop if insn.op_count() == 1 => {
+            if is_32 {
+                let esp = ctx.read_gpr_by_name("rsp", 32);
+                let addr64 = ctx.fresh(Ty::Bits(64));
+                ctx.effects.push(Effect::Cast {
+                    out: addr64,
+                    src: esp,
+                    kind: "zext".into(),
+                });
+                let out32 = ctx.fresh(Ty::Bits(32));
+                ctx.effects.push(Effect::Load {
+                    out: out32,
+                    addr: LowerCtx::atom(addr64),
+                });
+                let new_esp = ctx.emit_alu("add", 32, esp, Atom::int(4, 32));
+                ctx.write_gpr_by_name("rsp", 32, new_esp);
+                let dw = LowerCtx::scalar_op_width(&insn, 0).unwrap_or(32);
+                let val = if dw == 32 {
+                    LowerCtx::atom(out32)
+                } else {
+                    let t = ctx.fresh(Ty::Bits(dw));
+                    ctx.effects.push(Effect::Cast {
+                        out: t,
+                        src: LowerCtx::atom(out32),
+                        kind: "trunc".into(),
+                    });
+                    LowerCtx::atom(t)
+                };
+                if ctx.write_scalar_op(&insn, 0, val).is_some() {
+                    return IcedLowerOutcome::Continue { next_pc };
+                }
+            }
             let out = ctx.fresh(Ty::Bits(64));
             ctx.effects.push(Effect::Pop64 {
                 out,
@@ -3546,5 +3843,81 @@ pub fn try_lower_iced(
     IcedLowerOutcome::Unsupported {
         len: insn.len(),
         text: desc,
+    }
+}
+
+#[cfg(test)]
+mod i386_lowering_tests {
+    use super::*;
+
+    #[test]
+    fn lowers_i386_stdcall_ret_imm16_and_int80() {
+        // c2 0c 00 = ret 0x000c (stdcall callee cleanup of 12 bytes)
+        let mut next_id = 0u16;
+        let mut next_vid = 0u16;
+        let mut effects = Vec::new();
+        let mut ctx = LowerCtx {
+            next_id: &mut next_id,
+            next_vid: &mut next_vid,
+            effects: &mut effects,
+        };
+        let out = try_lower_iced_with_bitness(32, &[0xc2, 0x0c, 0x00], 0x0804_9000, true, &mut ctx);
+        assert!(matches!(out, IcedLowerOutcome::DynamicRet32 { .. }));
+        // Must add 4 + 12 = 16 to ESP
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::Alu { alu, rhs: Atom::Const { value: chimera_ir::ConstValue::Int(16), .. }, .. } if alu == "add"
+        )));
+
+        // cd 80 = int 0x80
+        effects.clear();
+        let mut ctx2 = LowerCtx {
+            next_id: &mut next_id,
+            next_vid: &mut next_vid,
+            effects: &mut effects,
+        };
+        let out2 = try_lower_iced_with_bitness(32, &[0xcd, 0x80], 0x0804_9010, true, &mut ctx2);
+        assert!(matches!(
+            out2,
+            IcedLowerOutcome::LinuxSyscallI386 {
+                next_pc: 0x0804_9012
+            }
+        ));
+    }
+
+    #[test]
+    fn lowers_i386_push_pop_32bit_stride() {
+        // 50 = push eax; 5b = pop ebx
+        let mut next_id = 0u16;
+        let mut next_vid = 0u16;
+        let mut effects = Vec::new();
+        let mut ctx = LowerCtx {
+            next_id: &mut next_id,
+            next_vid: &mut next_vid,
+            effects: &mut effects,
+        };
+        let o1 = try_lower_iced_with_bitness(32, &[0x50], 0x0804_9020, true, &mut ctx);
+        assert!(matches!(
+            o1,
+            IcedLowerOutcome::Continue {
+                next_pc: 0x0804_9021
+            }
+        ));
+        let o2 = try_lower_iced_with_bitness(32, &[0x5b], 0x0804_9021, true, &mut ctx);
+        assert!(matches!(
+            o2,
+            IcedLowerOutcome::Continue {
+                next_pc: 0x0804_9022
+            }
+        ));
+        // Verify 4-byte sub and 4-byte add on ESP
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::Alu { alu, rhs: Atom::Const { value: chimera_ir::ConstValue::Int(4), .. }, .. } if alu == "sub"
+        )));
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::Alu { alu, rhs: Atom::Const { value: chimera_ir::ConstValue::Int(4), .. }, .. } if alu == "add"
+        )));
     }
 }

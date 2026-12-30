@@ -9,6 +9,113 @@
 use chimera_ir::{Block, Key, Program, Terminator};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+/// Byte order of the guest ISA (ASCENSION ISA-neutral streaming & cache isolation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Endianness {
+    Little,
+    Big,
+}
+
+impl Endianness {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Endianness::Little => "le",
+            Endianness::Big => "be",
+        }
+    }
+}
+
+/// ISA-neutral descriptor folded into VELOCITY region cache keys and streaming pipelines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsaProfile {
+    pub isa_name: &'static str,
+    pub addr_width_bits: u8,
+    pub endianness: Endianness,
+    pub min_insn_align: u8,
+    pub abi_key: &'static str,
+}
+
+impl IsaProfile {
+    pub const fn x86_64_linux() -> Self {
+        Self {
+            isa_name: "x86_64",
+            addr_width_bits: 64,
+            endianness: Endianness::Little,
+            min_insn_align: 1,
+            abi_key: "sysv_amd64",
+        }
+    }
+
+    pub const fn x86_64_pe() -> Self {
+        Self {
+            isa_name: "x86_64",
+            addr_width_bits: 64,
+            endianness: Endianness::Little,
+            min_insn_align: 1,
+            abi_key: "win64_pe",
+        }
+    }
+
+    pub const fn i386_linux() -> Self {
+        Self {
+            isa_name: "i386",
+            addr_width_bits: 32,
+            endianness: Endianness::Little,
+            min_insn_align: 1,
+            abi_key: "sysv_i386",
+        }
+    }
+
+    pub const fn i386_pe() -> Self {
+        Self {
+            isa_name: "i386",
+            addr_width_bits: 32,
+            endianness: Endianness::Little,
+            min_insn_align: 1,
+            abi_key: "win32_pe",
+        }
+    }
+
+    pub const fn aarch64_linux() -> Self {
+        Self {
+            isa_name: "aarch64",
+            addr_width_bits: 64,
+            endianness: Endianness::Little,
+            min_insn_align: 4,
+            abi_key: "aapcs64",
+        }
+    }
+
+    pub const fn riscv64_linux() -> Self {
+        Self {
+            isa_name: "riscv64",
+            addr_width_bits: 64,
+            endianness: Endianness::Little,
+            min_insn_align: 2,
+            abi_key: "rv64_lp64d",
+        }
+    }
+
+    /// Canonical string tag folded into per-region cache keys so distinct guest ISAs,
+    /// address widths, endianness, alignment, or ABIs never alias cached object files.
+    pub fn cache_tag(&self) -> String {
+        format!(
+            "{}:w{}:{}:a{}:{}",
+            self.isa_name,
+            self.addr_width_bits,
+            self.endianness.as_str(),
+            self.min_insn_align,
+            self.abi_key
+        )
+    }
+}
+
+impl Default for IsaProfile {
+    fn default() -> Self {
+        Self::x86_64_linux()
+    }
+}
+
 /// A single bounded compilation unit emitted as its own native Cranelift function.
 #[derive(Debug, Clone)]
 pub struct CompilationRegion {
@@ -641,5 +748,39 @@ pub fn partition_cfg_nodes(
         scc_count,
         max_scc_size,
         call_root_count: call_roots.len(),
+    }
+}
+
+#[cfg(test)]
+mod isa_profile_tests {
+    use super::*;
+    use crate::cranelift_backend::velocity_region_cache_key_for_isa;
+
+    #[test]
+    fn isa_profile_isolates_region_cache_keys() {
+        let profiles = [
+            IsaProfile::x86_64_linux(),
+            IsaProfile::x86_64_pe(),
+            IsaProfile::i386_linux(),
+            IsaProfile::i386_pe(),
+            IsaProfile::aarch64_linux(),
+            IsaProfile::riscv64_linux(),
+        ];
+        let mut keys = std::collections::BTreeSet::new();
+        for prof in &profiles {
+            let k = velocity_region_cache_key_for_isa(
+                prof,
+                "aarch64-unknown-linux-musl",
+                "speed",
+                0,
+                0xdead_beef_cafe_babe,
+            );
+            assert!(
+                keys.insert(k.clone()),
+                "duplicate region cache key {k} for ISA {}",
+                prof.cache_tag()
+            );
+        }
+        assert_eq!(keys.len(), profiles.len());
     }
 }

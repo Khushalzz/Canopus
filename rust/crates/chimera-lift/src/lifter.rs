@@ -1,6 +1,6 @@
 //! Pure-Rust CFG and block-local SSA lifter emitting `chimera_ir::Program`.
 
-use crate::iced_lower::{try_lower_iced, IcedLowerOutcome, LowerCtx};
+use crate::iced_lower::{try_lower_iced, try_lower_iced_with_bitness, IcedLowerOutcome, LowerCtx};
 use crate::loader::LoadedImage;
 use crate::x86_decode::{decode_one, Cond, MemAddr, Op, Reg64};
 use chimera_ir::ir::{VRegDecl, VValue};
@@ -454,9 +454,10 @@ impl BlockBuilder {
 /// Lift a loaded guest image into shared IR, dispatching on the guest ISA.
 pub fn lift_image(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, LiftError> {
     match image.format {
-        crate::loader::BinaryFormat::Elf64X86_64 | crate::loader::BinaryFormat::Pe32PlusX86_64 => {
-            lift_x86_64(image, cfg)
-        }
+        crate::loader::BinaryFormat::Elf64X86_64
+        | crate::loader::BinaryFormat::Elf32X86
+        | crate::loader::BinaryFormat::Pe32PlusX86_64
+        | crate::loader::BinaryFormat::Pe32X86 => lift_x86_64(image, cfg),
         crate::loader::BinaryFormat::Elf64Aarch64 => crate::aarch64::lift_aarch64(image, cfg),
         crate::loader::BinaryFormat::Elf64Riscv64 => crate::riscv64::lift_riscv64(image, cfg),
     }
@@ -523,7 +524,12 @@ fn lift_x86_64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, Lift
         }
     }
 
-    let stack_top = cfg.stack_base + cfg.stack_size;
+    let eff_stack_base = if image.format.bitness() == 32 && cfg.stack_base > 0xFFFF_0000 {
+        0x7FEE_0000u64
+    } else {
+        cfg.stack_base
+    };
+    let stack_top = eff_stack_base + cfg.stack_size;
     let initial_regs = ALL_GPRS
         .iter()
         .map(|r| {
@@ -545,7 +551,7 @@ fn lift_x86_64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, Lift
         ],
         segments: image.segments.clone(),
         stack: Some(Stack {
-            base: cfg.stack_base,
+            base: eff_stack_base,
             size: cfg.stack_size,
             initial: Vec::new(),
         }),
@@ -649,6 +655,143 @@ fn lift_single_block_x86_64(
             }
             return Err(LiftError::UnmappedCode(pc));
         };
+        if image.format.bitness() == 32 {
+            let mut lctx = LowerCtx {
+                next_id: &mut bb.next_id,
+                next_vid: &mut bb.next_vid,
+                effects: &mut bb.effects,
+            };
+            match try_lower_iced_with_bitness(32, bytes, pc, true, &mut lctx) {
+                IcedLowerOutcome::Continue { next_pc: iced_next } => {
+                    pc = iced_next;
+                    continue;
+                }
+                IcedLowerOutcome::DirectJump { target } => {
+                    let tgt = Key {
+                        pc: target,
+                        context: Vec::new(),
+                    };
+                    if visited.insert(tgt.clone()) {
+                        queue.push_back(tgt.clone());
+                    }
+                    break Terminator::Goto { target: tgt };
+                }
+                IcedLowerOutcome::CondBranch { cond, yes, no } => {
+                    let yk = Key {
+                        pc: yes,
+                        context: Vec::new(),
+                    };
+                    let nk = Key {
+                        pc: no,
+                        context: Vec::new(),
+                    };
+                    if visited.insert(yk.clone()) {
+                        queue.push_back(yk.clone());
+                    }
+                    if visited.insert(nk.clone()) {
+                        queue.push_back(nk.clone());
+                    }
+                    break Terminator::Branch {
+                        cond,
+                        yes: yk,
+                        no: nk,
+                    };
+                }
+                IcedLowerOutcome::DirectCall32 {
+                    target,
+                    next_pc: iced_next,
+                } => {
+                    let tgt = Key {
+                        pc: target,
+                        context: Vec::new(),
+                    };
+                    let cont = Key {
+                        pc: iced_next,
+                        context: Vec::new(),
+                    };
+                    dynamic_continuations.insert(cont.clone());
+                    if visited.insert(tgt.clone()) {
+                        queue.push_back(tgt.clone());
+                    }
+                    if visited.insert(cont.clone()) {
+                        queue.push_back(cont.clone());
+                    }
+                    break Terminator::Goto { target: tgt };
+                }
+                IcedLowerOutcome::IndirectCall32 {
+                    target,
+                    next_pc: iced_next,
+                } => {
+                    let cont = Key {
+                        pc: iced_next,
+                        context: Vec::new(),
+                    };
+                    dynamic_continuations.insert(cont.clone());
+                    if visited.insert(cont.clone()) {
+                        queue.push_back(cont.clone());
+                    }
+                    break Terminator::IndirectJump {
+                        target,
+                        allowed: Vec::new(),
+                    };
+                }
+                IcedLowerOutcome::DynamicRet32 { target } => {
+                    break Terminator::IndirectJump {
+                        target,
+                        allowed: Vec::new(),
+                    };
+                }
+                IcedLowerOutcome::IndirectJump { target } => {
+                    break Terminator::IndirectJump {
+                        target,
+                        allowed: Vec::new(),
+                    };
+                }
+                IcedLowerOutcome::LinuxSyscallI386 { next_pc: iced_next } => {
+                    let nk = Key {
+                        pc: iced_next,
+                        context: Vec::new(),
+                    };
+                    if visited.insert(nk.clone()) {
+                        queue.push_back(nk.clone());
+                    }
+                    let nr = bb.read_reg(Reg64::Rax, 64);
+                    let a0 = bb.read_reg(Reg64::Rbx, 64);
+                    let a1 = bb.read_reg(Reg64::Rcx, 64);
+                    let a2 = bb.read_reg(Reg64::Rdx, 64);
+                    let a3 = bb.read_reg(Reg64::Rsi, 64);
+                    let a4 = bb.read_reg(Reg64::Rdi, 64);
+                    let a5 = bb.read_reg(Reg64::Rbp, 64);
+                    break Terminator::Syscall {
+                        service: "linux_raw_i386".into(),
+                        args: vec![nr, a0, a1, a2, a3, a4, a5],
+                        result_reg: "rax".into(),
+                        next: nk,
+                        set_regs: Vec::new(),
+                        undef_regs: Vec::new(),
+                        undef_flags: Vec::new(),
+                    };
+                }
+                IcedLowerOutcome::Ret | IcedLowerOutcome::IndirectCall { .. } => {
+                    let status = bb.read_reg(Reg64::Rax, 64);
+                    break Terminator::Exit { status };
+                }
+                IcedLowerOutcome::Unsupported { text, .. } => {
+                    if cfg.allow_unimplemented_traps {
+                        unimplemented_pcs.push(pc);
+                        break Terminator::UnimplementedTrap {
+                            kind: "instruction".into(),
+                            pc,
+                            text,
+                        };
+                    }
+                    return Err(LiftError::UnsupportedOpcode {
+                        pc,
+                        bytes: bytes[..bytes.len().min(4)].to_vec(),
+                    });
+                }
+            }
+        }
         let Some(insn) = decode_one(pc, bytes) else {
             if cfg.allow_unimplemented_traps {
                 unimplemented_pcs.push(pc);
@@ -1388,6 +1531,51 @@ fn lift_single_block_x86_64(
                             allowed: Vec::new(),
                         };
                     }
+                    IcedLowerOutcome::DirectJump { target } => {
+                        let tgt = Key {
+                            pc: target,
+                            context: key.context.clone(),
+                        };
+                        if visited.insert(tgt.clone()) {
+                            queue.push_back(tgt.clone());
+                        }
+                        break Terminator::Goto { target: tgt };
+                    }
+                    IcedLowerOutcome::CondBranch { cond, yes, no } => {
+                        let yk = Key {
+                            pc: yes,
+                            context: key.context.clone(),
+                        };
+                        let nk = Key {
+                            pc: no,
+                            context: key.context.clone(),
+                        };
+                        if visited.insert(yk.clone()) {
+                            queue.push_back(yk.clone());
+                        }
+                        if visited.insert(nk.clone()) {
+                            queue.push_back(nk.clone());
+                        }
+                        break Terminator::Branch {
+                            cond,
+                            yes: yk,
+                            no: nk,
+                        };
+                    }
+                    IcedLowerOutcome::DirectCall32 { .. }
+                    | IcedLowerOutcome::IndirectCall32 { .. }
+                    | IcedLowerOutcome::DynamicRet32 { .. }
+                    | IcedLowerOutcome::LinuxSyscallI386 { .. } => {
+                        if cfg.allow_unimplemented_traps {
+                            unimplemented_pcs.push(pc);
+                            break Terminator::UnimplementedTrap {
+                                kind: "instruction".into(),
+                                pc,
+                                text: "32-bit outcome in 64-bit mode".into(),
+                            };
+                        }
+                        return Err(LiftError::UnsupportedOpcode { pc, bytes: raw });
+                    }
                     IcedLowerOutcome::Unsupported { text, .. } => {
                         if cfg.allow_unimplemented_traps {
                             unimplemented_pcs.push(pc);
@@ -1435,7 +1623,12 @@ pub fn build_program_shell(image: &LoadedImage, cfg: &LiftConfig) -> Program {
         pc: image.entry_pc,
         context: Vec::new(),
     };
-    let stack_top = cfg.stack_base + cfg.stack_size;
+    let eff_stack_base = if image.format.bitness() == 32 && cfg.stack_base > 0xFFFF_0000 {
+        0x7FEE_0000u64
+    } else {
+        cfg.stack_base
+    };
+    let stack_top = eff_stack_base + cfg.stack_size;
     let initial_regs = ALL_GPRS
         .iter()
         .map(|r| {
@@ -1456,7 +1649,7 @@ pub fn build_program_shell(image: &LoadedImage, cfg: &LiftConfig) -> Program {
         ],
         segments: image.segments.clone(),
         stack: Some(Stack {
-            base: cfg.stack_base,
+            base: eff_stack_base,
             size: cfg.stack_size,
             initial: Vec::new(),
         }),

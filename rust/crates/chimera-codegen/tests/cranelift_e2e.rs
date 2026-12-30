@@ -637,6 +637,7 @@ fn cranelift_e2e_multi_region_modular_execution_matches_interpreter() {
         opt_level: "speed",
         region_budget: 2,
         cache_dir: None,
+        guest_isa: Default::default(),
     };
     let artifact = compile_aarch64_object(&prog, &cfg).expect("compile multi-region");
     assert!(
@@ -726,6 +727,7 @@ fn cranelift_scalability_10k_blocks_modular_aot() {
         opt_level: "none",
         region_budget: 256,
         cache_dir: None,
+        guest_isa: Default::default(),
     };
     let artifact = compile_aarch64_object(&prog, &cfg).expect("compile 10k modular blocks");
     let elapsed = t0.elapsed();
@@ -974,6 +976,7 @@ fn velocity_disk_spilled_cache_and_selective_invalidation_e2e() {
         opt_level: "none",
         region_budget: 4,
         cache_dir: Some(cache_dir.clone()),
+        guest_isa: Default::default(),
     };
 
     // 1. Cold build: all regions miss and spill to disk
@@ -1114,6 +1117,7 @@ fn velocity_streaming_vs_monolithic_ir_and_native_parity() {
         opt_level: "none",
         region_budget: 2,
         cache_dir: None,
+        guest_isa: Default::default(),
     };
     let art_mono = compile_native_object(&mono.program, &cl_mono).expect("mono compile");
     let bin_mono = tmp.join("mono.aarch64");
@@ -1137,6 +1141,7 @@ fn velocity_streaming_vs_monolithic_ir_and_native_parity() {
         opt_level: "none",
         region_budget: 2,
         cache_dir: Some(cdir),
+        guest_isa: Default::default(),
     };
     let art_cold = compile_streaming_native_object(&shell, &plan, &all_keys, &cl_stream, |r| {
         lift_region_blocks(&img, &lcfg, &cfg_index, &r.block_indices).map_err(|e| e.to_string())

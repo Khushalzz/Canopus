@@ -195,13 +195,6 @@ fn run() -> Result<(), String> {
 
     let raw = fs::read(&input).map_err(|e| format!("failed to read {}: {e}", input.display()))?;
     let is_pe = raw.len() >= 2 && raw[0] == b'M' && raw[1] == b'Z';
-    let format_label = if is_pe {
-        "pe32+"
-    } else if dynamic_elf {
-        "elf64-dynamic"
-    } else {
-        "elf64-static"
-    };
 
     let (image, ext_stubs, guest_imports, init_array, initial_fs_base, loaded_seeds) = if is_pe {
         let mut pe_opts = PeLoadOptions::default();
@@ -367,10 +360,22 @@ fn run() -> Result<(), String> {
         ..Default::default()
     };
 
-    let is_x86_guest = matches!(
-        image.format,
-        chimera_lift::BinaryFormat::Elf64X86_64 | chimera_lift::BinaryFormat::Pe32PlusX86_64
-    );
+    let format_label = match image.format {
+        chimera_lift::BinaryFormat::Elf32X86 => "elf32-i386",
+        chimera_lift::BinaryFormat::Pe32X86 => "pe32-i386",
+        chimera_lift::BinaryFormat::Pe32PlusX86_64 => "pe32+",
+        _ if dynamic_elf => "elf64-dynamic",
+        _ => "elf64-static",
+    };
+    let is_x86_guest = image.format.is_x86();
+    let guest_isa_profile = match image.format {
+        chimera_lift::BinaryFormat::Elf64X86_64 => chimera_codegen::IsaProfile::x86_64_linux(),
+        chimera_lift::BinaryFormat::Elf32X86 => chimera_codegen::IsaProfile::i386_linux(),
+        chimera_lift::BinaryFormat::Pe32PlusX86_64 => chimera_codegen::IsaProfile::x86_64_pe(),
+        chimera_lift::BinaryFormat::Pe32X86 => chimera_codegen::IsaProfile::i386_pe(),
+        chimera_lift::BinaryFormat::Elf64Aarch64 => chimera_codegen::IsaProfile::aarch64_linux(),
+        chimera_lift::BinaryFormat::Elf64Riscv64 => chimera_codegen::IsaProfile::riscv64_linux(),
+    };
     let use_streaming = matches!(backend, Backend::Cranelift)
         && matches!(lift_mode, LiftMode::Recursive)
         && emit_ir.is_none()
@@ -420,6 +425,7 @@ fn run() -> Result<(), String> {
             opt_level: if do_opt { "speed" } else { "none" },
             region_budget,
             cache_dir: cache_dir.clone(),
+            guest_isa: guest_isa_profile.clone(),
         };
         let artifact =
             compile_streaming_native_object(&shell, &plan, &all_keys, &cl_cfg, |region| {
@@ -541,6 +547,7 @@ fn run() -> Result<(), String> {
                 opt_level: if do_opt { "speed" } else { "none" },
                 region_budget,
                 cache_dir: cache_dir.clone(),
+                guest_isa: guest_isa_profile.clone(),
             };
             let lift_mode_str = match lift_mode {
                 LiftMode::Recursive => "recursive",
@@ -553,9 +560,11 @@ fn run() -> Result<(), String> {
                     target: &target,
                     guest_isa: match image.format {
                         chimera_lift::BinaryFormat::Elf64X86_64 => "x86_64",
+                        chimera_lift::BinaryFormat::Elf32X86 => "i386",
                         chimera_lift::BinaryFormat::Elf64Aarch64 => "aarch64",
                         chimera_lift::BinaryFormat::Elf64Riscv64 => "riscv64",
                         chimera_lift::BinaryFormat::Pe32PlusX86_64 => "x86_64-pe",
+                        chimera_lift::BinaryFormat::Pe32X86 => "i386-pe",
                     },
                     do_opt,
                     region_budget,

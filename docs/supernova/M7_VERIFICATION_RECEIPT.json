@@ -1,0 +1,354 @@
+{
+  "milestone": "Operation Supernova Milestone 7",
+  "base_commit": "dfe17b8570bc3f1825efb81f0dedc8c54c46eeeb",
+  "tested_code_sha": "626536e137ed8afb419898c134b4d0a508460898",
+  "branches_merged": [
+    "supernova/m7-aegis-vfs",
+    "supernova/m7-prometheus-atlas",
+    "supernova/m7-velocity-jobs"
+  ],
+  "host_environment": {
+    "arch": "x86_64",
+    "vcpus": 2,
+    "sse4_2_hw": true,
+    "peak_rss_method": "fresh isolated Python child per invocation via resource.getrusage(RUSAGE_CHILDREN).ru_maxrss (/usr/bin/time absent in sandbox)"
+  },
+  "stock_elf_hashes_sha256": {
+    "/usr/bin/busybox": "3d9f2889d6782537624a4e1a10e68a2ddd53e0ee8bac02676f27308f42ec6bf6",
+    "/usr/bin/sha256sum": "6cd7c6bfc81d645ba13b927e31651a1466092a28ed0bd2632e82f8b27882b25e",
+    "/usr/bin/sed": "72dcf1ad8560de658e925dfee171565e0c3f3be38236cf725846bc44971cf4b0"
+  },
+  "workstreams": {
+    "ws1_aegis_capability_vfs": {
+      "status": "PASS",
+      "branch": "supernova/m7-aegis-vfs",
+      "merge_commit": "ce00743",
+      "capabilities": [
+        "Default read-only sandbox unchanged; explicit writable scratch root opt-in via CHIMERA_SANDBOX_RW_ROOT",
+        "Race-safe dirfd-relative component walk using openat(..., O_NOFOLLOW|O_DIRECTORY|O_CLOEXEC)",
+        "ABI-correct x86-64 144-byte struct stat (incl. timestamps/rdev), AT_EMPTY_PATH in newfstatat, getdents64, stat, lstat, fstat, mkdir/mkdirat, unlink/unlinkat/rmdir, rename/renameat/renameat2, chdir/fchdir/getcwd, fcntl, access, utimensat",
+        "32-bit AT_FDCWD sign-extension fix ((int32_t)guest_dirfd == -100)"
+      ],
+      "busybox_find_tar_3way": {
+        "find": "PASS (rc=0, 3 matching .txt files identical across x86-64, ARM64, RV64GC)",
+        "tar_cf_tf_xf": "PASS (rc=0/0/0 across x86-64, ARM64, RV64GC; 4/4 extracted files SHA-256 manifest bit-exact)"
+      },
+      "negative_controls": {
+        "ro_mode_default": "PASS (traversal/symlink/magic-link/dirfd-escape/out-of-sandbox/mkdir/write all rejected with -EACCES/-13 on ARM64 & RV64GC)",
+        "rw_mode_scoped": "PASS (traversal/magic-link/dirfd-escape/out-of-sandbox rejected; scratch mkdir & write succeed on ARM64 & RV64GC)",
+        "invalid_guest_buffer": "PASS (traps cleanly with exit code 125 on ARM64 & RV64GC)"
+      }
+    },
+    "ws2_prometheus_atlas": {
+      "status": "PASS",
+      "branch": "supernova/m7-prometheus-atlas",
+      "merge_commit": "b1f0fd6",
+      "busybox_printf_fix": {
+        "root_cause": "Missing AT_EMPTY_PATH (0x1000) handling in newfstatat(1, \"\", &st, AT_EMPTY_PATH) used by glibc fstat(stdout)",
+        "verification": "PASS 3-way bit-exact (rc=0, val=0042 hex=ff) on x86-64, ARM64, RV64GC"
+      },
+      "differential_checkpoints": {
+        "env_controls": [
+          "CHIMERA_CHECKPOINT_PCS",
+          "CHIMERA_CHECKPOINT_SYSCALLS"
+        ],
+        "verification": "PASS (32 syscall checkpoints emitted on ARM64 & RV64GC with guest PC/tag/RAX/RDI/RSI/RDX/RSP/flags/stk_fnv)"
+      },
+      "unchanged_dynamic_elfs": {
+        "sha256sum": {
+          "path": "/usr/bin/sha256sum",
+          "sha256": "6cd7c6bfc81d645ba13b927e31651a1466092a28ed0bd2632e82f8b27882b25e",
+          "dt_needed": [
+            "libc.so.6"
+          ],
+          "status": "PASS_3WAY_BIT_EXACT",
+          "output": "aae2103fea824771ee337a7744b8b5eb37a4c2e9ab01c908561048a13c8ae6c7  -"
+        },
+        "sed": {
+          "path": "/usr/bin/sed",
+          "sha256": "72dcf1ad8560de658e925dfee171565e0c3f3be38236cf725846bc44971cf4b0",
+          "dt_needed": [
+            "libacl.so.1",
+            "libselinux.so.1",
+            "libc.so.6"
+          ],
+          "generalized_blockers_fixed": [
+            "statfs/statfs64/fstatfs",
+            "__fsetlocking",
+            "__getdelim/getdelim/getline",
+            "strstr"
+          ],
+          "next_unimplemented_stub": "libc.so.6!access (called from libselinux constructor; fails closed rc=124)",
+          "status": "DIAGNOSED_AND_PARTIALLY_ADVANCED_FAIL_CLOSED"
+        }
+      },
+      "atlas_plugin_hardening": {
+        "rtld_local_vs_global": "PASS 3-way (RTLD_LOCAL hidden from dlsym(RTLD_DEFAULT), RTLD_GLOBAL visible in dlsym(RTLD_DEFAULT))",
+        "concurrent_per_thread_plugin_dtv_tls": "PASS 3-way (4 concurrent pthreads x 25 iters: LOCAL_ISO=OK GLOBAL_VIS=OK T0=125 T1=150 T2=175 T3=200; fixed shared static TLS bug by adding _Thread_local DTV with reload generation tracking and mutex-protected arena allocation)"
+      }
+    },
+    "ws3_velocity_bounded_parallel_jobs": {
+      "status": "PASS",
+      "branch": "supernova/m7-velocity-jobs",
+      "merge_commit": "626536e",
+      "target_evaluation": {
+        "goal": "1.5x cold speedup with <= 1 GiB peak RSS on stock /usr/bin/busybox",
+        "arm64_jobs2_cold_wall_speedup": 1.817,
+        "arm64_jobs2_cold_compile_speedup": 2.251,
+        "arm64_jobs2_cold_peak_rss_mib": 379.5,
+        "rv64_jobs2_cold_wall_speedup": 1.736,
+        "rv64_jobs2_cold_compile_speedup": 2.161,
+        "rv64_jobs2_cold_peak_rss_mib": 401.39,
+        "met_target": true,
+        "note": "On this 2-vCPU VM, --jobs 2 achieves 1.82x (ARM64) and 1.74x (RV64GC) end-to-end cold speedup (2.25x / 2.16x compile-stage) at 379.50 / 401.39 MiB peak RSS; --jobs 4 shows expected slight 2-vCPU scheduling overhead (1.70x / 1.60x) while staying <= 429 MiB."
+      },
+      "benchmarks": {
+        "arm64": {
+          "jobs_1": {
+            "cold_wall_s": 20.2484,
+            "cold_peak_rss_mib": 342.44,
+            "cold_velocity": {
+              "cgroup_memory_bytes": 0,
+              "compile_ms": 15932,
+              "corrupt_cache_recoveries": 0,
+              "discover_ms": 292,
+              "jobs": 1,
+              "link_ms": 3735,
+              "partition_ms": 139,
+              "peak_rss_kib": 350660,
+              "region_cache_hits": 0,
+              "region_cache_misses": 570,
+              "spilled_object_bytes": 52151056
+            },
+            "warm_wall_s": 5.0026,
+            "warm_peak_rss_mib": 318.41,
+            "warm_velocity": {
+              "cgroup_memory_bytes": 0,
+              "compile_ms": 707,
+              "corrupt_cache_recoveries": 0,
+              "discover_ms": 276,
+              "jobs": 1,
+              "link_ms": 3637,
+              "partition_ms": 141,
+              "peak_rss_kib": 82200,
+              "region_cache_hits": 570,
+              "region_cache_misses": 0,
+              "spilled_object_bytes": 52151056
+            }
+          },
+          "jobs_2": {
+            "cold_wall_s": 11.1424,
+            "cold_peak_rss_mib": 379.5,
+            "cold_velocity": {
+              "cgroup_memory_bytes": 0,
+              "compile_ms": 7078,
+              "corrupt_cache_recoveries": 0,
+              "discover_ms": 265,
+              "jobs": 2,
+              "link_ms": 3532,
+              "partition_ms": 116,
+              "peak_rss_kib": 388612,
+              "region_cache_hits": 0,
+              "region_cache_misses": 570,
+              "spilled_object_bytes": 52151056
+            },
+            "warm_wall_s": 4.5927,
+            "warm_peak_rss_mib": 318.41,
+            "warm_velocity": {
+              "cgroup_memory_bytes": 0,
+              "compile_ms": 345,
+              "corrupt_cache_recoveries": 0,
+              "discover_ms": 256,
+              "jobs": 2,
+              "link_ms": 3742,
+              "partition_ms": 113,
+              "peak_rss_kib": 113180,
+              "region_cache_hits": 570,
+              "region_cache_misses": 0,
+              "spilled_object_bytes": 52151056
+            },
+            "cold_wall_speedup_vs_j1": 1.817,
+            "cold_compile_speedup_vs_j1": 2.251
+          },
+          "jobs_4": {
+            "cold_wall_s": 11.9349,
+            "cold_peak_rss_mib": 428.68,
+            "cold_velocity": {
+              "cgroup_memory_bytes": 0,
+              "compile_ms": 7754,
+              "corrupt_cache_recoveries": 0,
+              "discover_ms": 281,
+              "jobs": 4,
+              "link_ms": 3610,
+              "partition_ms": 125,
+              "peak_rss_kib": 438968,
+              "region_cache_hits": 0,
+              "region_cache_misses": 570,
+              "spilled_object_bytes": 52151056
+            },
+            "warm_wall_s": 4.5779,
+            "warm_peak_rss_mib": 318.35,
+            "warm_velocity": {
+              "cgroup_memory_bytes": 0,
+              "compile_ms": 367,
+              "corrupt_cache_recoveries": 0,
+              "discover_ms": 270,
+              "jobs": 4,
+              "link_ms": 3689,
+              "partition_ms": 113,
+              "peak_rss_kib": 118936,
+              "region_cache_hits": 570,
+              "region_cache_misses": 0,
+              "spilled_object_bytes": 52151056
+            },
+            "cold_wall_speedup_vs_j1": 1.697,
+            "cold_compile_speedup_vs_j1": 2.055
+          }
+        },
+        "rv64": {
+          "jobs_1": {
+            "cold_wall_s": 20.6459,
+            "cold_peak_rss_mib": 354.08,
+            "cold_velocity": {
+              "cgroup_memory_bytes": 0,
+              "compile_ms": 16641,
+              "corrupt_cache_recoveries": 0,
+              "discover_ms": 280,
+              "jobs": 1,
+              "link_ms": 3461,
+              "partition_ms": 120,
+              "peak_rss_kib": 362576,
+              "region_cache_hits": 0,
+              "region_cache_misses": 570,
+              "spilled_object_bytes": 72847296
+            },
+            "warm_wall_s": 4.4444,
+            "warm_peak_rss_mib": 309.39,
+            "warm_velocity": {
+              "cgroup_memory_bytes": 0,
+              "compile_ms": 659,
+              "corrupt_cache_recoveries": 0,
+              "discover_ms": 279,
+              "jobs": 1,
+              "link_ms": 3243,
+              "partition_ms": 121,
+              "peak_rss_kib": 82308,
+              "region_cache_hits": 570,
+              "region_cache_misses": 0,
+              "spilled_object_bytes": 72847296
+            }
+          },
+          "jobs_2": {
+            "cold_wall_s": 11.8905,
+            "cold_peak_rss_mib": 401.39,
+            "cold_velocity": {
+              "cgroup_memory_bytes": 0,
+              "compile_ms": 7699,
+              "corrupt_cache_recoveries": 0,
+              "discover_ms": 246,
+              "jobs": 2,
+              "link_ms": 3725,
+              "partition_ms": 90,
+              "peak_rss_kib": 411028,
+              "region_cache_hits": 0,
+              "region_cache_misses": 570,
+              "spilled_object_bytes": 72847296
+            },
+            "warm_wall_s": 4.7666,
+            "warm_peak_rss_mib": 309.7,
+            "warm_velocity": {
+              "cgroup_memory_bytes": 0,
+              "compile_ms": 359,
+              "corrupt_cache_recoveries": 0,
+              "discover_ms": 281,
+              "jobs": 2,
+              "link_ms": 3858,
+              "partition_ms": 125,
+              "peak_rss_kib": 92080,
+              "region_cache_hits": 570,
+              "region_cache_misses": 0,
+              "spilled_object_bytes": 72847296
+            },
+            "cold_wall_speedup_vs_j1": 1.736,
+            "cold_compile_speedup_vs_j1": 2.161
+          },
+          "jobs_4": {
+            "cold_wall_s": 12.9412,
+            "cold_peak_rss_mib": 420.43,
+            "cold_velocity": {
+              "cgroup_memory_bytes": 0,
+              "compile_ms": 8562,
+              "corrupt_cache_recoveries": 0,
+              "discover_ms": 275,
+              "jobs": 4,
+              "link_ms": 3831,
+              "partition_ms": 121,
+              "peak_rss_kib": 430520,
+              "region_cache_hits": 0,
+              "region_cache_misses": 570,
+              "spilled_object_bytes": 72847296
+            },
+            "warm_wall_s": 4.0878,
+            "warm_peak_rss_mib": 309.69,
+            "warm_velocity": {
+              "cgroup_memory_bytes": 0,
+              "compile_ms": 354,
+              "corrupt_cache_recoveries": 0,
+              "discover_ms": 303,
+              "jobs": 4,
+              "link_ms": 3165,
+              "partition_ms": 125,
+              "peak_rss_kib": 98784,
+              "region_cache_hits": 570,
+              "region_cache_misses": 0,
+              "spilled_object_bytes": 72847296
+            },
+            "cold_wall_speedup_vs_j1": 1.595,
+            "cold_compile_speedup_vs_j1": 1.944
+          }
+        }
+      },
+      "hardening_checks": {
+        "jobs_1_2_4_parity_arm64": "PASS",
+        "jobs_1_2_4_parity_rv64": "PASS",
+        "corrupt_cache_recovery": {
+          "status": "PASS",
+          "corrupt_cache_recoveries": 2,
+          "region_cache_misses": 2,
+          "region_cache_hits": 568
+        },
+        "concurrent_build_safety": "PASS",
+        "selective_invalidation_opt": {
+          "status": "PASS",
+          "hits": 0,
+          "misses": 570
+        }
+      }
+    }
+  },
+  "locked_gates": {
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_locked_deny_warnings": "PASS",
+    "cargo_test_workspace_locked": "PASS (133 passed, 0 failed, 0 ignored)",
+    "pytest": "PASS (522 passed, 26 skipped, 402 subtests passed)",
+    "z3": "PASS (Z3 5.5.0)"
+  },
+  "regressions_on_tested_sha": {
+    "busybox_stock_applets": "20/20 PASS 3-way bit-exact (all 17 M6 + printf + find + tar -cf/-tf/-xf)",
+    "m6_sse42_pcmpstri_14539": "PASS 3-way hardware parity",
+    "m6_atlas_dlopen_versioned_reload": "PASS 3-way",
+    "m6_aegis_i386_mt_and_oob": "PASS 3-way + OOB rc=125",
+    "m6_pe32_0x010b_abi_fixture": "PASS ARM64 & RV64GC (rc=77; ABI fixture, not Windows PE loader proof)",
+    "m6_vulkan_host_probe": "PASS (host-native x86-64 Mesa Lavapipe offscreen clear/readback 4096/4096 pixels, FNV1A=0xdf48cf684e74c325; NOT translated guest Vulkan or physical GPU)",
+    "m5_i386_elf32_suite": "PASS 3-way",
+    "m4_cpp_cross_dso_exceptions": "PASS 3-way",
+    "m3_typed_ffi_host_bridge_callback": "PASS 3-way",
+    "cranelift_e2e_and_velocity_suite": "PASS (12/12)"
+  },
+  "honestly_deferred_sandbox_limits": [
+    "Physical Moto G51 5G / Adreno GPU Vulkan & DXVK hardware testing (no physical device attached)",
+    "Translated guest Vulkan->host Lavapipe (SPECTRA optional in M7; host-native Lavapipe probe preserved honestly)",
+    "ARMv7 / MIPS / PPC / Windows NDK cross-toolchains and Ghidra .sla/.slaspec (absent in offline sandbox)",
+    "Stock 7zz binary (absent in sandbox)"
+  ]
+}

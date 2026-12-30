@@ -1,0 +1,22 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InBuf {
+    uint in_data[];
+};
+
+layout(set = 0, binding = 1) buffer OutBuf {
+    uint out_data[];
+};
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint x = in_data[idx];
+    x ^= (idx * 0x9e3779b9u) + 0x517cc1b7u;
+    x ^= x >> 16;
+    x *= 0x85ebca6bu;
+    x ^= x >> 13;
+    x *= 0xc2b2ae35u;
+    x ^= x >> 16;
+    out_data[idx] = x;
+}

@@ -19,6 +19,7 @@ fn synthetic_image(entry: u64, code: Vec<u8>) -> LoadedImage {
         }],
         imports: Vec::new(),
         stub_map: BTreeMap::new(),
+        phdr: None,
     }
 }
 
@@ -160,6 +161,7 @@ fn lifts_scalar_sse2_f64_pipeline_end_to_end() {
         }],
         imports: vec![],
         stub_map: Default::default(),
+        phdr: None,
     };
     let lifted = lift_image(&img, &LiftConfig::default()).expect("lift f64");
     let (opt, _stats) = chimera_opt::optimize_program(&lifted.program);
@@ -192,6 +194,7 @@ fn lifts_dynamic_calls_and_resolves_lua_pe_imports_when_present() {
         }],
         imports: vec![],
         stub_map: Default::default(),
+        phdr: None,
     };
     let cfg = LiftConfig {
         dynamic_calls: true,
@@ -229,4 +232,196 @@ fn lifts_dynamic_calls_and_resolves_lua_pe_imports_when_present() {
             "unresolved Lua PE imports: {unresolved:?}"
         );
     }
+}
+
+#[test]
+fn lifts_and_interprets_sqrtpd_register_and_memory_with_edge_inputs() {
+    // 0x402000 layout (RW):
+    //   [0..32]   = ymm_in: [4.0, 9.0, 100.0, 121.0] (f64)
+    //   [32..48]  = mem_in: [16.0, 25.0] (f64)
+    //   [48..64]  = edge_in: [-0.0, -4.0] (f64)
+    //   [64..80]  = zero_in: [+0.0, 0.25] (f64)
+    //   [80..96]  = f32_in: [4.0f, 9.0f, 16.0f, -1.0f]
+    //   [128..160] = out ymm0 after non-VEX sqrtpd xmm0, xmm1 (upper 128 bits preserved)
+    //   [160..176] = out xmm2 from memory sqrtpd xmm2, [rdi+32]
+    //   [176..192] = out xmm3 from edge sqrtpd xmm3, [rdi+48]
+    //   [192..208] = out xmm4 from zero sqrtpd xmm4, [rdi+64]
+    //   [224..256] = out ymm5 from VEX vsqrtpd xmm5, xmm1 (upper 128 bits zeroed)
+    //   [256..288] = out ymm6 from VEX vsqrtpd ymm6, ymm1 (4 x f64)
+    //   [288..304] = out xmm7 from sqrtps xmm7, [rdi+80]
+    let mut rw = vec![0u8; 320];
+    for (i, v) in [4.0_f64, 9.0, 100.0, 121.0].iter().enumerate() {
+        rw[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    for (i, v) in [16.0_f64, 25.0].iter().enumerate() {
+        rw[32 + i * 8..32 + (i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    for (i, v) in [-0.0_f64, -4.0].iter().enumerate() {
+        rw[48 + i * 8..48 + (i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    for (i, v) in [0.0_f64, 0.25].iter().enumerate() {
+        rw[64 + i * 8..64 + (i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    for (i, v) in [4.0_f32, 9.0, 16.0, -1.0].iter().enumerate() {
+        rw[80 + i * 4..80 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    let mut code = vec![
+        0xBF, 0x00, 0x20, 0x40, 0x00, // mov edi, 0x402000
+        0x31, 0xDB, // xor ebx, ebx (mismatch mask)
+        0xC5, 0xFC, 0x10, 0x07, // vmovupd ymm0, [rdi]        ([4, 9, 100, 121])
+        0xC5, 0xFC, 0x10, 0x0F, // vmovupd ymm1, [rdi]        ([4, 9, 100, 121])
+        0xC5, 0xFC, 0x10, 0x2F, // vmovupd ymm5, [rdi]        (pre-populate upper 128 of ymm5)
+        0x66, 0x0F, 0x51,
+        0xC1, // sqrtpd xmm0, xmm1          (reg-reg, preserves upper 128 of ymm0)
+        0xC5, 0xFC, 0x11, 0x87, 0x80, 0x00, 0x00, 0x00, // vmovupd [rdi+128], ymm0
+        0x66, 0x0F, 0x51, 0x57, 0x20, // sqrtpd xmm2, [rdi+32]      (mem operand)
+        0x66, 0x0F, 0x11, 0x97, 0xA0, 0x00, 0x00, 0x00, // movupd [rdi+160], xmm2
+        0x66, 0x0F, 0x51, 0x5F, 0x30, // sqrtpd xmm3, [rdi+48]      (mem: -0.0, -4.0)
+        0x66, 0x0F, 0x11, 0x9F, 0xB0, 0x00, 0x00, 0x00, // movupd [rdi+176], xmm3
+        0x66, 0x0F, 0x51, 0x67, 0x40, // sqrtpd xmm4, [rdi+64]      (mem: +0.0, 0.25)
+        0x66, 0x0F, 0x11, 0xA7, 0xC0, 0x00, 0x00, 0x00, // movupd [rdi+192], xmm4
+        0xC5, 0xF9, 0x51,
+        0xE9, // vsqrtpd xmm5, xmm1         (VEX 128-bit zeros upper 128 of ymm5)
+        0xC5, 0xFC, 0x11, 0xAF, 0xE0, 0x00, 0x00, 0x00, // vmovupd [rdi+224], ymm5
+        0xC5, 0xFD, 0x51, 0xF1, // vsqrtpd ymm6, ymm1         (VEX 256-bit)
+        0xC5, 0xFC, 0x11, 0xB7, 0x00, 0x01, 0x00, 0x00, // vmovupd [rdi+256], ymm6
+        0x0F, 0x51, 0x7F, 0x50, // sqrtps xmm7, [rdi+80]      (mem 4 x f32)
+        0x0F, 0x11, 0xBF, 0x20, 0x01, 0x00, 0x00, // movups [rdi+288], xmm7
+    ];
+
+    fn check_u64(code: &mut Vec<u8>, disp: i32, expected: u64, bit: u32) {
+        code.extend_from_slice(&[0x48, 0xB8]); // mov rax, imm64
+        code.extend_from_slice(&expected.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x39, 0x87]); // cmp [rdi + disp32], rax
+        code.extend_from_slice(&disp.to_le_bytes());
+        code.extend_from_slice(&[0x74, 0x06]); // je +6
+        code.extend_from_slice(&[0x81, 0xCB]); // or ebx, imm32
+        code.extend_from_slice(&(1u32 << bit).to_le_bytes());
+    }
+    fn check_u32(code: &mut Vec<u8>, disp: i32, expected: u32, bit: u32) {
+        code.extend_from_slice(&[0xB8]); // mov eax, imm32
+        code.extend_from_slice(&expected.to_le_bytes());
+        code.extend_from_slice(&[0x39, 0x87]); // cmp [rdi + disp32], eax
+        code.extend_from_slice(&disp.to_le_bytes());
+        code.extend_from_slice(&[0x74, 0x06]); // je +6
+        code.extend_from_slice(&[0x81, 0xCB]); // or ebx, imm32
+        code.extend_from_slice(&(1u32 << bit).to_le_bytes());
+    }
+
+    // Non-VEX sqrtpd xmm0, xmm1: [2.0, 3.0] and upper 128 bits preserved [100.0, 121.0].
+    check_u64(&mut code, 128, 2.0_f64.to_bits(), 0);
+    check_u64(&mut code, 136, 3.0_f64.to_bits(), 1);
+    check_u64(&mut code, 144, 100.0_f64.to_bits(), 2);
+    check_u64(&mut code, 152, 121.0_f64.to_bits(), 3);
+    // Memory sqrtpd xmm2, [rdi+32]: [4.0, 5.0].
+    check_u64(&mut code, 160, 4.0_f64.to_bits(), 4);
+    check_u64(&mut code, 168, 5.0_f64.to_bits(), 5);
+    // Edge inputs: -0.0 preserves sign bit, -4.0 produces NaN.
+    check_u64(&mut code, 176, (-0.0_f64).to_bits(), 6);
+    // ucomisd xmm0, [rdi+184] -> jp if NaN
+    code.extend_from_slice(&[0x66, 0x0F, 0x2E, 0x87]);
+    code.extend_from_slice(&184i32.to_le_bytes());
+    code.extend_from_slice(&[0x7A, 0x06]); // jp +6
+    code.extend_from_slice(&[0x81, 0xCB]);
+    code.extend_from_slice(&(1u32 << 7).to_le_bytes());
+    // Zero / fractional positive inputs: +0.0, 0.5.
+    check_u64(&mut code, 192, 0.0_f64.to_bits(), 8);
+    check_u64(&mut code, 200, 0.5_f64.to_bits(), 9);
+    // VEX vsqrtpd xmm5, xmm1: [2.0, 3.0] and upper 128 bits zeroed.
+    check_u64(&mut code, 224, 2.0_f64.to_bits(), 10);
+    check_u64(&mut code, 232, 3.0_f64.to_bits(), 11);
+    check_u64(&mut code, 240, 0, 12);
+    check_u64(&mut code, 248, 0, 13);
+    // VEX vsqrtpd ymm6, ymm1: [2.0, 3.0, 10.0, 11.0].
+    check_u64(&mut code, 256, 2.0_f64.to_bits(), 14);
+    check_u64(&mut code, 264, 3.0_f64.to_bits(), 15);
+    check_u64(&mut code, 272, 10.0_f64.to_bits(), 16);
+    check_u64(&mut code, 280, 11.0_f64.to_bits(), 17);
+    // Packed sqrtps xmm7, [rdi+80]: [2.0f, 3.0f, 4.0f, NaN].
+    check_u32(&mut code, 288, 2.0_f32.to_bits(), 18);
+    check_u32(&mut code, 292, 3.0_f32.to_bits(), 19);
+    check_u32(&mut code, 296, 4.0_f32.to_bits(), 20);
+    // ucomiss xmm0, [rdi+300] -> jp if NaN
+    code.extend_from_slice(&[0x0F, 0x2E, 0x87]);
+    code.extend_from_slice(&300i32.to_le_bytes());
+    code.extend_from_slice(&[0x7A, 0x06]); // jp +6
+    code.extend_from_slice(&[0x81, 0xCB]);
+    code.extend_from_slice(&(1u32 << 21).to_le_bytes());
+
+    // If ebx == 0, return 42; else return 1 + lowest failing bit index.
+    code.extend_from_slice(&[
+        0xB8, 0x2A, 0x00, 0x00, 0x00, // mov eax, 42
+        0x85, 0xDB, // test ebx, ebx
+        0x74, 0x05, // jz +5
+        0x0F, 0xBC, 0xC3, // bsf eax, ebx
+        0xFF, 0xC0, // inc eax
+        0xC3, // ret
+    ]);
+
+    let img = LoadedImage {
+        phdr: None,
+        format: BinaryFormat::Elf64X86_64,
+        entry_pc: 0x40_1000,
+        image_base: 0x40_0000,
+        segments: vec![
+            Segment {
+                vaddr: 0x40_1000,
+                memsz: code.len() as u64,
+                data: code,
+                flags: 5,
+            },
+            Segment {
+                vaddr: 0x40_2000,
+                memsz: rw.len() as u64,
+                data: rw,
+                flags: 6,
+            },
+        ],
+        imports: Vec::new(),
+        stub_map: BTreeMap::new(),
+    };
+    let lifted = lift_image(&img, &LiftConfig::default()).expect("lift sqrtpd/vsqrtpd/sqrtps");
+    assert!(lifted.unimplemented_pcs.is_empty());
+
+    let res = evaluate(&lifted.program, &EvalOptions::default()).expect("eval sqrtpd");
+    assert_eq!(res.fault, None);
+    assert_eq!(res.status, 42, "failed check #{}", res.status);
+}
+
+#[test]
+fn lifts_cdogs_sdl_sqrtpd_block_without_unimplemented_when_present() {
+    let cdogs_path = Path::new(
+        "/home/etamania/canopus-external/cdogs-2.3.2/C-Dogs.SDL-2.3.2-win64/bin/cdogs-sdl.exe",
+    );
+    if !cdogs_path.is_file() {
+        return;
+    }
+    let bytes = std::fs::read(cdogs_path).expect("read cdogs-sdl.exe");
+    let mut img = load_binary(&bytes).expect("load cdogs-sdl.exe");
+    img.entry_pc = 0x1_400a_c2b5;
+
+    let lifted = lift_image(&img, &LiftConfig::default())
+        .expect("cdogs-sdl.exe block at 0x1400ac2b5 should lift cleanly");
+    assert!(
+        lifted.unimplemented_pcs.is_empty(),
+        "unexpected unimplemented PCs: {:?}",
+        lifted.unimplemented_pcs
+    );
+    let has_vfp_sqrt = lifted.program.blocks.iter().any(|b| {
+        b.effects.iter().any(|e| {
+            matches!(
+                e,
+                chimera_ir::Effect::VFpSqrt {
+                    elem_bits: 64,
+                    width: 128,
+                    ..
+                }
+            )
+        })
+    });
+    assert!(
+        has_vfp_sqrt,
+        "expected Effect::VFpSqrt(64, 128) at 0x1400ac2b5"
+    );
 }

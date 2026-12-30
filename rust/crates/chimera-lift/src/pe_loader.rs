@@ -6,7 +6,10 @@ use crate::loader::{
     BinaryFormat, BoundImport, LoadError, LoadedImage, WIN32_STUB_BASE, WIN32_STUB_STRIDE,
 };
 use chimera_abi::concurrency::{SehEntry, SehTable};
-use chimera_abi::win32_meta::{canonical_win32_dll, normalize_dll_name, Win32MetaRegistry};
+use chimera_abi::win32_meta::{
+    canonical_win32_dll, is_known_os_dll, normalize_dll_name, resolve_ws2_ordinal,
+    Win32MetaRegistry,
+};
 use chimera_ir::{ExternalStub, Segment, StubAbi};
 use goblin::pe::export::{ExportAddressTableEntry, Reexport};
 use goblin::pe::header::COFF_MACHINE_X86_64;
@@ -772,36 +775,52 @@ impl LoaderState {
         let mut imports = Vec::with_capacity(pe.imports.len());
         for imp in &pe.imports {
             let iat_va = actual_base.saturating_add(imp.offset as u64);
-            let sym = imp.name.as_ref();
-
-            if let Some(dll_idx) = self.ensure_guest_dll_loaded(imp.dll)? {
-                let target_va = self
-                    .resolve_guest_export(dll_idx, sym, imp.ordinal)?
-                    .ok_or_else(|| {
-                        LoadError::Unsupported(format!(
-                            "guest DLL {} does not export {sym} (ordinal {})",
-                            imp.dll, imp.ordinal
-                        ))
-                    })?;
-                write_seg_u64(&mut segments, iat_va, target_va.0);
-                imports.push(BoundImport {
-                    dll: normalize_dll_name(imp.dll),
-                    symbol: sym.to_string(),
-                    iat_va,
-                    stub_va: target_va.0,
-                    tier: target_va.1,
-                });
+            let raw_sym = imp.name.as_ref();
+            let resolved_sym_owned: String;
+            let sym: &str = if (raw_sym.starts_with("ORDINAL ") || raw_sym.is_empty())
+                && normalize_dll_name(imp.dll) == "ws2_32.dll"
+            {
+                if let Some(ws_name) = resolve_ws2_ordinal(imp.ordinal) {
+                    ws_name
+                } else {
+                    resolved_sym_owned = format!("ORD#{}", imp.ordinal);
+                    &resolved_sym_owned
+                }
             } else {
-                let (stub_va, tier) = self.allocate_stub(imp.dll, sym)?;
-                write_seg_u64(&mut segments, iat_va, stub_va);
-                imports.push(BoundImport {
-                    dll: normalize_dll_name(imp.dll),
-                    symbol: sym.to_string(),
-                    iat_va,
-                    stub_va,
-                    tier,
-                });
+                raw_sym
+            };
+
+            let host_bridged = is_known_os_dll(imp.dll);
+            if !host_bridged {
+                if let Some(dll_idx) = self.ensure_guest_dll_loaded(imp.dll)? {
+                    let target_va = self
+                        .resolve_guest_export(dll_idx, sym, imp.ordinal)?
+                        .ok_or_else(|| {
+                            LoadError::Unsupported(format!(
+                                "guest DLL {} does not export {sym} (ordinal {})",
+                                imp.dll, imp.ordinal
+                            ))
+                        })?;
+                    write_seg_u64(&mut segments, iat_va, target_va.0);
+                    imports.push(BoundImport {
+                        dll: normalize_dll_name(imp.dll),
+                        symbol: sym.to_string(),
+                        iat_va,
+                        stub_va: target_va.0,
+                        tier: target_va.1,
+                    });
+                    continue;
+                }
             }
+            let (stub_va, tier) = self.allocate_stub(imp.dll, sym)?;
+            write_seg_u64(&mut segments, iat_va, stub_va);
+            imports.push(BoundImport {
+                dll: normalize_dll_name(imp.dll),
+                symbol: sym.to_string(),
+                iat_va,
+                stub_va,
+                tier,
+            });
         }
 
         Ok(ParsedModule {
@@ -928,6 +947,7 @@ pub fn load_pe32_plus_with_options(
         segments: combined_segments,
         imports: main_mod.imports,
         stub_map: state.stub_map,
+        phdr: None,
     };
 
     Ok(PeLoadedImage {

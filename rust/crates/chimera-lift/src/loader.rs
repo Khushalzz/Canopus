@@ -15,7 +15,36 @@ pub const WIN32_STUB_STRIDE: u64 = 0x10;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryFormat {
     Elf64X86_64,
+    Elf32X86,
+    Elf64Aarch64,
+    Elf64Riscv64,
     Pe32PlusX86_64,
+    Pe32X86,
+}
+
+impl BinaryFormat {
+    /// True for x86 / x86-64 guest images (ELF32, ELF64, PE32, PE32+).
+    pub const fn is_x86(self) -> bool {
+        matches!(
+            self,
+            Self::Elf64X86_64 | Self::Elf32X86 | Self::Pe32PlusX86_64 | Self::Pe32X86
+        )
+    }
+
+    /// Architectural bitness (`32` for i386 ELF32/PE32, `64` for 64-bit formats).
+    pub const fn bitness(self) -> u32 {
+        match self {
+            Self::Elf32X86 | Self::Pe32X86 => 32,
+            Self::Elf64X86_64 | Self::Elf64Aarch64 | Self::Elf64Riscv64 | Self::Pe32PlusX86_64 => {
+                64
+            }
+        }
+    }
+
+    /// True for Windows PE images (PE32 or PE32+).
+    pub const fn is_pe(self) -> bool {
+        matches!(self, Self::Pe32PlusX86_64 | Self::Pe32X86)
+    }
 }
 
 /// A resolved Win32 IAT import entry bound to a synthetic stub address.
@@ -37,6 +66,9 @@ pub struct LoadedImage {
     pub segments: Vec<Segment>,
     pub imports: Vec<BoundImport>,
     pub stub_map: BTreeMap<u64, (String, String)>,
+    /// Guest program-header table `(address, entry_size, count)` when the
+    /// ELF header table is covered by a loaded segment (Linux process entry).
+    pub phdr: Option<(u64, u64, u64)>,
 }
 
 impl LoadedImage {
@@ -76,9 +108,18 @@ pub fn load_binary(bytes: &[u8]) -> Result<LoadedImage, LoadError> {
     if bytes.starts_with(b"\x7fELF") {
         let elf = Elf::parse(bytes).map_err(|e| LoadError::Parse(e.to_string()))?;
         {
-            if !elf.is_64 || elf.header.e_machine != goblin::elf::header::EM_X86_64 {
-                return Err(LoadError::Unsupported("expected ELF64 x86-64".into()));
-            }
+            let format = match (elf.is_64, elf.header.e_machine) {
+                (true, goblin::elf::header::EM_X86_64) => BinaryFormat::Elf64X86_64,
+                (false, goblin::elf::header::EM_386) => BinaryFormat::Elf32X86,
+                (true, 183) => BinaryFormat::Elf64Aarch64,
+                (true, 243) => BinaryFormat::Elf64Riscv64,
+                (is_64, other) => {
+                    return Err(LoadError::Unsupported(format!(
+                        "unsupported ELF{} machine {other}",
+                        if is_64 { 64 } else { 32 }
+                    )))
+                }
+            };
             let mut segments = Vec::new();
             for ph in &elf.program_headers {
                 if ph.p_type != goblin::elf::program_header::PT_LOAD || ph.p_memsz == 0 {
@@ -98,22 +139,56 @@ pub fn load_binary(bytes: &[u8]) -> Result<LoadedImage, LoadError> {
                     flags: (ph.p_flags & 7) as u8,
                 });
             }
+            // Resolve the program-header table's virtual address when the ELF
+            // header table bytes live inside a loaded segment (normal static
+            // layout). This feeds AT_PHDR/AT_PHENT/AT_PHNUM for guest startup.
+            let phdr = if elf.header.e_phoff == 0 || elf.header.e_phnum == 0 {
+                None
+            } else {
+                let phoff = elf.header.e_phoff;
+                let table_end =
+                    phoff.saturating_add(elf.header.e_phnum as u64 * elf.header.e_phentsize as u64);
+                elf.program_headers
+                    .iter()
+                    .filter(|p| {
+                        p.p_type == goblin::elf::program_header::PT_LOAD
+                            && p.p_filesz > 0
+                            && phoff >= p.p_offset
+                            && table_end <= p.p_offset + p.p_filesz
+                    })
+                    .map(|p| {
+                        (
+                            p.p_vaddr + (phoff - p.p_offset),
+                            elf.header.e_phentsize as u64,
+                            elf.header.e_phnum as u64,
+                        )
+                    })
+                    .next()
+            };
             Ok(LoadedImage {
-                format: BinaryFormat::Elf64X86_64,
+                format,
                 entry_pc: elf.entry,
                 image_base: segments.first().map(|s| s.vaddr).unwrap_or(0),
                 segments,
                 imports: Vec::new(),
                 stub_map: BTreeMap::new(),
+                phdr,
             })
         }
     } else if bytes.starts_with(b"MZ") {
         let pe = PE::parse(bytes).map_err(|e| LoadError::Parse(e.to_string()))?;
         {
-            if !pe.is_64 || pe.header.coff_header.machine != goblin::pe::header::COFF_MACHINE_X86_64
-            {
-                return Err(LoadError::Unsupported("expected PE32+ x86-64".into()));
-            }
+            let pe_format = match (pe.is_64, pe.header.coff_header.machine) {
+                (true, goblin::pe::header::COFF_MACHINE_X86_64) => BinaryFormat::Pe32PlusX86_64,
+                (false, goblin::pe::header::COFF_MACHINE_X86) => BinaryFormat::Pe32X86,
+                (is_64, machine) => {
+                    return Err(LoadError::Unsupported(format!(
+                        "unsupported PE{} machine 0x{machine:04x}",
+                        if is_64 { "32+" } else { "32" }
+                    )))
+                }
+            };
+            let iat_slot_size: u64 = if pe.is_64 { 8 } else { 4 };
             let image_base = pe.image_base;
             let entry_pc = image_base.saturating_add(pe.entry as u64);
             let mut segments = Vec::new();
@@ -168,11 +243,17 @@ pub fn load_binary(bytes: &[u8]) -> Result<LoadedImage, LoadError> {
                     .resolve(imp.dll, imp.name.as_ref())
                     .ok()
                     .map(|t| t.tier);
-                // Patch the 64-bit IAT slot in the loaded image to point to our synthetic stub.
+                // Patch the 32-bit or 64-bit IAT slot in the loaded image to point to our synthetic stub.
                 for seg in &mut segments {
-                    if iat_va >= seg.vaddr && iat_va + 8 <= seg.vaddr + seg.data.len() as u64 {
+                    if iat_va >= seg.vaddr
+                        && iat_va + iat_slot_size <= seg.vaddr + seg.data.len() as u64
+                    {
                         let off = (iat_va - seg.vaddr) as usize;
-                        seg.data[off..off + 8].copy_from_slice(&stub_va.to_le_bytes());
+                        if iat_slot_size == 8 {
+                            seg.data[off..off + 8].copy_from_slice(&stub_va.to_le_bytes());
+                        } else {
+                            seg.data[off..off + 4].copy_from_slice(&(stub_va as u32).to_le_bytes());
+                        }
                         break;
                     }
                 }
@@ -187,17 +268,18 @@ pub fn load_binary(bytes: &[u8]) -> Result<LoadedImage, LoadError> {
             }
 
             Ok(LoadedImage {
-                format: BinaryFormat::Pe32PlusX86_64,
+                format: pe_format,
                 entry_pc,
                 image_base,
                 segments,
                 imports,
                 stub_map,
+                phdr: None,
             })
         }
     } else {
         Err(LoadError::Unsupported(
-            "only ELF64 and PE32+ x86-64 are supported".into(),
+            "only ELF32/ELF64 and PE32/PE32+ x86/x86-64/AArch64/RISC-V64 are supported".into(),
         ))
     }
 }

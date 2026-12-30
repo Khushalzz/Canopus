@@ -1,0 +1,68 @@
+{
+  "schema": "canopus-win32metadata-com-1.0",
+  "source_reference": "microsoft/win32metadata v71.0.45-preview (MIT)",
+  "interfaces": [
+    {
+      "name": "IUnknown",
+      "iid": "00000000-0000-0000-C000-000000000046",
+      "inherits": null,
+      "dll": "ole32.dll",
+      "methods": [
+        {"name": "QueryInterface", "args": ["Ptr", "Ptr"], "ret": "U32"},
+        {"name": "AddRef", "args": [], "ret": "U32"},
+        {"name": "Release", "args": [], "ret": "U32"}
+      ]
+    },
+    {
+      "name": "IDXGISwapChain",
+      "iid": "310D36A0-D2E7-4C0A-AA04-6A9D23B8886A",
+      "inherits": "IUnknown",
+      "dll": "dxgi.dll",
+      "base_slot_offset": 8,
+      "methods": [
+        {"name": "Present", "args": ["U32", "U32"], "ret": "U32"},
+        {"name": "GetBuffer", "args": ["U32", "Ptr", "Ptr"], "ret": "U32"},
+        {"name": "SetFullscreenState", "args": ["U32", "Ptr"], "ret": "U32"},
+        {"name": "GetFullscreenState", "args": ["Ptr", "Ptr"], "ret": "U32"},
+        {"name": "GetDesc", "args": ["Ptr"], "ret": "U32"},
+        {"name": "ResizeBuffers", "args": ["U32", "U32", "U32", "U32", "U32"], "ret": "U32"}
+      ]
+    },
+    {
+      "name": "ID3D11Device",
+      "iid": "DB6F6DDB-AC77-4E88-8253-819DF9BBF140",
+      "inherits": "IUnknown",
+      "dll": "d3d11.dll",
+      "methods": [
+        {"name": "CreateBuffer", "args": ["Ptr", "Ptr", "Ptr"], "ret": "U32"},
+        {"name": "CreateTexture1D", "args": ["Ptr", "Ptr", "Ptr"], "ret": "U32"},
+        {"name": "CreateTexture2D", "args": ["Ptr", "Ptr", "Ptr"], "ret": "U32"},
+        {"name": "CreateTexture3D", "args": ["Ptr", "Ptr", "Ptr"], "ret": "U32"},
+        {"name": "CreateShaderResourceView", "args": ["Ptr", "Ptr", "Ptr"], "ret": "U32"},
+        {"name": "CreateUnorderedAccessView", "args": ["Ptr", "Ptr", "Ptr"], "ret": "U32"},
+        {"name": "CreateRenderTargetView", "args": ["Ptr", "Ptr", "Ptr"], "ret": "U32"},
+        {"name": "CreateDepthStencilView", "args": ["Ptr", "Ptr", "Ptr"], "ret": "U32"},
+        {"name": "CreateInputLayout", "args": ["Ptr", "U32", "Ptr", "U64", "Ptr"], "ret": "U32"},
+        {"name": "CreateVertexShader", "args": ["Ptr", "U64", "Ptr", "Ptr"], "ret": "U32"},
+        {"name": "CreateGeometryShader", "args": ["Ptr", "U64", "Ptr", "Ptr"], "ret": "U32"},
+        {"name": "CreateGeometryShaderWithStreamOutput", "args": ["Ptr", "U64", "Ptr", "U32", "Ptr", "U32", "U32", "Ptr", "Ptr"], "ret": "U32"},
+        {"name": "CreatePixelShader", "args": ["Ptr", "U64", "Ptr", "Ptr"], "ret": "U32"}
+      ]
+    },
+    {
+      "name": "IXAudio2",
+      "iid": "2B02E3CF-2E0B-4EC3-BE45-1B2A3FE7210D",
+      "inherits": "IUnknown",
+      "dll": "xaudio2_9.dll",
+      "methods": [
+        {"name": "RegisterForCallbacks", "args": ["Ptr"], "ret": "U32"},
+        {"name": "UnregisterForCallbacks", "args": ["Ptr"], "ret": null},
+        {"name": "CreateSourceVoice", "args": ["Ptr", "Ptr", "U32", "F64", "Ptr", "Ptr", "Ptr"], "ret": "U32"},
+        {"name": "CreateSubmixVoice", "args": ["Ptr", "U32", "U32", "U32", "U32", "Ptr", "Ptr"], "ret": "U32"},
+        {"name": "CreateMasteringVoice", "args": ["Ptr", "U32", "U32", "U32", "Ptr", "Ptr", "U32"], "ret": "U32"},
+        {"name": "StartEngine", "args": [], "ret": "U32"},
+        {"name": "StopEngine", "args": [], "ret": null}
+      ]
+    }
+  ]
+}

@@ -11,6 +11,8 @@ pub fn arity(service: &str) -> Option<usize> {
         }
         "openat" | "rt_sigaction" | "rt_sigprocmask" => Some(4),
         "mmap_anon" => Some(6),
+        // Raw Linux syscall bridge (legacy asm path): nr + 5 argument registers.
+        "linux_raw" => Some(7),
         _ => None,
     }
 }
@@ -510,6 +512,60 @@ ret
 
 .service_brk:
 mov x0, #-12
+ret
+.service_linux_raw:
+// x0 = guest (x86-64) syscall number, x1..x5 = a0..a4. Guest identities are
+// translated here; the host kernel only ever sees AArch64 numbers.
+cmp x0, #1
+b.eq .lraw_write
+cmp x0, #0
+b.eq .lraw_read
+cmp x0, #60
+b.eq .lraw_exit
+cmp x0, #231
+b.eq .lraw_exit
+mov x0, #-38
+ret
+.lraw_exit:
+mov x0, x1
+and x0, x0, #255
+mov x8, #93
+svc #0
+brk #0
+.lraw_write:
+cmp x1, #1
+b.lo .lraw_badfd
+cmp x1, #2
+b.hi .lraw_badfd
+stp x30, x19, [sp, #-32]!
+str x1, [sp, #16]
+str x3, [sp, #24]
+mov x0, x2
+mov x1, x3
+bl .map_read
+mov x1, x0
+ldr x0, [sp, #16]
+ldr x2, [sp, #24]
+mov x8, #64
+svc #0
+ldp x30, x19, [sp], #32
+ret
+.lraw_read:
+cbnz x1, .lraw_badfd
+stp x30, x19, [sp, #-32]!
+str x3, [sp, #16]
+mov x0, x2
+mov x1, x3
+bl .map_write
+mov x1, x0
+ldr x2, [sp, #16]
+mov x0, xzr
+mov x8, #63
+svc #0
+ldp x30, x19, [sp], #32
+ret
+.lraw_badfd:
+mov x0, #-9
 ret
 .service_getpid:
 mov x0, #1

@@ -1,3 +1,4 @@
+#![allow(clippy::useless_vec)]
 //! End-to-end native Cranelift AOT backend verification:
 //! x86-64 machine code -> `chimera-lift` -> `chimera-opt` -> `compile_aarch64_object`
 //! -> `link_aarch64_binary` -> native ELF64 AArch64 -> executed under `qemu-aarch64`
@@ -34,6 +35,7 @@ fn synthetic_image(code: Vec<u8>, rw_data: Vec<u8>) -> LoadedImage {
         ],
         imports: Default::default(),
         stub_map: Default::default(),
+        phdr: None,
     }
 }
 
@@ -50,6 +52,17 @@ fn find_zig_cc() -> Option<String> {
         }
     }
     None
+}
+
+fn find_aarch64_cc() -> Option<String> {
+    if Command::new("aarch64-linux-gnu-gcc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return Some("aarch64-linux-gnu-gcc".to_string());
+    }
+    find_zig_cc()
 }
 
 fn find_qemu_aarch64() -> Option<String> {
@@ -142,8 +155,11 @@ fn cranelift_e2e_loop_and_call_matches_interpreter() {
         0x75, 0xf9, // jnz -7
         0xc3, // ret
     ];
-    let lifted = lift_image(&synthetic_image(code, vec![0; 64]), &LiftConfig::default())
-        .expect("lift loop+call");
+    let lifted = lift_image(
+        &synthetic_image(code.to_vec(), vec![0; 64]),
+        &LiftConfig::default(),
+    )
+    .expect("lift loop+call");
     let oracle = evaluate(&lifted.program, &EvalOptions::default()).expect("interp oracle");
     assert_eq!(oracle.status, 55);
 
@@ -190,8 +206,11 @@ fn cranelift_e2e_bmi_adc_cpuid_xgetbv_matches_interpreter() {
         0x44, 0x01, 0xc0, // add eax, r8d
         0xc3, // ret
     ];
-    let lifted = lift_image(&synthetic_image(code, vec![0; 64]), &LiftConfig::default())
-        .expect("lift bmi+cpuid");
+    let lifted = lift_image(
+        &synthetic_image(code.to_vec(), vec![0; 64]),
+        &LiftConfig::default(),
+    )
+    .expect("lift bmi+cpuid");
     let oracle = evaluate(&lifted.program, &EvalOptions::default()).expect("interp oracle");
     assert_eq!(oracle.status, 20);
 
@@ -323,6 +342,8 @@ fn cranelift_e2e_linux_syscall_write_and_exit() {
         external_stubs: vec![],
         guest_imports: vec![],
         init_array: vec![],
+        initial_fs_base: 0,
+        plugin_modules: vec![],
     };
 
     let (native_status, stdout) = compile_link_and_run_aarch64("syscall_write", &prog);
@@ -333,8 +354,11 @@ fn cranelift_e2e_linux_syscall_write_and_exit() {
 #[test]
 fn cranelift_android_pic_object_emits_valid_aarch64_elf() {
     let code = vec![0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3]; // mov eax, 42; ret
-    let lifted = lift_image(&synthetic_image(code, vec![0; 64]), &LiftConfig::default())
-        .expect("lift simple");
+    let lifted = lift_image(
+        &synthetic_image(code.to_vec(), vec![0; 64]),
+        &LiftConfig::default(),
+    )
+    .expect("lift simple");
     let cfg = CraneliftConfig {
         android: true,
         opt_level: "speed",
@@ -398,8 +422,11 @@ fn cranelift_e2e_scalar_f32_imul_idiv_rep_stos_matches_interpreter() {
     let disp = (0x402008i64 - next_rip as i64) as i32;
     code[disp_pos..disp_pos + 4].copy_from_slice(&disp.to_le_bytes());
 
-    let lifted = lift_image(&synthetic_image(code, vec![0; 64]), &LiftConfig::default())
-        .expect("lift star-like scalar f32/int/rep stosq");
+    let lifted = lift_image(
+        &synthetic_image(code.to_vec(), vec![0; 64]),
+        &LiftConfig::default(),
+    )
+    .expect("lift star-like scalar f32/int/rep stosq");
     let oracle = evaluate(&lifted.program, &EvalOptions::default()).expect("interp oracle");
     assert_eq!(oracle.status, 30);
 
@@ -610,6 +637,8 @@ fn cranelift_e2e_multi_region_modular_execution_matches_interpreter() {
         external_stubs: vec![],
         guest_imports: vec![],
         init_array: vec![],
+        initial_fs_base: 0,
+        plugin_modules: vec![],
     };
 
     let oracle = evaluate(&prog, &EvalOptions::default()).expect("interp oracle");
@@ -617,8 +646,15 @@ fn cranelift_e2e_multi_region_modular_execution_matches_interpreter() {
 
     let cfg = CraneliftConfig {
         android: false,
+        target: chimera_codegen::NativeTarget::Aarch64Linux,
         opt_level: "speed",
         region_budget: 2,
+        cache_dir: None,
+        guest_isa: Default::default(),
+        jobs: 1,
+        proof_reuse_cache: None,
+        proof_reuse_timeout_ms: 2000,
+        proof_reuse_verifier: None,
     };
     let artifact = compile_aarch64_object(&prog, &cfg).expect("compile multi-region");
     assert!(
@@ -698,13 +734,22 @@ fn cranelift_scalability_10k_blocks_modular_aot() {
         external_stubs: vec![],
         guest_imports: vec![],
         init_array: vec![],
+        initial_fs_base: 0,
+        plugin_modules: vec![],
     };
 
     let t0 = std::time::Instant::now();
     let cfg = CraneliftConfig {
         android: false,
+        target: chimera_codegen::NativeTarget::Aarch64Linux,
         opt_level: "none",
         region_budget: 256,
+        cache_dir: None,
+        guest_isa: Default::default(),
+        jobs: 1,
+        proof_reuse_cache: None,
+        proof_reuse_timeout_ms: 2000,
+        proof_reuse_verifier: None,
     };
     let artifact = compile_aarch64_object(&prog, &cfg).expect("compile 10k modular blocks");
     let elapsed = t0.elapsed();
@@ -717,4 +762,433 @@ fn cranelift_scalability_10k_blocks_modular_aot() {
         artifact.object_bytes.len(),
         elapsed
     );
+}
+
+#[test]
+fn cranelift_e2e_gen4_p6_shift_lea32_avx2_shld_matches_interpreter() {
+    // Verifies Gen4 P6 fixes against the reference interpreter on native AArch64:
+    // 1. ShiftRegImm ZF update: mov eax, 1; shr eax, 1 -> ZF=1
+    // 2. 32-bit LEA zero-extension: mov rax, -1; lea eax, [rax + 1] -> rax == 0 (not 0xffffffff_00000000)
+    // 3. Vmovd + Vpbroadcastb + Vpmovmskb (256-bit): 0x80 broadcast -> 0xffffffff -> popcnt == 32
+    // 4. Shld: mov eax, 1; mov ebx, 0x80000000; shld eax, ebx, 1 -> eax == 3
+    // 5. addr32 call (0x67 e8) -> helper adds 7 -> total 32 + 3 + 7 = 42
+    #[rustfmt::skip]
+    let code: &[u8] = &[
+        // 1. ShiftRegImm ZF check: eax = 1; shr eax, 1; jz +2; mov edi, 99; ret
+        0xb8, 0x01, 0x00, 0x00, 0x00,             // mov eax, 1
+        0xc1, 0xe8, 0x01,                         // shr eax, 1 (ZF=1)
+        0x74, 0x06,                               // je +6
+        0xbf, 0x63, 0x00, 0x00, 0x00,             // mov edi, 99
+        0xc3,                                     // ret
+        // 2. 32-bit LEA zero-extension: mov rax, -1; lea eax, [rax+1]; test rax, rax; jz +6
+        0x48, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, // mov rax, -1
+        0x8d, 0x40, 0x01,                         // lea eax, [rax + 1] (must zero upper 32 bits!)
+        0x48, 0x85, 0xc0,                         // test rax, rax
+        0x74, 0x06,                               // je +6
+        0xbf, 0x62, 0x00, 0x00, 0x00,             // mov edi, 98
+        0xc3,                                     // ret
+        // 3. Vmovd + Vpbroadcastb + Vpmovmskb (256-bit) -> popcnt == 32
+        0xbe, 0x80, 0x00, 0x00, 0x00,             // mov esi, 0x80
+        0xc5, 0xf9, 0x6e, 0xfe,                   // vmovd xmm7, esi
+        0xc4, 0xe2, 0x7d, 0x78, 0xff,             // vpbroadcastb ymm7, xmm7
+        0xc5, 0xfd, 0xd7, 0xc7,                   // vpmovmskb eax, ymm7 (0xffffffff)
+        0xf3, 0x0f, 0xb8, 0xf8,                   // popcnt edi, eax (32)
+        // 4. Shld: eax = 1, ebx = 0x80000000, shld eax, ebx, 1 -> eax = 3
+        0xb8, 0x01, 0x00, 0x00, 0x00,             // mov eax, 1
+        0xbb, 0x00, 0x00, 0x00, 0x80,             // mov ebx, 0x80000000
+        0x0f, 0xa4, 0xd8, 0x01,                   // shld eax, ebx, 1 (3)
+        0x01, 0xc7,                               // add edi, eax (35)
+        // 5. addr32 call +3 -> adds 7 -> eax = 42, then ret
+        0x67, 0xe8, 0x03, 0x00, 0x00, 0x00,       // addr32 call +3 (skips mov eax, edi; ret)
+        0x89, 0xf8,                               // mov eax, edi
+        0xc3,                                     // ret
+        // helper: add edi, 7; ret
+        0x83, 0xc7, 0x07,                         // add edi, 7
+        0xc3,                                     // ret
+    ];
+
+    let lifted = lift_image(
+        &synthetic_image(code.to_vec(), vec![0; 64]),
+        &LiftConfig::default(),
+    )
+    .expect("lift gen4 p6 test");
+    let oracle = evaluate(&lifted.program, &EvalOptions::default()).expect("interp oracle");
+    assert_eq!(oracle.status, 42);
+    let (native_status, _) = compile_link_and_run_aarch64("gen4_p6_fixes", &lifted.program);
+    assert_eq!(native_status, i32::from(oracle.status));
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Linux ELF execution requires qemu-user; mandatory on both Linux CI runners"
+)]
+fn cranelift_e2e_sse2_sqrtpd_matches_interpreter() {
+    // Verify packed SSE2 sqrtpd across both 64-bit lanes [0..64) and [64..128)
+    // for register and memory operands, plus negative/zero edge cases:
+    //   rw[0..16]  = [4.0, 9.0]
+    //   rw[16..32] = [16.0, 25.0]
+    //   rw[32..48] = [-0.0, -4.0]
+    //   sqrtpd xmm0, xmm1       -> [2.0, 3.0] -> rw[64..80]
+    //   sqrtpd xmm2, [rdi+16]   -> [4.0, 5.0] -> rw[80..96]
+    //   sqrtpd xmm3, [rdi+32]   -> [-0.0, NaN] -> rw[96..112]
+    //   Return weighted checksum of both lanes from reg + mem + edge checks:
+    //     lane0(2)*10 + lane1(3) + mem_lane0(4)*10 + mem_lane1(5) + neg_zero_sign(1) + nan_check(1) = 70
+    let mut rw = vec![0u8; 128];
+    for (i, v) in [4.0_f64, 9.0, 16.0, 25.0, -0.0, -4.0].iter().enumerate() {
+        rw[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+    }
+    let code = vec![
+        0xbf, 0x00, 0x20, 0x40, 0x00, // mov edi, 0x402000
+        0x66, 0x0f, 0x10, 0x0f, // movupd xmm1, [rdi]
+        0x66, 0x0f, 0x51, 0xc1, // sqrtpd xmm0, xmm1
+        0x66, 0x0f, 0x11, 0x47, 0x40, // movupd [rdi+64], xmm0
+        0x66, 0x0f, 0x51, 0x57, 0x10, // sqrtpd xmm2, [rdi+16]
+        0x66, 0x0f, 0x11, 0x57, 0x50, // movupd [rdi+80], xmm2
+        0x66, 0x0f, 0x51, 0x5f, 0x20, // sqrtpd xmm3, [rdi+32]
+        0x66, 0x0f, 0x11, 0x5f, 0x60, // movupd [rdi+96], xmm3
+        0xf2, 0x0f, 0x2c, 0x47, 0x40, // cvttsd2si eax, [rdi+64]  (2)
+        0x6b, 0xc0, 0x0a, // imul eax, eax, 10         (20)
+        0xf2, 0x0f, 0x2c, 0x4f, 0x48, // cvttsd2si ecx, [rdi+72]  (3)
+        0x01, 0xc8, // add eax, ecx              (23)
+        0xf2, 0x0f, 0x2c, 0x57, 0x50, // cvttsd2si edx, [rdi+80]  (4)
+        0x6b, 0xd2, 0x0a, // imul edx, edx, 10         (40)
+        0x01, 0xd0, // add eax, edx              (63)
+        0xf2, 0x0f, 0x2c, 0x77, 0x58, // cvttsd2si esi, [rdi+88]  (5)
+        0x01, 0xf0, // add eax, esi              (68)
+        // Verify rw[96..104] == -0.0 (top bit set, rest zero)
+        0x48, 0x8b, 0x4f, 0x60, // mov rcx, [rdi+96]
+        0x48, 0xc1, 0xe9, 0x3f, // shr rcx, 63
+        0x01, 0xc8, // add eax, ecx              (69)
+        // Verify rw[104..112] is NaN via ucomisd xmm4, [rdi+104] -> PF=1 (jp +2)
+        0x66, 0x0f, 0x2e, 0x67, 0x68, // ucomisd xmm4, [rdi+104]
+        0x7b, 0x02, // jnp +2
+        0xff, 0xc0, // inc eax                   (70)
+        0xc3, // ret
+    ];
+
+    let lifted =
+        lift_image(&synthetic_image(code, rw), &LiftConfig::default()).expect("lift sqrtpd");
+    let oracle = evaluate(&lifted.program, &EvalOptions::default()).expect("interp oracle");
+    assert_eq!(oracle.status, 70);
+
+    let (native_status, _) = compile_link_and_run_aarch64("sse2_sqrtpd", &lifted.program);
+    assert_eq!(native_status, i32::from(oracle.status));
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Linux ELF execution requires qemu-user; mandatory on both Linux CI runners"
+)]
+fn velocity_disk_spilled_cache_and_selective_invalidation_e2e() {
+    use chimera_codegen::{
+        compile_native_object, link_native_binary_with_opts, LinkOptions, NativeTarget,
+    };
+    use chimera_ir::{Ty, Value};
+
+    let num_blocks = 60usize;
+    let make_prog = |mut_idx: Option<usize>, mut_val: u64| -> Program {
+        let mut blocks = Vec::with_capacity(num_blocks);
+        for i in 0..num_blocks {
+            let pc = 0x401000u64 + (i as u64) * 4;
+            let inc = if mut_idx == Some(i) { mut_val } else { 1 };
+            let term = if i + 1 < num_blocks {
+                Terminator::Goto {
+                    target: Key {
+                        pc: pc + 4,
+                        context: vec![],
+                    },
+                }
+            } else {
+                Terminator::Exit {
+                    status: Atom::Value {
+                        id: 1,
+                        ty: Ty::Bits(64),
+                    },
+                }
+            };
+            blocks.push(Block {
+                key: Key {
+                    pc,
+                    context: vec![],
+                },
+                effects: vec![
+                    Effect::ReadReg {
+                        out: Value {
+                            id: 0,
+                            ty: Ty::Bits(64),
+                        },
+                        reg: "rax".into(),
+                        lsb: 0,
+                    },
+                    Effect::Alu {
+                        out: Value {
+                            id: 1,
+                            ty: Ty::Bits(64),
+                        },
+                        alu: "add".into(),
+                        lhs: Atom::Value {
+                            id: 0,
+                            ty: Ty::Bits(64),
+                        },
+                        rhs: Atom::int(inc, 64),
+                        flags: vec![],
+                    },
+                    Effect::WriteReg {
+                        reg: "rax".into(),
+                        src: Atom::Value {
+                            id: 1,
+                            ty: Ty::Bits(64),
+                        },
+                        policy: "replace".into(),
+                        lsb: 0,
+                    },
+                ],
+                terminator: term,
+            });
+        }
+        Program {
+            entry: Key {
+                pc: 0x401000,
+                context: vec![],
+            },
+            registers: vec![
+                RegDecl {
+                    name: "rax".into(),
+                    width: 64,
+                },
+                RegDecl {
+                    name: "rsp".into(),
+                    width: 64,
+                },
+            ],
+            initial_regs: vec![
+                ("rax".into(), 0, u64::MAX),
+                ("rsp".into(), 0x7fff_f000_ff00, u64::MAX),
+            ],
+            initial_flags: vec![],
+            vector_registers: vec![],
+            initial_vectors: vec![],
+            segments: vec![],
+            stack: Some(Stack {
+                base: 0x7fff_f000_0000,
+                size: 0x10000,
+                initial: vec![],
+            }),
+            blocks,
+            linux_runtime: false,
+            process_entry: None,
+            permitted_dirs: vec![],
+            external_stubs: vec![],
+            guest_imports: vec![],
+            init_array: vec![],
+            initial_fs_base: 0,
+            plugin_modules: vec![],
+        }
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("canopus_velocity_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let cache_dir = tmp_dir.join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    let cfg = CraneliftConfig {
+        android: false,
+        target: NativeTarget::Aarch64Linux,
+        opt_level: "none",
+        region_budget: 4,
+        cache_dir: Some(cache_dir.clone()),
+        guest_isa: Default::default(),
+        jobs: 1,
+        proof_reuse_cache: None,
+        proof_reuse_timeout_ms: 2000,
+        proof_reuse_verifier: None,
+    };
+
+    // 1. Cold build: all regions miss and spill to disk
+    let prog1 = make_prog(None, 1);
+    let art_cold = compile_native_object(&prog1, &cfg).expect("cold velocity compile");
+    let r = art_cold.region_count;
+    assert!(r >= 10, "expected >=10 regions, got {r}");
+    assert_eq!(art_cold.telemetry.cache_hits, 0);
+    assert_eq!(art_cold.telemetry.cache_misses, r);
+    assert_eq!(art_cold.extra_object_paths.len(), r);
+    assert!(art_cold.telemetry.spilled_object_bytes > 0);
+
+    // Link via @objs.rsp and execute natively under qemu-aarch64
+    let cc = find_aarch64_cc().expect("aarch64 cross-linker required");
+    let bin1 = tmp_dir.join("vel_cold.aarch64");
+    link_native_binary_with_opts(&art_cold, &bin1, &cc, &LinkOptions::default())
+        .expect("link cold spilled binary");
+    let out1 = std::process::Command::new("qemu-aarch64")
+        .arg(&bin1)
+        .output()
+        .expect("run cold binary");
+    assert_eq!(out1.status.code(), Some(60));
+
+    // 2. Warm build: 100% cache hit
+    let art_warm = compile_native_object(&prog1, &cfg).expect("warm velocity compile");
+    assert_eq!(art_warm.telemetry.cache_hits, r);
+    assert_eq!(art_warm.telemetry.cache_misses, 0);
+
+    // 3. Selective invalidation: mutate 1 block (+1 -> +11, so total becomes 70)
+    let prog2 = make_prog(Some(30), 11);
+    let art_sel = compile_native_object(&prog2, &cfg).expect("selective velocity compile");
+    assert_eq!(art_sel.telemetry.cache_misses, 1);
+    assert_eq!(art_sel.telemetry.cache_hits, r - 1);
+
+    let bin2 = tmp_dir.join("vel_sel.aarch64");
+    link_native_binary_with_opts(&art_sel, &bin2, &cc, &LinkOptions::default())
+        .expect("link selective binary");
+    let out2 = std::process::Command::new("qemu-aarch64")
+        .arg(&bin2)
+        .output()
+        .expect("run selective binary");
+    assert_eq!(out2.status.code(), Some(70));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Linux ELF execution requires qemu-user; mandatory on both Linux CI runners"
+)]
+fn velocity_streaming_vs_monolithic_ir_and_native_parity() {
+    use chimera_codegen::{
+        compile_native_object, compile_streaming_native_object, link_native_binary_with_opts,
+        partition_cfg_nodes, CfgNodeInfo, LinkOptions, NativeTarget,
+    };
+    use chimera_lift::{build_program_shell, discover_cfg_index, lift_region_blocks};
+    use std::collections::BTreeMap;
+
+    // Non-trivial x86-64 program with loop, function call, conditional branch, and exit value.
+    #[rustfmt::skip]
+    let code: &[u8] = &[
+        0x31, 0xc0,                   // xor eax, eax
+        0xb9, 0x06, 0x00, 0x00, 0x00, // mov ecx, 6
+        // loop (0x401007):
+        0xe8, 0x0e, 0x00, 0x00, 0x00, // call helper (+14 -> 0x40101a)
+        0x83, 0xe9, 0x01,             // sub ecx, 1
+        0x75, 0xf6,                   // jnz loop
+        0x89, 0xc7,                   // mov edi, eax
+        0xb8, 0x3c, 0x00, 0x00, 0x00, // mov eax, 60 (SYS_exit)
+        0x0f, 0x05,                   // syscall
+        // helper (0x40101a):
+        0x83, 0xc0, 0x07,             // add eax, 7
+        0xc3,                         // ret
+    ];
+
+    let img = synthetic_image(code.to_vec(), vec![0; 64]);
+    let lcfg = LiftConfig {
+        dynamic_calls: true,
+        ..Default::default()
+    };
+
+    // 1. Old monolithic lift
+    let mono = lift_image(&img, &lcfg).expect("monolithic lift");
+    let mono_map: BTreeMap<Key, (usize, String)> = mono
+        .program
+        .blocks
+        .iter()
+        .map(|b| (b.key.clone(), (b.effects.len(), format!("{:?}", b.effects))))
+        .collect();
+
+    // 2. New two-pass streaming lift (Pass 1 CFG index -> partition -> Pass 2 lazy region lift)
+    let cfg_index = discover_cfg_index(&img, &lcfg).expect("pass-1 discover_cfg_index");
+    let nodes: Vec<CfgNodeInfo> = cfg_index
+        .blocks
+        .iter()
+        .map(|b| CfgNodeInfo {
+            key: b.key.clone(),
+            successors: b.successors.clone(),
+            is_call_root: b.is_call_target,
+        })
+        .collect();
+    let plan = partition_cfg_nodes(&cfg_index.entry, &[], &nodes, 2);
+    let all_keys: Vec<Key> = cfg_index.blocks.iter().map(|b| b.key.clone()).collect();
+    assert_eq!(all_keys.len(), mono.program.blocks.len());
+
+    let mut stream_map: BTreeMap<Key, (usize, String)> = BTreeMap::new();
+    for r in &plan.regions {
+        let blks = lift_region_blocks(&img, &lcfg, &cfg_index, &r.block_indices)
+            .expect("pass-2 lift_region_blocks");
+        for b in blks {
+            stream_map.insert(b.key.clone(), (b.effects.len(), format!("{:?}", b.effects)));
+        }
+    }
+    assert_eq!(
+        mono_map, stream_map,
+        "streamed normalized IR must match monolithic IR bit-for-bit"
+    );
+
+    // 3. Compare native ARM64 execution: monolithic vs streaming cold vs streaming warm
+    let tmp = std::env::temp_dir().join(format!("canopus_stream_parity_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let cdir = tmp.join("cache");
+    std::fs::create_dir_all(&cdir).unwrap();
+
+    let cl_mono = CraneliftConfig {
+        android: false,
+        target: NativeTarget::Aarch64Linux,
+        opt_level: "none",
+        region_budget: 2,
+        cache_dir: None,
+        guest_isa: Default::default(),
+        jobs: 1,
+        proof_reuse_cache: None,
+        proof_reuse_timeout_ms: 2000,
+        proof_reuse_verifier: None,
+    };
+    let cc = find_aarch64_cc().expect("aarch64 cross-linker required");
+    let art_mono = compile_native_object(&mono.program, &cl_mono).expect("mono compile");
+    let bin_mono = tmp.join("mono.aarch64");
+    link_native_binary_with_opts(&art_mono, &bin_mono, &cc, &LinkOptions::default())
+        .expect("link mono");
+    let rc_mono = std::process::Command::new("qemu-aarch64")
+        .arg(&bin_mono)
+        .status()
+        .expect("run mono")
+        .code();
+
+    let shell = build_program_shell(&img, &lcfg);
+    let cl_stream = CraneliftConfig {
+        android: false,
+        target: NativeTarget::Aarch64Linux,
+        opt_level: "none",
+        region_budget: 2,
+        cache_dir: Some(cdir),
+        guest_isa: Default::default(),
+        jobs: 1,
+        proof_reuse_cache: None,
+        proof_reuse_timeout_ms: 2000,
+        proof_reuse_verifier: None,
+    };
+    let art_cold = compile_streaming_native_object(&shell, &plan, &all_keys, &cl_stream, |r| {
+        lift_region_blocks(&img, &lcfg, &cfg_index, &r.block_indices).map_err(|e| e.to_string())
+    })
+    .expect("streaming cold compile");
+    assert_eq!(art_cold.telemetry.cache_hits, 0);
+    assert_eq!(art_cold.telemetry.cache_misses, plan.regions.len());
+
+    let art_warm = compile_streaming_native_object(&shell, &plan, &all_keys, &cl_stream, |r| {
+        lift_region_blocks(&img, &lcfg, &cfg_index, &r.block_indices).map_err(|e| e.to_string())
+    })
+    .expect("streaming warm compile");
+    assert_eq!(art_warm.telemetry.cache_hits, plan.regions.len());
+    assert_eq!(art_warm.telemetry.cache_misses, 0);
+
+    let bin_stream = tmp.join("stream.aarch64");
+    link_native_binary_with_opts(&art_warm, &bin_stream, &cc, &LinkOptions::default())
+        .expect("link stream");
+    let rc_stream = std::process::Command::new("qemu-aarch64")
+        .arg(&bin_stream)
+        .status()
+        .expect("run stream")
+        .code();
+
+    assert_eq!(rc_mono, Some(42));
+    assert_eq!(rc_stream, rc_mono);
+    let _ = std::fs::remove_dir_all(&tmp);
 }

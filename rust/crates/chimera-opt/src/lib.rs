@@ -48,7 +48,7 @@ fn eval_const_alu(alu: &str, lhs: u64, rhs: u64, bits: u8) -> Option<u64> {
 fn substitute_atom(atom: &mut Atom, consts: &HashMap<u16, Atom>) -> bool {
     if let Atom::Value { id, .. } = atom {
         if let Some(c) = consts.get(id) {
-            *atom = c.clone();
+            *atom = *c;
             return true;
         }
     }
@@ -114,7 +114,7 @@ fn fold_constants_in_block(block: &mut Block, stats: &mut OptStats) {
                     ..
                 } = cond
                 {
-                    let chosen = if *b { yes.clone() } else { no.clone() };
+                    let chosen = if *b { *yes } else { *no };
                     if matches!(chosen, Atom::Const { .. }) {
                         consts.insert(out.id, chosen);
                         stats.constants_folded += 1;

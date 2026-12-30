@@ -77,7 +77,7 @@ pub enum ConstValue {
 }
 
 /// SSA operand: a typed constant or a block-local SSA value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "k", rename_all = "snake_case")]
 pub enum Atom {
     /// Block-local SSA value reference.
@@ -510,6 +510,14 @@ pub enum Effect {
         /// Source vector.
         src: VValue,
     },
+    /// Extract MSB of each of 32 bytes into a 32-bit scalar mask (`vpmovmskb ymm`).
+    #[serde(rename = "v_pmovmskb256")]
+    VPmovmskb256 {
+        /// Scalar result value (32-bit or 64-bit, zero-extended).
+        out: Value,
+        /// Source 256-bit vector.
+        src: VValue,
+    },
     /// Scalar f64 predicate comparison mask (`cmpsd` / `cmpeqsd` / `cmpltsd` / `cmpneqsd`).
     #[serde(rename = "v_f64_cmp_mask")]
     VF64CmpMask {
@@ -739,6 +747,16 @@ pub enum Effect {
     },
     /// Windows x86-64 GS-relative (TEB/PEB) load.
     GsLoad { out: Value, disp: i64 },
+    /// Read current FS segment base (Linux x86-64 TLS base).
+    ReadFsBase {
+        /// 64-bit base address result.
+        out: Value,
+    },
+    /// Read current GS segment base (Win64 TEB / x86-64 GS base).
+    ReadGsBase {
+        /// 64-bit base address result.
+        out: Value,
+    },
     /// Windows x86-64 GS-relative (TEB/PEB) store.
     GsStore { disp: i64, src: Atom },
     /// Memory ordering fence (`acquire`, `release`, `acq_rel`, `seq_cst`).
@@ -832,6 +850,13 @@ pub enum Effect {
         width: u16,
         lhs: VValue,
         rhs: VValue,
+    },
+    /// Typed reusable packed IEEE-754 float square root (`sqrtps|sqrtpd|vsqrtps|vsqrtpd`), 128 or 256-bit.
+    VFpSqrt {
+        out: VValue,
+        elem_bits: u8,
+        width: u16,
+        src: VValue,
     },
     /// Typed IEEE-754 fused multiply-add (`fmadd|fmsub|fnmadd|fnmsub`), scalar or 128/256-bit packed.
     VFma {
@@ -1042,6 +1067,8 @@ pub enum StubAbi {
     Sysv,
     /// Microsoft Win64 (`rcx, rdx, r8, r9`, `xmm0..xmm3`, 32B shadow space).
     Win64,
+    /// ARM64 AAPCS64 (`x0..x7`, `x30` link register).
+    Aapcs64,
 }
 
 /// External library stub resolved at runtime by a native ARM64 bridge.
@@ -1077,6 +1104,39 @@ pub struct GuestGlobalImport {
     pub library: String,
     /// Size in bytes (typically 8 for pointer slots).
     pub size: u32,
+}
+
+/// An exported symbol in an AOT-precompiled guest plugin DSO (ATLAS `dlopen`/`dlsym`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestPluginExport {
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    pub va: u64,
+}
+
+/// An AOT-precompiled guest plugin DSO registered for runtime `dlopen`/`dlsym`/`dlclose`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestPluginModule {
+    pub name: String,
+    #[serde(default)]
+    pub min_va: u64,
+    #[serde(default)]
+    pub max_va: u64,
+    #[serde(default)]
+    pub tls_modid: u64,
+    #[serde(default)]
+    pub tls_va: u64,
+    #[serde(default)]
+    pub tls_memsz: u64,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub init_array: Vec<u64>,
+    #[serde(default)]
+    pub fini_array: Vec<u64>,
+    #[serde(default)]
+    pub exports: Vec<GuestPluginExport>,
 }
 
 /// A whole-guest IR program.
@@ -1125,6 +1185,12 @@ pub struct Program {
     /// Guest constructor VAs (`DT_INIT_ARRAY` / TLS callbacks) run before entry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub init_array: Vec<u64>,
+    /// Optional pre-allocated ELF Variant-II static TLS thread pointer (`fs_base`).
+    #[serde(default)]
+    pub initial_fs_base: u64,
+    /// AOT-precompiled guest plugin DSOs available to runtime `dlopen`/`dlsym`/`dlclose`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_modules: Vec<GuestPluginModule>,
 }
 
 impl Program {
@@ -1152,5 +1218,115 @@ pub fn alu_flag_allowed(op: &str, flag: &str) -> bool {
         "and" | "or" | "xor" => common,
         "mul" | "shl" | "lshr" | "ashr" => false,
         _ => false,
+    }
+}
+
+/// Canonical ABI signature for a relocation-free pure leaf Chimera IR block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PureLeafAbi {
+    /// Registers read before being written in this block.
+    pub live_in_regs: Vec<String>,
+    /// Architectural flags read before being written in this block.
+    pub live_in_flags: Vec<String>,
+    /// ABI return registers written by this block (`rax`, `rdx`).
+    pub live_out_regs: Vec<String>,
+    /// Architectural flags with defined values at block exit.
+    pub defined_out_flags: Vec<String>,
+}
+
+impl Block {
+    /// Fail-closed check for a relocation-free pure leaf block suitable for SMT proof-gated reuse.
+    /// Returns `(PureLeafAbi, canonical_json)` with `key.pc` stripped for cross-ELF canonicalization,
+    /// or `None` if the block has memory ops, calls, syscalls, indirect flow, stack/PC dependence,
+    /// or unsupported effects.
+    pub fn pure_leaf_canonical_json(&self) -> Option<(PureLeafAbi, String)> {
+        match &self.terminator {
+            Terminator::Exit { .. } | Terminator::Ret { .. } => {}
+            _ => return None,
+        }
+        let mut live_in_regs = std::collections::BTreeSet::<String>::new();
+        let mut written_regs = std::collections::BTreeSet::<String>::new();
+        let mut live_in_flags = std::collections::BTreeSet::<String>::new();
+        let mut written_flags = std::collections::BTreeSet::<String>::new();
+        let mut defined_out_flags = std::collections::BTreeSet::<String>::new();
+
+        for eff in &self.effects {
+            match eff {
+                Effect::ReadReg { reg, .. } => {
+                    if !written_regs.contains(reg) {
+                        live_in_regs.insert(reg.clone());
+                    }
+                }
+                Effect::WriteReg { reg, .. } => {
+                    written_regs.insert(reg.clone());
+                }
+                Effect::ReadFlag { name, .. } => {
+                    if !written_flags.contains(name) {
+                        live_in_flags.insert(name.clone());
+                    }
+                }
+                Effect::WriteFlag { name, src } => {
+                    written_flags.insert(name.clone());
+                    if src.is_some() {
+                        defined_out_flags.insert(name.clone());
+                    } else {
+                        defined_out_flags.remove(name);
+                    }
+                }
+                Effect::Alu { alu, .. } => {
+                    if !matches!(
+                        alu.as_str(),
+                        "add" | "sub" | "and" | "or" | "xor" | "mul" | "shl" | "lshr" | "ashr"
+                    ) {
+                        return None;
+                    }
+                }
+                Effect::Cast { kind, .. } => {
+                    if !matches!(kind.as_str(), "trunc" | "zext" | "sext") {
+                        return None;
+                    }
+                }
+                Effect::Select { .. } | Effect::BoolNot { .. } => {}
+                _ => return None,
+            }
+        }
+
+        if live_in_regs.contains("rsp")
+            || live_in_regs.contains("rip")
+            || written_regs.contains("rsp")
+            || written_regs.contains("rip")
+        {
+            return None;
+        }
+        let live_out_regs: Vec<String> = written_regs
+            .iter()
+            .filter(|r| matches!(r.as_str(), "rax" | "rdx"))
+            .cloned()
+            .collect();
+        if live_out_regs.is_empty() {
+            return None;
+        }
+        let abi = PureLeafAbi {
+            live_in_regs: live_in_regs.into_iter().collect(),
+            live_in_flags: live_in_flags.into_iter().collect(),
+            live_out_regs,
+            defined_out_flags: defined_out_flags.into_iter().collect(),
+        };
+        let mut canon_blk = self.clone();
+        canon_blk.key = Key {
+            pc: 0,
+            context: Vec::new(),
+        };
+        #[derive(Serialize)]
+        struct CanonPayload<'a> {
+            abi: &'a PureLeafAbi,
+            block: &'a Block,
+        }
+        let json = serde_json::to_string(&CanonPayload {
+            abi: &abi,
+            block: &canon_blk,
+        })
+        .ok()?;
+        Some((abi, json))
     }
 }

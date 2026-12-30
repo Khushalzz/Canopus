@@ -1110,6 +1110,9 @@ ins v2.d[0], x0"
             | Effect::BitDeposit { .. }
             | Effect::AluCarry { .. }
             | Effect::GsLoad { .. }
+            | Effect::ReadFsBase { .. }
+            | Effect::ReadGsBase { .. }
+            | Effect::VPmovmskb256 { .. }
             | Effect::GsStore { .. }
             | Effect::Fence { .. }
             | Effect::AtomicRmw { .. }
@@ -1126,6 +1129,7 @@ ins v2.d[0], x0"
             | Effect::VIntBin { .. }
             | Effect::VIntShift { .. }
             | Effect::VFpBin { .. }
+            | Effect::VFpSqrt { .. }
             | Effect::VFma { .. }
             | Effect::VShuffle { .. } => {
                 return Err("expanded IR effect requires Cranelift backend".into());
@@ -1745,10 +1749,7 @@ mod tests {
                 out: src,
                 data: vec![255; 16],
             },
-            Effect::VStoreD {
-                addr: addr.clone(),
-                src,
-            },
+            Effect::VStoreD { addr, src },
             Effect::VStoreQ { addr, src },
         ];
         let asm = emit_aarch64(&p, false).unwrap();

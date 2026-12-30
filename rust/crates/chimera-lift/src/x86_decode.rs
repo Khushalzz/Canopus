@@ -128,6 +128,7 @@ pub enum Op {
     Lea {
         dst: Reg64,
         mem: MemAddr,
+        width: u8,
     },
     AluRegReg {
         alu: &'static str,
@@ -629,6 +630,19 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
                 op: Op::JmpRel(rel),
             })
         }
+        0x67 if pos < bytes.len() && (bytes[pos] == 0xE8 || bytes[pos] == 0xE9) => {
+            let op2 = bytes[pos];
+            let rel = read_i32(bytes, pos + 1)? as i64;
+            Some(DecodedInsn {
+                pc,
+                len: pos + 5,
+                op: if op2 == 0xE8 {
+                    Op::CallRel(rel)
+                } else {
+                    Op::JmpRel(rel)
+                },
+            })
+        }
         0xE8 => {
             let rel = read_i32(bytes, pos)? as i64;
             Some(DecodedInsn {
@@ -747,7 +761,7 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
                     return Some(DecodedInsn {
                         pc,
                         len: pos,
-                        op: Op::Lea { dst, mem },
+                        op: Op::Lea { dst, mem, width },
                     });
                 }
             }
@@ -898,27 +912,9 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
             let imm = *bytes.get(pos)?;
             pos += 1;
             let dst = Reg64::from_code((modrm & 7) | (rex_b << 3));
-            let op = match (modrm >> 3) & 7 {
-                4 => Op::ShiftRegImm {
-                    alu: "shl",
-                    dst,
-                    imm,
-                    width,
-                },
-                5 => Op::ShiftRegImm {
-                    alu: "lshr",
-                    dst,
-                    imm,
-                    width,
-                },
-                7 => Op::ShiftRegImm {
-                    alu: "ashr",
-                    dst,
-                    imm,
-                    width,
-                },
-                _ => Op::Unknown(bytes[..pos].to_vec()),
-            };
+            // Delegate 0xC1 shifts/rotates to iced_lower.rs for full architectural flag & count semantics.
+            let _ = (dst, imm, width);
+            let op = Op::Unknown(bytes[..pos].to_vec());
             Some(DecodedInsn { pc, len: pos, op })
         }
         // 0xFF /2 CALL r64 or CALL [rip+disp32] (Win64 IAT call)

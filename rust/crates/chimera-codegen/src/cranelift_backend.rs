@@ -9,7 +9,7 @@ use crate::cranelift_rt::{
     emit_runtime_c, flag_index, MAX_REGS, MAX_VREGS, VM_FLAGS_OFF, VM_FS_BASE_OFF, VM_GS_BASE_OFF,
     VM_MXCSR_OFF, VM_REGS_OFF, VM_VREGS_OFF,
 };
-use crate::region::partition_program;
+use crate::region::{hash_region_blocks, partition_program, CompilationRegion, RegionPlan};
 use chimera_ir::{Atom, ConstValue, Effect, Key, Program, Terminator, Ty};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
@@ -20,30 +20,569 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::time::Instant;
 use target_lexicon::Triple;
 
-/// Configuration for the native Cranelift AOT AArch64 backend.
+/// Native destination architecture for the Cranelift AOT backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NativeTarget {
+    /// Static Linux AArch64 ELF (`aarch64-unknown-linux-musl`).
+    Aarch64Linux,
+    /// 16 KiB page-aligned Android ARM64 PIE (`aarch64-linux-android`).
+    Aarch64Android,
+    /// Static Linux RV64GC ELF (`riscv64gc-unknown-linux-gnu` / musl).
+    Riscv64Linux,
+    /// Static Linux x86-64 ELF (`x86_64-unknown-linux-musl`), used for reverse translation.
+    X86_64Linux,
+}
+
+impl NativeTarget {
+    /// Parse a user-facing target name (GNU, musl, or canonical triple spelling).
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "aarch64-linux-musl"
+            | "aarch64-unknown-linux-musl"
+            | "aarch64-linux-gnu"
+            | "aarch64-unknown-linux-gnu"
+            | "arm64-linux-gnu"
+            | "arm64-linux-musl"
+            | "arm64-unknown-linux-gnu" => Ok(Self::Aarch64Linux),
+            "aarch64-linux-android" => Ok(Self::Aarch64Android),
+            "riscv64-linux-gnu"
+            | "riscv64-unknown-linux-gnu"
+            | "riscv64gc-unknown-linux-gnu"
+            | "riscv64gc-linux-gnu"
+            | "riscv64-linux-musl"
+            | "riscv64-unknown-linux-musl"
+            | "riscv64gc-unknown-linux-musl"
+            | "riscv64gc-linux-musl" => Ok(Self::Riscv64Linux),
+            "x86_64-linux-gnu"
+            | "x86_64-unknown-linux-gnu"
+            | "x86_64-linux-musl"
+            | "x86_64-unknown-linux-musl"
+            | "amd64-linux-gnu"
+            | "amd64-linux-musl" => Ok(Self::X86_64Linux),
+            other => Err(format!(
+                "unsupported native target {other} (supported: aarch64-linux-musl, aarch64-linux-android, riscv64-linux-gnu, riscv64-linux-musl, x86_64-linux-gnu, x86_64-linux-musl)"
+            )),
+        }
+    }
+
+    /// Canonical Cranelift/target-lexicon triple string.
+    pub fn cranelift_triple(self) -> &'static str {
+        match self {
+            Self::Aarch64Linux => "aarch64-unknown-linux-musl",
+            Self::Aarch64Android => "aarch64-linux-android",
+            Self::Riscv64Linux => "riscv64gc-unknown-linux-musl",
+            Self::X86_64Linux => "x86_64-unknown-linux-musl",
+        }
+    }
+
+    /// Zig `-target` triple for cross-linking.
+    pub fn zig_target(self) -> &'static str {
+        match self {
+            Self::Aarch64Linux | Self::Aarch64Android => "aarch64-linux-musl",
+            Self::Riscv64Linux => "riscv64-linux-musl",
+            Self::X86_64Linux => "x86_64-linux-musl",
+        }
+    }
+
+    /// ELF `e_machine` value expected in emitted and linked objects.
+    pub fn elf_machine(self) -> u16 {
+        match self {
+            Self::Aarch64Linux | Self::Aarch64Android => 183, // EM_AARCH64
+            Self::Riscv64Linux => 243,                        // EM_RISCV
+            Self::X86_64Linux => 62,                          // EM_X86_64
+        }
+    }
+
+    pub fn is_android(self) -> bool {
+        matches!(self, Self::Aarch64Android)
+    }
+
+    pub fn is_riscv64(self) -> bool {
+        matches!(self, Self::Riscv64Linux)
+    }
+
+    /// Short human-readable architecture label used in CLI diagnostics.
+    pub fn arch_label(self) -> &'static str {
+        match self {
+            Self::Aarch64Linux | Self::Aarch64Android => "aarch64",
+            Self::Riscv64Linux => "riscv64",
+            Self::X86_64Linux => "x86_64",
+        }
+    }
+}
+
+/// VELOCITY IR schema identity folded into per-region object cache keys.
+pub const VELOCITY_IR_SCHEMA_VERSION: &str = "chimera-ir-v2.5";
+/// VELOCITY runtime ABI identity folded into per-region object cache keys.
+pub const VELOCITY_RUNTIME_ABI_VERSION: &str = "canopus-rt-abi-v3.1";
+
+/// Stage-level timing, cache, and memory telemetry collected during VELOCITY compilation.
+#[derive(Debug, Clone, Default)]
+pub struct VelocityTelemetry {
+    /// Time spent in Tarjan-SCC region partitioning (ms).
+    pub partition_ms: u64,
+    /// Time spent compiling/loading Cranelift native objects (ms).
+    pub compile_ms: u64,
+    /// Total Chimera IR basic blocks compiled.
+    pub total_blocks: usize,
+    /// Number of Tarjan-SCC compilation regions.
+    pub region_count: usize,
+    /// Regions satisfied from the deterministic disk-spilled object cache.
+    pub cache_hits: usize,
+    /// Regions freshly lowered and compiled into native object files.
+    pub cache_misses: usize,
+    /// Total bytes across disk-spilled per-region `.o` files.
+    pub spilled_object_bytes: u64,
+    /// Process peak RSS (`VmHWM` from `/proc/self/status`) in KiB, or 0 if unavailable.
+    pub peak_rss_kib: u64,
+    /// Current cgroup memory usage in bytes, or 0 if unavailable.
+    pub cgroup_memory_bytes: u64,
+    /// Number of corrupted/truncated cached region `.o` files detected and rebuilt.
+    pub corrupt_cache_recoveries: usize,
+    /// Effective parallel worker count (`--jobs`, default 1).
+    pub jobs: usize,
+    /// Proof-gated reuse: total pure relocation-free leaf regions eligible for SMT checking.
+    pub proof_eligible_regions: usize,
+    /// Proof-gated reuse: exact canonical-IR/byte hits (no Z3 needed).
+    pub proof_exact_byte_hits: usize,
+    /// Proof-gated reuse: non-identical regions proven UNSAT by Z3 whose target `.o` was reused.
+    pub proof_semantic_hits: usize,
+    /// Proof-gated reuse: candidates rejected by Z3 SAT.
+    pub proof_sat_fallbacks: usize,
+    /// Proof-gated reuse: candidates rejected by Z3 unknown/timeout/error.
+    pub proof_unknown_or_timeout_fallbacks: usize,
+    /// Proof-gated reuse: ineligible regions (mem/call/syscall/multi-block/stack/PC).
+    pub proof_ineligible_fallbacks: usize,
+    /// Proof-gated reuse: cumulative Z3 proof verification wall time (ms).
+    pub proof_overhead_ms: u64,
+    /// Proof-gated reuse: total target `.o` bytes reused via exact or semantic hits.
+    pub proof_reused_obj_bytes: u64,
+    /// Proof-gated reuse: regions where Cranelift codegen was avoided via reuse.
+    pub proof_codegen_avoided_regions: usize,
+}
+
+/// Read process peak RSS (`VmHWM` in KiB) from `/proc/self/status`.
+pub fn read_peak_rss_kib() -> u64 {
+    let Ok(text) = fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            if let Some(num) = rest.split_whitespace().next() {
+                if let Ok(v) = num.parse::<u64>() {
+                    return v;
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Read cgroup current memory usage in bytes (cgroup v2 or v1 fallback).
+pub fn read_cgroup_memory_bytes() -> u64 {
+    for path in [
+        "/sys/fs/cgroup/memory.current",
+        "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+    ] {
+        if let Ok(text) = fs::read_to_string(path) {
+            if let Ok(v) = text.trim().parse::<u64>() {
+                return v;
+            }
+        }
+    }
+    0
+}
+
+/// Deterministic per-region object cache key folding target triple, opt level,
+/// IR schema version, runtime ABI version, region ID, and canonical region content hash.
+pub fn velocity_region_cache_key(
+    target_triple: &str,
+    opt_level: &str,
+    region_id: usize,
+    content_hash: u64,
+) -> String {
+    velocity_region_cache_key_for_isa(
+        &crate::region::IsaProfile::x86_64_linux(),
+        target_triple,
+        opt_level,
+        region_id,
+        content_hash,
+    )
+}
+
+/// ISA-neutral per-region object cache key folding guest ISA profile (name, address width,
+/// endianness, min instruction alignment, ABI key), target triple, opt level, IR schema
+/// version, runtime ABI version, region ID, and canonical region content hash.
+pub fn velocity_region_cache_key_for_isa(
+    guest_isa: &crate::region::IsaProfile,
+    target_triple: &str,
+    opt_level: &str,
+    region_id: usize,
+    content_hash: u64,
+) -> String {
+    let fnv_mix = |seed: u64, parts: &[&[u8]]| -> u64 {
+        let mut h = seed;
+        for part in parts {
+            for &b in *part {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    };
+    let isa_tag = guest_isa.cache_tag();
+    let id_bytes = (region_id as u64).to_le_bytes();
+    let hash_bytes = content_hash.to_le_bytes();
+    let h1 = fnv_mix(
+        0xcbf2_9ce4_8422_2325,
+        &[
+            isa_tag.as_bytes(),
+            target_triple.as_bytes(),
+            opt_level.as_bytes(),
+            VELOCITY_IR_SCHEMA_VERSION.as_bytes(),
+            VELOCITY_RUNTIME_ABI_VERSION.as_bytes(),
+            &id_bytes,
+            &hash_bytes,
+        ],
+    );
+    let h2 = fnv_mix(
+        0x8422_2325_cbf2_9ce4,
+        &[
+            &hash_bytes,
+            &id_bytes,
+            VELOCITY_RUNTIME_ABI_VERSION.as_bytes(),
+            VELOCITY_IR_SCHEMA_VERSION.as_bytes(),
+            opt_level.as_bytes(),
+            target_triple.as_bytes(),
+            isa_tag.as_bytes(),
+        ],
+    );
+    format!("vreg_{region_id:05}_{h1:016x}_{h2:016x}")
+}
+
+/// Streaming FNV-1a hasher over the program's semantic import & ABI metadata
+/// (register layout, external bridge stubs, global data imports, plugin DSOs, runtime mode).
+pub fn velocity_semantic_abi_hash(shell: &Program) -> u64 {
+    struct FnvWriter(u64);
+    impl std::fmt::Write for FnvWriter {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            for b in s.as_bytes() {
+                self.0 ^= *b as u64;
+                self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            Ok(())
+        }
+    }
+    let mut w = FnvWriter(0xcbf2_9ce4_8422_2325);
+    let _ = std::fmt::write(
+        &mut w,
+        format_args!(
+            "lr={};bbckpt={};regs={:?};vregs={:?};stubs={:?};gimps={:?};plugs={:?};fs={:#x}",
+            shell.linux_runtime,
+            std::env::var("CHIMERA_EMIT_BLOCK_CHECKPOINTS").as_deref() == Ok("1"),
+            shell.registers,
+            shell.vector_registers,
+            shell.external_stubs,
+            shell.guest_imports,
+            shell.plugin_modules,
+            shell.initial_fs_base,
+        ),
+    );
+    w.0
+}
+
+/// Semantic per-region object cache key folding guest ISA profile, target triple, opt level,
+/// semantic import/ABI hash, IR schema version, runtime ABI version, region ID, and content hash.
+pub fn velocity_region_cache_key_semantic(
+    guest_isa: &crate::region::IsaProfile,
+    target_triple: &str,
+    opt_level: &str,
+    semantic_abi_hash: u64,
+    region_id: usize,
+    content_hash: u64,
+) -> String {
+    let mut h = crate::sha256::Sha256::new();
+    h.update_len_prefixed("domain", b"canopus-velocity-region-v2");
+    h.update_len_prefixed("compiler_pkg_ver", env!("CARGO_PKG_VERSION").as_bytes());
+    h.update_len_prefixed("ir_schema", VELOCITY_IR_SCHEMA_VERSION.as_bytes());
+    h.update_len_prefixed("rt_abi", VELOCITY_RUNTIME_ABI_VERSION.as_bytes());
+    h.update_len_prefixed("guest_isa", guest_isa.cache_tag().as_bytes());
+    h.update_len_prefixed("target_triple", target_triple.as_bytes());
+    h.update_len_prefixed("opt_level", opt_level.as_bytes());
+    h.update_len_prefixed("semantic_abi_hash", &semantic_abi_hash.to_le_bytes());
+    h.update_len_prefixed("region_id", &(region_id as u64).to_le_bytes());
+    h.update_len_prefixed("content_hash", &content_hash.to_le_bytes());
+    let hex = h.finalize_hex();
+    format!("vreg_{region_id:05}_{}", &hex[..32])
+}
+
+/// Expected ELF `e_machine` constant for a `NativeTarget`.
+pub fn expected_elf_machine(target: NativeTarget) -> u16 {
+    match target {
+        NativeTarget::Aarch64Linux | NativeTarget::Aarch64Android => 183, // EM_AARCH64
+        NativeTarget::Riscv64Linux => 243,                                // EM_RISCV
+        NativeTarget::X86_64Linux => 62,                                  // EM_X86_64
+    }
+}
+
+/// Validate ELF64 little-endian relocatable `.o` bytes including `e_machine` and section bounds.
+fn validate_elf_obj_bytes(bytes: &[u8], expected_e_machine: u16) -> bool {
+    let len = bytes.len();
+    if len < 64 {
+        return false;
+    }
+    if &bytes[0..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
+        return false;
+    }
+    let e_type = u16::from_le_bytes([bytes[16], bytes[17]]);
+    let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    if e_type != 1 || e_machine != expected_e_machine {
+        return false;
+    }
+    let e_shoff = match bytes[40..48].try_into() {
+        Ok(b) => u64::from_le_bytes(b) as usize,
+        Err(_) => return false,
+    };
+    let e_shentsize = u16::from_le_bytes([bytes[58], bytes[59]]) as usize;
+    let e_shnum = u16::from_le_bytes([bytes[60], bytes[61]]) as usize;
+    if e_shoff == 0 || e_shentsize < 64 || e_shnum == 0 {
+        return false;
+    }
+    let Some(sh_total) = e_shentsize.checked_mul(e_shnum) else {
+        return false;
+    };
+    let Some(sh_end) = e_shoff.checked_add(sh_total) else {
+        return false;
+    };
+    if sh_end > len {
+        return false;
+    }
+    for i in 0..e_shnum {
+        let off = e_shoff + i * e_shentsize;
+        let sh_type = u32::from_le_bytes([
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ]);
+        let sh_offset = match bytes[off + 24..off + 32].try_into() {
+            Ok(b) => u64::from_le_bytes(b) as usize,
+            Err(_) => return false,
+        };
+        let sh_size = match bytes[off + 32..off + 40].try_into() {
+            Ok(b) => u64::from_le_bytes(b) as usize,
+            Err(_) => return false,
+        };
+        if sh_type != 8 {
+            let Some(sec_end) = sh_offset.checked_add(sh_size) else {
+                return false;
+            };
+            if sec_end > len {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Validate ELF64 little-endian executable or shared library bytes including `e_machine` and phdr bounds.
+pub fn validate_elf_exe_bytes(bytes: &[u8], expected_e_machine: u16, shared_lib: bool) -> bool {
+    let len = bytes.len();
+    if len < 64 {
+        return false;
+    }
+    if &bytes[0..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
+        return false;
+    }
+    let e_type = u16::from_le_bytes([bytes[16], bytes[17]]);
+    let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    let type_ok = if shared_lib {
+        e_type == 3 // ET_DYN
+    } else {
+        e_type == 2 || e_type == 3 // ET_EXEC or PIE ET_DYN
+    };
+    if !type_ok || e_machine != expected_e_machine {
+        return false;
+    }
+    let e_phoff = match bytes[32..40].try_into() {
+        Ok(b) => u64::from_le_bytes(b) as usize,
+        Err(_) => return false,
+    };
+    let e_phentsize = u16::from_le_bytes([bytes[54], bytes[55]]) as usize;
+    let e_phnum = u16::from_le_bytes([bytes[56], bytes[57]]) as usize;
+    if e_phoff == 0 || e_phentsize < 56 || e_phnum == 0 {
+        return false;
+    }
+    let Some(ph_total) = e_phentsize.checked_mul(e_phnum) else {
+        return false;
+    };
+    let Some(ph_end) = e_phoff.checked_add(ph_total) else {
+        return false;
+    };
+    ph_end <= len
+}
+
+fn set_private_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create dir {}: {e}", dir.display()))?;
+    set_private_mode(dir, 0o700);
+    Ok(())
+}
+
+fn make_private_staging_dir(cache_root: &Path) -> Result<PathBuf, String> {
+    let base = cache_root.join("staging");
+    ensure_private_dir(&base)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = base.join(format!("build_{}_{}", std::process::id(), nanos));
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+fn atomic_publish_private(final_path: &Path, tmp_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    fs::write(tmp_path, bytes)
+        .map_err(|e| format!("write temp cache {}: {e}", tmp_path.display()))?;
+    set_private_mode(tmp_path, 0o600);
+    fs::rename(tmp_path, final_path).map_err(|e| {
+        let _ = fs::remove_file(tmp_path);
+        format!("commit cache {}: {e}", final_path.display())
+    })
+}
+
+/// Read a cached region `.o` ONCE into memory, validate ELF64 + `e_machine` + full-file SHA-256
+/// against its `.o.sha256` sidecar, and materialize the exact verified bytes into a private
+/// per-build staging directory so downstream linking has zero verify-then-reopen TOCTOU race.
+fn read_verified_cached_elf_obj(
+    rdir: &Path,
+    key: &str,
+    expected_e_machine: u16,
+    staging_dir: &Path,
+) -> Option<(PathBuf, u64, String)> {
+    let obj_path = rdir.join(format!("{key}.o"));
+    let sha_path = rdir.join(format!("{key}.o.sha256"));
+    let bytes = fs::read(&obj_path).ok()?;
+    if !validate_elf_obj_bytes(&bytes, expected_e_machine) {
+        return None;
+    }
+    let expected_hex = fs::read_to_string(&sha_path).ok()?;
+    let expected_hex = expected_hex.trim();
+    if expected_hex.len() != 64 {
+        return None;
+    }
+    let actual_hex = crate::sha256::sha256_hex(&bytes);
+    if actual_hex != expected_hex {
+        return None;
+    }
+    let staged = staging_dir.join(format!("{key}.o"));
+    fs::write(&staged, &bytes).ok()?;
+    set_private_mode(&staged, 0o600);
+    Some((staged, bytes.len() as u64, actual_hex))
+}
+
+/// Atomically publish a newly compiled region `.o` + `.o.sha256` digest sidecar into `rdir`,
+/// and write the exact bytes into the private `staging_dir` for race-free linking.
+fn publish_cached_elf_obj(
+    rdir: &Path,
+    key: &str,
+    bytes: &[u8],
+    staging_dir: &Path,
+    worker_id: usize,
+    idx: usize,
+) -> Result<(PathBuf, String), String> {
+    let pid = std::process::id();
+    let digest = crate::sha256::sha256_hex(bytes);
+    let obj_path = rdir.join(format!("{key}.o"));
+    let sha_path = rdir.join(format!("{key}.o.sha256"));
+    let obj_tmp = rdir.join(format!("{key}.o.{pid}.{worker_id}.{idx}.tmp"));
+    let sha_tmp = rdir.join(format!("{key}.o.sha256.{pid}.{worker_id}.{idx}.tmp"));
+
+    let _ = atomic_publish_private(&obj_path, &obj_tmp, bytes);
+    let _ = atomic_publish_private(&sha_path, &sha_tmp, format!("{digest}\n").as_bytes());
+
+    let staged = staging_dir.join(format!("{key}.o"));
+    fs::write(&staged, bytes)
+        .map_err(|e| format!("write staged region obj {}: {e}", staged.display()))?;
+    set_private_mode(&staged, 0o600);
+    Ok((staged, digest))
+}
+
+/// Configuration for the native Cranelift AOT backend.
 #[derive(Debug, Clone)]
 pub struct CraneliftConfig {
-    /// Emit position-independent code targeting `aarch64-linux-android` PIE.
+    /// Legacy alias: emit position-independent code targeting `aarch64-linux-android` PIE.
+    /// When true this overrides `target` with [`NativeTarget::Aarch64Android`].
     pub android: bool,
+    /// Native destination target (default: static Linux AArch64).
+    pub target: NativeTarget,
     /// Cranelift optimization level (`"none"`, `"speed"`, `"speed_and_size"`).
     pub opt_level: &'static str,
     /// Maximum Chimera IR blocks per compiled Cranelift region function.
     /// Default: `256` (scalable Tarjan-SCC modular AOT). Set `0` for legacy single-function mode.
     pub region_budget: usize,
+    /// Optional directory for VELOCITY disk-spilled per-region `.o` caching and selective invalidation.
+    /// When `Some(dir)` and `region_count > 1`, each Tarjan-SCC region is compiled into its own
+    /// bounded `ObjectModule`, spilled immediately to `<dir>/velocity_regions/<key>.o`, and reused
+    /// across incremental rebuilds.
+    pub cache_dir: Option<PathBuf>,
+    /// Guest ISA profile folded into per-region cache keys (ASCENSION ISA-neutral streaming).
+    pub guest_isa: crate::region::IsaProfile,
+    /// Bounded parallel region compilation workers (`--jobs N`, default `1`, clamped to `1..=16`).
+    pub jobs: usize,
+    /// Optional directory for opt-in Z3 proof-gated cross-ELF pure-leaf `.o` reuse (`--proof-reuse-cache`).
+    pub proof_reuse_cache: Option<PathBuf>,
+    /// Z3 per-pair equivalence proof timeout in ms (`--proof-reuse-timeout-ms`, default 2000).
+    pub proof_reuse_timeout_ms: u64,
+    /// Path to standalone Z3 verifier script (`tools/z3_leaf_equiv.py`).
+    pub proof_reuse_verifier: Option<PathBuf>,
 }
 
 impl Default for CraneliftConfig {
     fn default() -> Self {
         Self {
             android: false,
+            target: NativeTarget::Aarch64Linux,
             opt_level: "speed",
             region_budget: 256,
+            cache_dir: None,
+            guest_isa: crate::region::IsaProfile::default(),
+            jobs: 1,
+            proof_reuse_cache: None,
+            proof_reuse_timeout_ms: 2000,
+            proof_reuse_verifier: None,
+        }
+    }
+}
+
+impl CraneliftConfig {
+    /// Resolve the effective target, honouring the legacy `android` flag.
+    pub fn resolved_target(&self) -> NativeTarget {
+        if self.android {
+            NativeTarget::Aarch64Android
+        } else {
+            self.target
         }
     }
 }
@@ -63,6 +602,14 @@ pub struct CraneliftArtifact {
     pub region_count: usize,
     /// Deterministic FNV-1a content hashes for each compiled region.
     pub region_hashes: Vec<u64>,
+    /// Additional disk-spilled per-region `.o` files produced by VELOCITY region caching.
+    pub extra_object_paths: Vec<PathBuf>,
+    /// Stage-level timing, cache, and memory telemetry.
+    pub telemetry: VelocityTelemetry,
+    /// Ordered `(region_cache_key, obj_sha256_hex)` for every validated region object.
+    pub validated_region_digests: Vec<(String, String)>,
+    /// Private per-build staging directory holding verified `.o` copies (no TOCTOU reopen race).
+    pub staging_dir: Option<PathBuf>,
 }
 
 struct RtFuncs {
@@ -85,6 +632,7 @@ struct RtFuncs {
     vint_bin: FuncId,
     vint_shift: FuncId,
     vfp_bin: FuncId,
+    vfp_sqrt: FuncId,
     vfma: FuncId,
     vshuffle: FuncId,
     vf64_cmp: FuncId,
@@ -94,6 +642,7 @@ struct RtFuncs {
     x87: FuncId,
     syscall: FuncId,
     dispatch_stub: FuncId,
+    checkpoint_bb: FuncId,
 }
 
 fn declare_rt_funcs(module: &mut ObjectModule) -> Result<RtFuncs, String> {
@@ -168,6 +717,7 @@ fn declare_rt_funcs(module: &mut ObjectModule) -> Result<RtFuncs, String> {
             &[i64t, i64t, i64t, i32t, i32t, i32t],
             None,
         )?,
+        vfp_sqrt: decl("chimera_rt_vfp_sqrt", &[i64t, i64t, i32t, i32t], None)?,
         vfma: decl(
             "chimera_rt_vfma",
             &[i64t, i64t, i64t, i64t, i32t, i32t, i32t],
@@ -175,7 +725,7 @@ fn declare_rt_funcs(module: &mut ObjectModule) -> Result<RtFuncs, String> {
         )?,
         vshuffle: decl(
             "chimera_rt_vshuffle",
-            &[i64t, i64t, i64t, i32t, i32t, i32t],
+            &[i64t, i64t, i64t, i64t, i32t, i32t, i32t],
             None,
         )?,
         vf64_cmp: decl("chimera_rt_vf64_cmp", &[i64t, i64t], Some(i64t))?,
@@ -189,10 +739,13 @@ fn declare_rt_funcs(module: &mut ObjectModule) -> Result<RtFuncs, String> {
         )?,
         syscall: decl(
             "chimera_rt_syscall",
-            &[i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t],
+            &[
+                i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t, i64t,
+            ],
             Some(i64t),
         )?,
         dispatch_stub: decl("chimera_rt_dispatch_stub", &[i64t, i64t, i64t], Some(i64t))?,
+        checkpoint_bb: decl("chimera_rt_checkpoint_bb", &[i64t, i64t], None)?,
     })
 }
 
@@ -216,6 +769,8 @@ fn vreg_index(name: &str) -> Result<usize, String> {
     let rest = name
         .strip_prefix("xmm")
         .or_else(|| name.strip_prefix("ymm"))
+        .or_else(|| name.strip_prefix('v'))
+        .or_else(|| name.strip_prefix('f'))
         .ok_or_else(|| format!("unknown vector register {name}"))?;
     let idx: usize = rest
         .parse()
@@ -249,6 +804,8 @@ fn syscall_id(service: &str) -> Option<u64> {
         "brk" => Some(19),
         "clock_gettime" => Some(20),
         "linux_raw" => Some(21),
+        "linux_raw_generic" => Some(22),
+        "linux_raw_i386" => Some(23),
         _ => None,
     }
 }
@@ -284,8 +841,32 @@ fn fop_code(fop: &str) -> Result<i32, String> {
     })
 }
 
-/// Compile a `chimera_ir::Program` into a native AArch64 ELF object via Cranelift.
-pub fn compile_aarch64_object(
+const MULTI_CTX_DISPATCH_TAG: u64 = 1u64 << 63;
+
+/// Builds a bijective cross-region dispatch ID for every IR block `Key`.
+/// - Empty-context blocks and unique-PC context blocks use their exact guest `pc`.
+/// - When multiple distinct non-empty contexts share the same `pc`, each clone gets a unique
+///   tagged synthetic dispatch ID `(1 << 63) | block_index` so cross-region dispatch never
+///   silently aliases or selects a semantically distinct clone.
+fn build_key_dispatch_ids(all_keys: &[Key]) -> HashMap<Key, u64> {
+    let mut pc_counts: HashMap<u64, usize> = HashMap::with_capacity(all_keys.len());
+    for k in all_keys {
+        *pc_counts.entry(k.pc).or_insert(0) += 1;
+    }
+    let mut map = HashMap::with_capacity(all_keys.len());
+    for (idx, k) in all_keys.iter().enumerate() {
+        let did = if k.context.is_empty() || pc_counts.get(&k.pc).copied().unwrap_or(0) == 1 {
+            k.pc
+        } else {
+            MULTI_CTX_DISPATCH_TAG | (idx as u64)
+        };
+        map.insert(k.clone(), did);
+    }
+    map
+}
+
+/// Compile a `chimera_ir::Program` into a native ELF object for the configured target via Cranelift.
+pub fn compile_native_object(
     program: &Program,
     cfg: &CraneliftConfig,
 ) -> Result<CraneliftArtifact, String> {
@@ -301,11 +882,8 @@ pub fn compile_aarch64_object(
         reg_map.insert(r.name.clone(), i);
     }
 
-    let triple_str = if cfg.android {
-        "aarch64-linux-android"
-    } else {
-        "aarch64-unknown-linux-musl"
-    };
+    let target = cfg.resolved_target();
+    let triple_str = target.cranelift_triple();
     let triple: Triple = triple_str
         .parse()
         .map_err(|e| format!("invalid target triple {triple_str}: {e}"))?;
@@ -314,19 +892,27 @@ pub fn compile_aarch64_object(
     flag_builder
         .set("opt_level", cfg.opt_level)
         .map_err(|e| format!("opt_level: {e}"))?;
-    // Always emit PIC AArch64 relocations (supported for both static Linux ELF and Android PIE,
+    // Always emit PIC relocations (supported for both static Linux ELF and Android PIE,
     // and avoids cranelift-object's unimplemented non-PIC Aarch64AdrPrelPgHi21 relocation).
     flag_builder
         .set("is_pic", "true")
         .map_err(|e| format!("is_pic: {e}"))?;
-    let isa_builder = cranelift_codegen::isa::lookup(triple)
-        .map_err(|e| format!("AArch64 ISA unavailable in Cranelift: {e}"))?;
+    let mut isa_builder = cranelift_codegen::isa::lookup(triple)
+        .map_err(|e| format!("{} ISA unavailable in Cranelift: {e}", target.arch_label()))?;
+    if target.is_riscv64() {
+        // RV64GC = RV64IMAFD + Zicsr + Zifencei. The V (vector) extension is NOT part of
+        // RV64GC: keep `has_v` explicitly disabled so Cranelift never emits RVV instructions.
+        // Vector semantics in the shared IR are lowered through scalar C runtime helpers.
+        isa_builder
+            .set("has_v", "false")
+            .map_err(|e| format!("has_v: {e}"))?;
+    }
     let isa = isa_builder
         .finish(settings::Flags::new(flag_builder))
-        .map_err(|e| format!("finish AArch64 ISA: {e}"))?;
+        .map_err(|e| format!("finish {} ISA: {e}", target.arch_label()))?;
 
     let obj_builder = ObjectBuilder::new(
-        isa,
+        Arc::clone(&isa),
         "chimera_guest",
         cranelift_module::default_libcall_names(),
     )
@@ -335,10 +921,18 @@ pub fn compile_aarch64_object(
 
     let rt = declare_rt_funcs(&mut module)?;
 
-    let all_known_keys: HashSet<Key> = program.blocks.iter().map(|b| b.key.clone()).collect();
+    let all_program_keys: Vec<Key> = program.blocks.iter().map(|b| b.key.clone()).collect();
+    let key_dispatch_ids = build_key_dispatch_ids(&all_program_keys);
+    let t_part = Instant::now();
     let plan = partition_program(program, cfg.region_budget);
+    let partition_ms = t_part.elapsed().as_millis() as u64;
     let region_hashes: Vec<u64> = plan.regions.iter().map(|r| r.content_hash).collect();
     let region_count = plan.regions.len().max(1);
+    let t_compile = Instant::now();
+    let mut extra_object_paths: Vec<PathBuf> = Vec::new();
+    let mut cache_hits: usize = 0;
+    let mut cache_misses: usize = 0;
+    let mut spilled_object_bytes: u64 = 0;
 
     // Collect trap diagnostic strings as rodata symbols.
     let mut trap_msgs: Vec<(String, cranelift_module::DataId)> = Vec::new();
@@ -367,7 +961,12 @@ pub fn compile_aarch64_object(
     let main_id = module
         .declare_function("chimera_guest_enter", Linkage::Export, &main_sig)
         .map_err(|e| format!("declare chimera_guest_enter: {e}"))?;
-    let rax_idx = reg_map.get("rax").copied().unwrap_or(0);
+    let rax_idx = reg_map
+        .get("rax")
+        .or_else(|| reg_map.get("x0"))
+        .or_else(|| reg_map.get("a0"))
+        .copied()
+        .unwrap_or(0);
 
     let mut ctx = module.make_context();
     let mut fb_ctx = FunctionBuilderContext::new();
@@ -387,7 +986,9 @@ pub fn compile_aarch64_object(
                 if block_map.insert(ir_blk.key.clone(), clb).is_some() {
                     return Err(format!("duplicate IR block key {:?}", ir_blk.key));
                 }
-                if ir_blk.key.context.is_empty() {
+                if let Some(&did) = key_dispatch_ids.get(&ir_blk.key) {
+                    pc_dispatch_list.push((did, clb));
+                } else if ir_blk.key.context.is_empty() {
                     pc_dispatch_list.push((ir_blk.key.pc, clb));
                 }
             }
@@ -426,7 +1027,7 @@ pub fn compile_aarch64_object(
                 &mut alloc_msg,
                 &block_refs,
                 &block_map,
-                &all_known_keys,
+                &key_dispatch_ids,
                 &reg_map,
                 vm_ptr,
                 scratch_slot,
@@ -515,87 +1116,239 @@ pub fn compile_aarch64_object(
         let mut region_func_ids: Vec<FuncId> = Vec::with_capacity(plan.regions.len());
         let mut pc_to_region_fn: Vec<(u64, FuncId)> = Vec::with_capacity(program.blocks.len());
 
+        let spill_dir = if let Some(cdir) = &cfg.cache_dir {
+            let rdir = cdir.join("velocity_regions");
+            fs::create_dir_all(&rdir)
+                .map_err(|e| format!("create velocity_regions dir {}: {e}", rdir.display()))?;
+            Some(rdir)
+        } else {
+            None
+        };
+        let region_linkage = if spill_dir.is_some() {
+            Linkage::Import
+        } else {
+            Linkage::Local
+        };
+
         for region in &plan.regions {
             let sym = format!("chimera_region_{}", region.id);
             let fid = module
-                .declare_function(&sym, Linkage::Local, &region_sig)
+                .declare_function(&sym, region_linkage, &region_sig)
                 .map_err(|e| format!("declare {sym}: {e}"))?;
             region_func_ids.push(fid);
-            for &pc in &region.entry_pcs {
-                pc_to_region_fn.push((pc, fid));
+            for &bidx in &region.block_indices {
+                let k = &program.blocks[bidx].key;
+                if let Some(&did) = key_dispatch_ids.get(k) {
+                    pc_to_region_fn.push((did, fid));
+                }
             }
         }
         pc_to_region_fn.sort_by_key(|(pc, _)| *pc);
         pc_to_region_fn.dedup_by_key(|(pc, _)| *pc);
 
-        // Compile each region independently and immediately clear Cranelift context.
-        for (region, &fid) in plan.regions.iter().zip(region_func_ids.iter()) {
-            ctx.func.signature = region_sig.clone();
-            let mut local_block_map: BTreeMap<Key, ClBlock> = BTreeMap::new();
-            let mut local_pc_list: Vec<(u64, ClBlock)> = Vec::new();
-            {
-                let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
-                let entry_cl = b.create_block();
-                b.append_block_params_for_function_params(entry_cl);
-
-                let mut region_blocks: Vec<&chimera_ir::Block> =
-                    Vec::with_capacity(region.block_indices.len());
-                for &idx in &region.block_indices {
-                    let ir_blk = &program.blocks[idx];
-                    let clb = b.create_block();
-                    if local_block_map.insert(ir_blk.key.clone(), clb).is_some() {
-                        return Err(format!("duplicate IR block key {:?}", ir_blk.key));
-                    }
-                    if ir_blk.key.context.is_empty() {
-                        local_pc_list.push((ir_blk.key.pc, clb));
-                    }
-                    region_blocks.push(ir_blk);
-                }
-                local_pc_list.sort_by_key(|(pc, _)| *pc);
-                local_pc_list.dedup_by_key(|(pc, _)| *pc);
-
-                let rt_refs = import_rt_refs(&mut module, &rt, b.func);
-                let scratch_slot = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    32,
-                    4,
-                ));
-
-                b.switch_to_block(entry_cl);
-                let vm_ptr = b.block_params(entry_cl)[0];
-                let entry_pc = b.block_params(entry_cl)[1];
-                let out_next_pc_ptr = b.block_params(entry_cl)[2];
-
-                emit_pc_bsearch(
-                    &mut b,
-                    entry_pc,
-                    &local_pc_list,
-                    entry_pc,
-                    rt_refs.fault,
-                    Some(out_next_pc_ptr),
+        let expected_em = expected_elf_machine(cfg.target);
+        let nonstream_staging = if let Some(cdir) = &cfg.cache_dir {
+            Some(make_private_staging_dir(cdir)?)
+        } else {
+            None
+        };
+        if let Some(rdir) = spill_dir {
+            ensure_private_dir(&rdir)?;
+            let semantic_abi_hash = velocity_semantic_abi_hash(program);
+            let sdir = nonstream_staging.as_ref().expect("staging dir");
+            for region in &plan.regions {
+                let key = velocity_region_cache_key_semantic(
+                    &cfg.guest_isa,
+                    triple_str,
+                    cfg.opt_level,
+                    semantic_abi_hash,
+                    region.id,
+                    region.content_hash,
                 );
+                if let Some((staged, valid_len, _digest)) =
+                    read_verified_cached_elf_obj(&rdir, &key, expected_em, sdir)
+                {
+                    cache_hits += 1;
+                    spilled_object_bytes += valid_len;
+                    extra_object_paths.push(staged);
+                    continue;
+                }
+                cache_misses += 1;
+                let sym = format!("chimera_region_{}", region.id);
+                let robj_builder = ObjectBuilder::new(
+                    Arc::clone(&isa),
+                    sym.clone(),
+                    cranelift_module::default_libcall_names(),
+                )
+                .map_err(|e| format!("ObjectBuilder {sym}: {e}"))?;
+                let mut rmod = ObjectModule::new(robj_builder);
+                let r_rt = declare_rt_funcs(&mut rmod)?;
+                let rfid = rmod
+                    .declare_function(&sym, Linkage::Export, &region_sig)
+                    .map_err(|e| format!("declare export {sym}: {e}"))?;
+                let mut r_msg_idx = 0usize;
+                let mut r_alloc_msg = |m: &mut ObjectModule,
+                                       text: &str|
+                 -> Result<cranelift_module::DataId, String> {
+                    let msym = format!(".Lchimera_r{}_msg_{}", region.id, r_msg_idx);
+                    r_msg_idx += 1;
+                    let did = m
+                        .declare_data(&msym, Linkage::Local, false, false)
+                        .map_err(|e| format!("declare msg: {e}"))?;
+                    let mut dd = DataDescription::new();
+                    let mut bytes = text.as_bytes().to_vec();
+                    bytes.push(0);
+                    dd.define(bytes.into_boxed_slice());
+                    m.define_data(did, &dd)
+                        .map_err(|e| format!("define msg: {e}"))?;
+                    Ok(did)
+                };
+                let mut rctx = rmod.make_context();
+                rctx.func.signature = region_sig.clone();
+                let mut local_block_map: BTreeMap<Key, ClBlock> = BTreeMap::new();
+                let mut local_pc_list: Vec<(u64, ClBlock)> = Vec::new();
+                {
+                    let mut b = FunctionBuilder::new(&mut rctx.func, &mut fb_ctx);
+                    let entry_cl = b.create_block();
+                    b.append_block_params_for_function_params(entry_cl);
 
-                lower_blocks_into_func(
-                    &mut b,
-                    &mut module,
-                    &mut alloc_msg,
-                    &region_blocks,
-                    &local_block_map,
-                    &all_known_keys,
-                    &reg_map,
-                    vm_ptr,
-                    scratch_slot,
-                    &rt_refs,
-                    LoweringMode::Modular { out_next_pc_ptr },
-                )?;
+                    let mut region_blocks: Vec<&chimera_ir::Block> =
+                        Vec::with_capacity(region.block_indices.len());
+                    for &idx in &region.block_indices {
+                        let ir_blk = &program.blocks[idx];
+                        let clb = b.create_block();
+                        if local_block_map.insert(ir_blk.key.clone(), clb).is_some() {
+                            return Err(format!("duplicate IR block key {:?}", ir_blk.key));
+                        }
+                        if let Some(&did) = key_dispatch_ids.get(&ir_blk.key) {
+                            local_pc_list.push((did, clb));
+                        }
+                        region_blocks.push(ir_blk);
+                    }
+                    local_pc_list.sort_by_key(|(pc, _)| *pc);
+                    local_pc_list.dedup_by_key(|(pc, _)| *pc);
 
-                b.seal_all_blocks();
-                b.finalize();
+                    let rt_refs = import_rt_refs(&mut rmod, &r_rt, b.func);
+                    let scratch_slot = b.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        32,
+                        4,
+                    ));
+
+                    b.switch_to_block(entry_cl);
+                    let vm_ptr = b.block_params(entry_cl)[0];
+                    let entry_pc = b.block_params(entry_cl)[1];
+                    let out_next_pc_ptr = b.block_params(entry_cl)[2];
+
+                    emit_pc_bsearch(
+                        &mut b,
+                        entry_pc,
+                        &local_pc_list,
+                        entry_pc,
+                        rt_refs.fault,
+                        Some(out_next_pc_ptr),
+                    );
+
+                    lower_blocks_into_func(
+                        &mut b,
+                        &mut rmod,
+                        &mut r_alloc_msg,
+                        &region_blocks,
+                        &local_block_map,
+                        &key_dispatch_ids,
+                        &reg_map,
+                        vm_ptr,
+                        scratch_slot,
+                        &rt_refs,
+                        LoweringMode::Modular { out_next_pc_ptr },
+                    )?;
+
+                    b.seal_all_blocks();
+                    b.finalize();
+                }
+                rmod.define_function(rfid, &mut rctx)
+                    .map_err(|e| format!("Cranelift define_function region_{}: {e}", region.id))?;
+                rmod.clear_context(&mut rctx);
+                let rbytes = rmod
+                    .finish()
+                    .emit()
+                    .map_err(|e| format!("Cranelift emit region_{}: {e}", region.id))?;
+                spilled_object_bytes += rbytes.len() as u64;
+                let (staged, _digest) =
+                    publish_cached_elf_obj(&rdir, &key, &rbytes, sdir, 0, region.id)?;
+                extra_object_paths.push(staged);
             }
-            module
-                .define_function(fid, &mut ctx)
-                .map_err(|e| format!("Cranelift define_function region_{}: {e}", region.id))?;
-            module.clear_context(&mut ctx);
+        } else {
+            // In-memory multi-region path: compile each region independently and clear context.
+            for (region, &fid) in plan.regions.iter().zip(region_func_ids.iter()) {
+                cache_misses += 1;
+                ctx.func.signature = region_sig.clone();
+                let mut local_block_map: BTreeMap<Key, ClBlock> = BTreeMap::new();
+                let mut local_pc_list: Vec<(u64, ClBlock)> = Vec::new();
+                {
+                    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+                    let entry_cl = b.create_block();
+                    b.append_block_params_for_function_params(entry_cl);
+
+                    let mut region_blocks: Vec<&chimera_ir::Block> =
+                        Vec::with_capacity(region.block_indices.len());
+                    for &idx in &region.block_indices {
+                        let ir_blk = &program.blocks[idx];
+                        let clb = b.create_block();
+                        if local_block_map.insert(ir_blk.key.clone(), clb).is_some() {
+                            return Err(format!("duplicate IR block key {:?}", ir_blk.key));
+                        }
+                        if let Some(&did) = key_dispatch_ids.get(&ir_blk.key) {
+                            local_pc_list.push((did, clb));
+                        }
+                        region_blocks.push(ir_blk);
+                    }
+                    local_pc_list.sort_by_key(|(pc, _)| *pc);
+                    local_pc_list.dedup_by_key(|(pc, _)| *pc);
+
+                    let rt_refs = import_rt_refs(&mut module, &rt, b.func);
+                    let scratch_slot = b.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        32,
+                        4,
+                    ));
+
+                    b.switch_to_block(entry_cl);
+                    let vm_ptr = b.block_params(entry_cl)[0];
+                    let entry_pc = b.block_params(entry_cl)[1];
+                    let out_next_pc_ptr = b.block_params(entry_cl)[2];
+
+                    emit_pc_bsearch(
+                        &mut b,
+                        entry_pc,
+                        &local_pc_list,
+                        entry_pc,
+                        rt_refs.fault,
+                        Some(out_next_pc_ptr),
+                    );
+
+                    lower_blocks_into_func(
+                        &mut b,
+                        &mut module,
+                        &mut alloc_msg,
+                        &region_blocks,
+                        &local_block_map,
+                        &key_dispatch_ids,
+                        &reg_map,
+                        vm_ptr,
+                        scratch_slot,
+                        &rt_refs,
+                        LoweringMode::Modular { out_next_pc_ptr },
+                    )?;
+
+                    b.seal_all_blocks();
+                    b.finalize();
+                }
+                module
+                    .define_function(fid, &mut ctx)
+                    .map_err(|e| format!("Cranelift define_function region_{}: {e}", region.id))?;
+                module.clear_context(&mut ctx);
+            }
         }
 
         // Emit flat sorted `.data.rel.ro` dispatch table: M entries of (u64 pc, fn_ptr region_fn).
@@ -780,6 +1533,25 @@ pub fn compile_aarch64_object(
         .emit()
         .map_err(|e| format!("Cranelift object emit failed: {e}"))?;
 
+    let compile_ms = t_compile.elapsed().as_millis() as u64;
+    if plan.regions.len() <= 1 {
+        cache_misses = 1;
+    }
+    let telemetry = VelocityTelemetry {
+        partition_ms,
+        compile_ms,
+        total_blocks: program.blocks.len(),
+        region_count,
+        cache_hits,
+        cache_misses,
+        spilled_object_bytes,
+        peak_rss_kib: read_peak_rss_kib(),
+        cgroup_memory_bytes: read_cgroup_memory_bytes(),
+        corrupt_cache_recoveries: 0,
+        jobs: 1,
+        ..Default::default()
+    };
+
     let runtime_c = emit_runtime_c(program, &reg_map);
     Ok(CraneliftArtifact {
         object_bytes,
@@ -788,7 +1560,838 @@ pub fn compile_aarch64_object(
         block_count: program.blocks.len(),
         region_count,
         region_hashes,
+        extra_object_paths,
+        telemetry,
+        validated_region_digests: Vec::new(),
+        staging_dir: None,
     })
+}
+
+/// VELOCITY Pass-2 Streaming Compilation: compiles a `RegionPlan` one bounded region at a time
+/// by lazily invoking `lift_region(region)` from original guest bytes, streaming a canonical
+/// FNV-1a content hash, checking `<cache_dir>/velocity_regions/<key>.o`, compiling and spilling
+/// each miss in a short-lived `ObjectModule`, and immediately releasing both IR and Cranelift state.
+///
+/// Peak memory is bounded to O(region_budget + compact_cfg) regardless of total binary size.
+pub fn compile_streaming_native_object<F>(
+    shell: &Program,
+    plan: &RegionPlan,
+    all_keys: &[Key],
+    cfg: &CraneliftConfig,
+    lift_region: F,
+) -> Result<CraneliftArtifact, String>
+where
+    F: Fn(&CompilationRegion) -> Result<Vec<chimera_ir::Block>, String> + Sync,
+{
+    if shell.registers.len() > MAX_REGS {
+        return Err(format!(
+            "program declares {} registers, exceeding Cranelift VM limit {}",
+            shell.registers.len(),
+            MAX_REGS
+        ));
+    }
+    let mut reg_map: HashMap<String, usize> = HashMap::new();
+    for (i, r) in shell.registers.iter().enumerate() {
+        reg_map.insert(r.name.clone(), i);
+    }
+
+    let target = cfg.resolved_target();
+    let triple_str = target.cranelift_triple();
+    let triple: Triple = triple_str
+        .parse()
+        .map_err(|e| format!("invalid target triple {triple_str}: {e}"))?;
+
+    let mut flag_builder = settings::builder();
+    flag_builder
+        .set("opt_level", cfg.opt_level)
+        .map_err(|e| format!("opt_level: {e}"))?;
+    flag_builder
+        .set("is_pic", "true")
+        .map_err(|e| format!("is_pic: {e}"))?;
+    let mut isa_builder = cranelift_codegen::isa::lookup(triple)
+        .map_err(|e| format!("{} ISA unavailable in Cranelift: {e}", target.arch_label()))?;
+    if target.is_riscv64() {
+        isa_builder
+            .set("has_v", "false")
+            .map_err(|e| format!("has_v: {e}"))?;
+    }
+    let isa = isa_builder
+        .finish(settings::Flags::new(flag_builder))
+        .map_err(|e| format!("finish {} ISA: {e}", target.arch_label()))?;
+
+    let obj_builder = ObjectBuilder::new(
+        Arc::clone(&isa),
+        "chimera_guest",
+        cranelift_module::default_libcall_names(),
+    )
+    .map_err(|e| format!("ObjectBuilder: {e}"))?;
+    let mut module = ObjectModule::new(obj_builder);
+    let rt = declare_rt_funcs(&mut module)?;
+
+    let key_dispatch_ids = build_key_dispatch_ids(all_keys);
+    let region_count = plan.regions.len().max(1);
+    let t_compile = Instant::now();
+
+    let spill_root = cfg.cache_dir.clone().unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("canopus_stream_objs_{}", std::process::id()))
+    });
+    ensure_private_dir(&spill_root)?;
+    let rdir = spill_root.join("velocity_regions");
+    ensure_private_dir(&rdir)?;
+    let staging_dir = make_private_staging_dir(&spill_root)?;
+    let expected_em = expected_elf_machine(cfg.target);
+
+    let mut main_sig = module.make_signature();
+    main_sig.params.push(AbiParam::new(types::I64));
+    main_sig.params.push(AbiParam::new(types::I64));
+    main_sig.returns.push(AbiParam::new(types::I64));
+    let main_id = module
+        .declare_function("chimera_guest_enter", Linkage::Export, &main_sig)
+        .map_err(|e| format!("declare chimera_guest_enter: {e}"))?;
+    let rax_idx = reg_map
+        .get("rax")
+        .or_else(|| reg_map.get("x0"))
+        .or_else(|| reg_map.get("a0"))
+        .copied()
+        .unwrap_or(0);
+
+    let mut region_sig = module.make_signature();
+    region_sig.params.push(AbiParam::new(types::I64));
+    region_sig.params.push(AbiParam::new(types::I64));
+    region_sig.params.push(AbiParam::new(types::I64));
+    region_sig.returns.push(AbiParam::new(types::I64));
+
+    let semantic_abi_hash = velocity_semantic_abi_hash(shell);
+    let effective_jobs = cfg.jobs.clamp(1, 16);
+    let proof_cache_root = cfg.proof_reuse_cache.clone();
+    let proof_timeout_ms = cfg.proof_reuse_timeout_ms;
+    let proof_verifier = cfg.proof_reuse_verifier.clone();
+
+    struct RegionOutcome {
+        idx: usize,
+        symbol_name: String,
+        content_hash: u64,
+        region_key: String,
+        obj_sha256: String,
+        obj_path: PathBuf,
+        obj_bytes: u64,
+        cache_hit: bool,
+        corrupt_recovered: bool,
+        proof_eligible: bool,
+        proof_exact_hit: bool,
+        proof_semantic_hit: bool,
+        proof_sat_fallbacks: usize,
+        proof_unknown_fallbacks: usize,
+        proof_ineligible: bool,
+        proof_overhead_ms: u64,
+        proof_reused_bytes: u64,
+    }
+
+    let process_one_region = |idx: usize,
+                              worker_id: usize,
+                              fb_ctx: &mut FunctionBuilderContext|
+     -> Result<RegionOutcome, String> {
+        let region = &plan.regions[idx];
+        // Lazily decode & lift ONLY this region's blocks from original binary bytes.
+        let lifted_blocks = lift_region(region)?;
+        let content_hash = hash_region_blocks(&lifted_blocks);
+        let key = velocity_region_cache_key_semantic(
+            &cfg.guest_isa,
+            triple_str,
+            cfg.opt_level,
+            semantic_abi_hash,
+            region.id,
+            content_hash,
+        );
+        let obj_path = rdir.join(format!("{key}.o"));
+        let mut corrupt_recovered = false;
+        if obj_path.exists() {
+            if let Some((staged, valid_len, digest)) =
+                read_verified_cached_elf_obj(&rdir, &key, expected_em, &staging_dir)
+            {
+                return Ok(RegionOutcome {
+                    idx,
+                    symbol_name: format!("chimera_region_{}", region.id),
+                    content_hash,
+                    region_key: key,
+                    obj_sha256: digest,
+                    obj_path: staged,
+                    obj_bytes: valid_len,
+                    cache_hit: true,
+                    corrupt_recovered: false,
+                    proof_eligible: false,
+                    proof_exact_hit: false,
+                    proof_semantic_hit: false,
+                    proof_sat_fallbacks: 0,
+                    proof_unknown_fallbacks: 0,
+                    proof_ineligible: false,
+                    proof_overhead_ms: 0,
+                    proof_reused_bytes: 0,
+                });
+            }
+            corrupt_recovered = true;
+        }
+
+        // Opt-in proof-gated cross-ELF semantic reuse for pure relocation-free leaf regions.
+        let mut proof_eligible = false;
+        let mut proof_ineligible = false;
+        let mut proof_sat_fallbacks = 0usize;
+        let mut proof_unknown_fallbacks = 0usize;
+        let mut proof_overhead_ms = 0u64;
+        let mut proof_publish_info: Option<(PathBuf, String, String)> = None;
+        let mut sym = format!("chimera_region_{}", region.id);
+        let mut is_pure_leaf_direct = false;
+
+        if let Some(ref pdir) = proof_cache_root {
+            if lifted_blocks.len() == 1 {
+                if let Some((abi, canon_json)) = lifted_blocks[0].pure_leaf_canonical_json() {
+                    proof_eligible = true;
+                    let bucket_desc = format!(
+                        "{}|{}|{}|{}|{}|in:{:?}|out:{:?}|fout:{:?}",
+                        cfg.guest_isa.cache_tag(),
+                        triple_str,
+                        cfg.opt_level,
+                        VELOCITY_IR_SCHEMA_VERSION,
+                        VELOCITY_RUNTIME_ABI_VERSION,
+                        abi.live_in_regs,
+                        abi.live_out_regs,
+                        abi.defined_out_flags
+                    );
+                    let bucket_hash = crate::sha256::sha256_hex(bucket_desc.as_bytes());
+                    let entry_desc = format!("{bucket_hash}|{canon_json}");
+                    let entry_hash = crate::sha256::sha256_hex(entry_desc.as_bytes());
+                    let bucket_dir = pdir.join(&bucket_hash[..24]);
+                    let _ = fs::create_dir_all(&bucket_dir);
+
+                    // 1. Exact canonical-IR hit (separated from non-identical semantic hits)
+                    if let Some((staged, valid_len, digest)) = read_verified_cached_elf_obj(
+                        &bucket_dir,
+                        &entry_hash,
+                        expected_em,
+                        &staging_dir,
+                    ) {
+                        return Ok(RegionOutcome {
+                            idx,
+                            symbol_name: format!("chimera_proof_leaf_{}", &entry_hash[..16]),
+                            content_hash,
+                            region_key: key,
+                            obj_sha256: digest,
+                            obj_path: staged,
+                            obj_bytes: valid_len,
+                            cache_hit: true,
+                            corrupt_recovered: false,
+                            proof_eligible: true,
+                            proof_exact_hit: true,
+                            proof_semantic_hit: false,
+                            proof_sat_fallbacks: 0,
+                            proof_unknown_fallbacks: 0,
+                            proof_ineligible: false,
+                            proof_overhead_ms: 0,
+                            proof_reused_bytes: valid_len,
+                        });
+                    }
+
+                    // 2. Non-identical semantic Z3 equivalence check against bucket candidates
+                    if let Some(ref verifier_path) = proof_verifier {
+                        let cur_ir_tmp = staging_dir.join(format!(
+                            "proof_cur_{}_{}_{}.ir.json",
+                            std::process::id(),
+                            worker_id,
+                            idx
+                        ));
+                        if fs::write(&cur_ir_tmp, canon_json.as_bytes()).is_ok() {
+                            let mut cands: Vec<String> = Vec::new();
+                            if let Ok(rd) = fs::read_dir(&bucket_dir) {
+                                for ent in rd.flatten() {
+                                    let fname = ent.file_name().to_string_lossy().to_string();
+                                    if let Some(stem) = fname.strip_suffix(".ir.json") {
+                                        if stem != entry_hash {
+                                            cands.push(stem.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            cands.sort();
+                            cands.truncate(8);
+                            for cand_hash in cands {
+                                let cand_ir = bucket_dir.join(format!("{cand_hash}.ir.json"));
+                                let t_z3 = std::time::Instant::now();
+                                let out = std::process::Command::new("python3")
+                                    .arg(verifier_path)
+                                    .arg(&cand_ir)
+                                    .arg(&cur_ir_tmp)
+                                    .arg("--timeout-ms")
+                                    .arg(proof_timeout_ms.to_string())
+                                    .output();
+                                proof_overhead_ms += t_z3.elapsed().as_millis() as u64;
+                                match out {
+                                    Ok(o) if o.status.success() => {
+                                        let verdict =
+                                            String::from_utf8_lossy(&o.stdout).trim().to_string();
+                                        if verdict == "unsat" {
+                                            if let Some((staged, valid_len, digest)) =
+                                                read_verified_cached_elf_obj(
+                                                    &bucket_dir,
+                                                    &cand_hash,
+                                                    expected_em,
+                                                    &staging_dir,
+                                                )
+                                            {
+                                                let _ = fs::remove_file(&cur_ir_tmp);
+                                                return Ok(RegionOutcome {
+                                                    idx,
+                                                    symbol_name: format!(
+                                                        "chimera_proof_leaf_{}",
+                                                        &cand_hash[..16]
+                                                    ),
+                                                    content_hash,
+                                                    region_key: key,
+                                                    obj_sha256: digest,
+                                                    obj_path: staged,
+                                                    obj_bytes: valid_len,
+                                                    cache_hit: true,
+                                                    corrupt_recovered: false,
+                                                    proof_eligible: true,
+                                                    proof_exact_hit: false,
+                                                    proof_semantic_hit: true,
+                                                    proof_sat_fallbacks,
+                                                    proof_unknown_fallbacks,
+                                                    proof_ineligible: false,
+                                                    proof_overhead_ms,
+                                                    proof_reused_bytes: valid_len,
+                                                });
+                                            }
+                                        } else if verdict == "sat" {
+                                            proof_sat_fallbacks += 1;
+                                        } else {
+                                            proof_unknown_fallbacks += 1;
+                                        }
+                                    }
+                                    _ => {
+                                        proof_unknown_fallbacks += 1;
+                                    }
+                                }
+                            }
+                            let _ = fs::remove_file(&cur_ir_tmp);
+                        }
+                    }
+
+                    // Miss: compile as PC-independent pure leaf `.o` and publish into proof bucket
+                    sym = format!("chimera_proof_leaf_{}", &entry_hash[..16]);
+                    is_pure_leaf_direct = true;
+                    proof_publish_info = Some((bucket_dir, entry_hash, canon_json));
+                } else {
+                    proof_ineligible = true;
+                }
+            } else {
+                proof_ineligible = true;
+            }
+        }
+        let robj_builder = ObjectBuilder::new(
+            Arc::clone(&isa),
+            sym.clone(),
+            cranelift_module::default_libcall_names(),
+        )
+        .map_err(|e| format!("ObjectBuilder {sym}: {e}"))?;
+        let mut rmod = ObjectModule::new(robj_builder);
+        let r_rt = declare_rt_funcs(&mut rmod)?;
+        let rfid = rmod
+            .declare_function(&sym, Linkage::Export, &region_sig)
+            .map_err(|e| format!("declare export {sym}: {e}"))?;
+        let mut r_msg_idx = 0usize;
+        let mut r_alloc_msg =
+            |m: &mut ObjectModule, text: &str| -> Result<cranelift_module::DataId, String> {
+                let msym = format!(".Lchimera_r{}_msg_{}", region.id, r_msg_idx);
+                r_msg_idx += 1;
+                let did = m
+                    .declare_data(&msym, Linkage::Local, false, false)
+                    .map_err(|e| format!("declare msg: {e}"))?;
+                let mut dd = DataDescription::new();
+                let mut bytes = text.as_bytes().to_vec();
+                bytes.push(0);
+                dd.define(bytes.into_boxed_slice());
+                m.define_data(did, &dd)
+                    .map_err(|e| format!("define msg: {e}"))?;
+                Ok(did)
+            };
+        let mut rctx = rmod.make_context();
+        rctx.func.signature = region_sig.clone();
+        let mut local_block_map: BTreeMap<Key, ClBlock> = BTreeMap::new();
+        let mut local_pc_list: Vec<(u64, ClBlock)> = Vec::new();
+        {
+            let mut b = FunctionBuilder::new(&mut rctx.func, fb_ctx);
+            let entry_cl = b.create_block();
+            b.append_block_params_for_function_params(entry_cl);
+
+            let mut region_refs: Vec<&chimera_ir::Block> = Vec::with_capacity(lifted_blocks.len());
+            for ir_blk in &lifted_blocks {
+                let clb = b.create_block();
+                if local_block_map.insert(ir_blk.key.clone(), clb).is_some() {
+                    return Err(format!("duplicate IR block key {:?}", ir_blk.key));
+                }
+                if let Some(&did) = key_dispatch_ids.get(&ir_blk.key) {
+                    local_pc_list.push((did, clb));
+                }
+                region_refs.push(ir_blk);
+            }
+            local_pc_list.sort_by_key(|(pc, _)| *pc);
+            local_pc_list.dedup_by_key(|(pc, _)| *pc);
+
+            let rt_refs = import_rt_refs(&mut rmod, &r_rt, b.func);
+            let scratch_slot =
+                b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 32, 4));
+
+            b.switch_to_block(entry_cl);
+            let vm_ptr = b.block_params(entry_cl)[0];
+            let entry_pc = b.block_params(entry_cl)[1];
+            let out_next_pc_ptr = b.block_params(entry_cl)[2];
+
+            if is_pure_leaf_direct && lifted_blocks.len() == 1 {
+                let target_clb = local_block_map[&lifted_blocks[0].key];
+                b.ins().jump(target_clb, &[]);
+            } else {
+                emit_pc_bsearch(
+                    &mut b,
+                    entry_pc,
+                    &local_pc_list,
+                    entry_pc,
+                    rt_refs.fault,
+                    Some(out_next_pc_ptr),
+                );
+            }
+
+            lower_blocks_into_func(
+                &mut b,
+                &mut rmod,
+                &mut r_alloc_msg,
+                &region_refs,
+                &local_block_map,
+                &key_dispatch_ids,
+                &reg_map,
+                vm_ptr,
+                scratch_slot,
+                &rt_refs,
+                LoweringMode::Modular { out_next_pc_ptr },
+            )?;
+
+            b.seal_all_blocks();
+            b.finalize();
+        }
+        rmod.define_function(rfid, &mut rctx)
+            .map_err(|e| format!("Cranelift define_function region_{}: {e}", region.id))?;
+        rmod.clear_context(&mut rctx);
+        let rbytes = rmod
+            .finish()
+            .emit()
+            .map_err(|e| format!("Cranelift emit region_{}: {e}", region.id))?;
+        let obj_bytes = rbytes.len() as u64;
+        let (staged, digest) = if let Some((bdir, ehash, cjson)) = proof_publish_info {
+            let (st, dig) =
+                publish_cached_elf_obj(&bdir, &ehash, &rbytes, &staging_dir, worker_id, idx)?;
+            let ir_tmp = bdir.join(format!(
+                ".tmp_{}_{}_{}.ir.json",
+                std::process::id(),
+                worker_id,
+                idx
+            ));
+            let ir_fin = bdir.join(format!("{ehash}.ir.json"));
+            if fs::write(&ir_tmp, cjson.as_bytes()).is_ok() {
+                let _ = fs::rename(&ir_tmp, &ir_fin);
+            }
+            (st, dig)
+        } else {
+            publish_cached_elf_obj(&rdir, &key, &rbytes, &staging_dir, worker_id, idx)?
+        };
+        Ok(RegionOutcome {
+            idx,
+            symbol_name: sym,
+            content_hash,
+            region_key: key,
+            obj_sha256: digest,
+            obj_path: staged,
+            obj_bytes,
+            cache_hit: false,
+            corrupt_recovered,
+            proof_eligible,
+            proof_exact_hit: false,
+            proof_semantic_hit: false,
+            proof_sat_fallbacks,
+            proof_unknown_fallbacks,
+            proof_ineligible,
+            proof_overhead_ms,
+            proof_reused_bytes: 0,
+        })
+    };
+
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let mut outcomes: Vec<RegionOutcome> = Vec::with_capacity(plan.regions.len());
+
+    if effective_jobs <= 1 || plan.regions.len() <= 1 {
+        for idx in 0..plan.regions.len() {
+            outcomes.push(process_one_region(idx, 0, &mut fb_ctx)?);
+        }
+    } else {
+        let worker_count = effective_jobs.min(plan.regions.len());
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let abort_flag = std::sync::atomic::AtomicBool::new(false);
+        let worker_results: Vec<Result<Vec<RegionOutcome>, String>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for wid in 0..worker_count {
+                let next_idx_ref = &next_idx;
+                let abort_ref = &abort_flag;
+                let process_ref = &process_one_region;
+                let total_regions = plan.regions.len();
+                handles.push(s.spawn(move || {
+                    let mut local_fb = FunctionBuilderContext::new();
+                    let mut local_out = Vec::new();
+                    loop {
+                        if abort_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next_idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= total_regions {
+                            break;
+                        }
+                        match process_ref(idx, wid, &mut local_fb) {
+                            Ok(o) => local_out.push(o),
+                            Err(e) => {
+                                abort_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    Ok(local_out)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("parallel region worker panicked".to_string()))
+                })
+                .collect()
+        });
+        for res in worker_results {
+            outcomes.extend(res?);
+        }
+        // Deterministic region index ordering regardless of worker completion order.
+        outcomes.sort_by_key(|o| o.idx);
+    }
+
+    let mut pc_to_region_fn: Vec<(u64, FuncId)> = Vec::with_capacity(all_keys.len());
+    let mut declared_syms: HashMap<String, FuncId> = HashMap::new();
+    let mut region_hashes: Vec<u64> = Vec::with_capacity(outcomes.len());
+    let mut validated_region_digests: Vec<(String, String)> = Vec::with_capacity(outcomes.len());
+    let mut extra_object_paths: Vec<PathBuf> = Vec::with_capacity(outcomes.len());
+    let mut seen_obj_syms: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut cache_hits = 0usize;
+    let mut cache_misses = 0usize;
+    let mut corrupt_cache_recoveries = 0usize;
+    let mut spilled_object_bytes = 0u64;
+    let mut proof_eligible_regions = 0usize;
+    let mut proof_exact_byte_hits = 0usize;
+    let mut proof_semantic_hits = 0usize;
+    let mut proof_sat_fallbacks = 0usize;
+    let mut proof_unknown_or_timeout_fallbacks = 0usize;
+    let mut proof_ineligible_fallbacks = 0usize;
+    let mut proof_overhead_ms = 0u64;
+    let mut proof_reused_obj_bytes = 0u64;
+    let mut proof_codegen_avoided_regions = 0usize;
+
+    for o in outcomes {
+        let fid = if let Some(&existing) = declared_syms.get(&o.symbol_name) {
+            existing
+        } else {
+            let f = module
+                .declare_function(&o.symbol_name, Linkage::Import, &region_sig)
+                .map_err(|e| format!("declare {}: {e}", o.symbol_name))?;
+            declared_syms.insert(o.symbol_name.clone(), f);
+            f
+        };
+        let region = &plan.regions[o.idx];
+        for &bidx in &region.block_indices {
+            if let Some(k) = all_keys.get(bidx) {
+                if let Some(&did) = key_dispatch_ids.get(k) {
+                    pc_to_region_fn.push((did, fid));
+                }
+            }
+        }
+        region_hashes.push(o.content_hash);
+        validated_region_digests.push((o.region_key, o.obj_sha256));
+        if seen_obj_syms.insert(o.symbol_name.clone()) {
+            extra_object_paths.push(o.obj_path);
+        }
+        spilled_object_bytes += o.obj_bytes;
+        if o.cache_hit {
+            cache_hits += 1;
+        } else {
+            cache_misses += 1;
+        }
+        if o.corrupt_recovered {
+            corrupt_cache_recoveries += 1;
+        }
+        if o.proof_eligible {
+            proof_eligible_regions += 1;
+        }
+        if o.proof_exact_hit {
+            proof_exact_byte_hits += 1;
+            proof_codegen_avoided_regions += 1;
+        }
+        if o.proof_semantic_hit {
+            proof_semantic_hits += 1;
+            proof_codegen_avoided_regions += 1;
+        }
+        proof_sat_fallbacks += o.proof_sat_fallbacks;
+        proof_unknown_or_timeout_fallbacks += o.proof_unknown_fallbacks;
+        if o.proof_ineligible {
+            proof_ineligible_fallbacks += 1;
+        }
+        proof_overhead_ms += o.proof_overhead_ms;
+        proof_reused_obj_bytes += o.proof_reused_bytes;
+    }
+    pc_to_region_fn.sort_by_key(|(pc, _)| *pc);
+    pc_to_region_fn.dedup_by_key(|(pc, _)| *pc);
+
+    // Emit flat sorted `.data.rel.ro` PC->Region dispatch table.
+    let table_len = pc_to_region_fn.len();
+    let table_id = module
+        .declare_data(".Lchimera_pc_table", Linkage::Local, false, false)
+        .map_err(|e| format!("declare .Lchimera_pc_table: {e}"))?;
+    let mut dd = DataDescription::new();
+    dd.set_align(8);
+    let mut table_bytes = vec![0u8; table_len * 16];
+    for (i, &(pc, _)) in pc_to_region_fn.iter().enumerate() {
+        table_bytes[i * 16..i * 16 + 8].copy_from_slice(&pc.to_le_bytes());
+    }
+    dd.define(table_bytes.into_boxed_slice());
+    for (i, &(_, fid)) in pc_to_region_fn.iter().enumerate() {
+        let fref = module.declare_func_in_data(fid, &mut dd);
+        dd.write_function_addr((i * 16 + 8) as u32, fref);
+    }
+    module
+        .define_data(table_id, &dd)
+        .map_err(|e| format!("define .Lchimera_pc_table: {e}"))?;
+
+    // Emit O(1)-size `chimera_guest_enter` trampoline.
+    let mut ctx = module.make_context();
+    ctx.func.signature = main_sig;
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+        let entry_cl = b.create_block();
+        b.append_block_params_for_function_params(entry_cl);
+
+        let fn_fault = module.declare_func_in_func(rt.fault, b.func);
+        let fn_dispatch_stub = module.declare_func_in_func(rt.dispatch_stub, b.func);
+        let table_gv = module.declare_data_in_func(table_id, b.func);
+        let region_sig_ref = b.import_signature(region_sig);
+        let next_pc_slot =
+            b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+
+        let loop_blk = b.create_block();
+        b.append_block_param(loop_blk, types::I64);
+        b.append_block_param(loop_blk, types::I64);
+
+        b.switch_to_block(entry_cl);
+        let vm_ptr = b.block_params(entry_cl)[0];
+        let start_pc = b.block_params(entry_cl)[1];
+        let next_pc_ptr = b.ins().stack_addr(types::I64, next_pc_slot, 0);
+        let table_base = b.ins().global_value(types::I64, table_gv);
+        b.ins().jump(
+            loop_blk,
+            &[BlockArg::Value(start_pc), BlockArg::Value(start_pc)],
+        );
+
+        b.switch_to_block(loop_blk);
+        let cur_pc = b.block_params(loop_blk)[0];
+        let last_pc = b.block_params(loop_blk)[1];
+
+        let is_cb_ret = b.ins().icmp_imm(IntCC::Equal, cur_pc, 0x7FFF_FF00i64);
+        let cb_ret_blk = b.create_block();
+        let after_cb_blk = b.create_block();
+        b.ins().brif(is_cb_ret, cb_ret_blk, &[], after_cb_blk, &[]);
+
+        b.switch_to_block(cb_ret_blk);
+        let rax_off = VM_REGS_OFF + (rax_idx as i32) * 16;
+        let ret_val = b
+            .ins()
+            .load(types::I64, MemFlags::trusted(), vm_ptr, rax_off);
+        b.ins().return_(&[ret_val]);
+
+        b.switch_to_block(after_cb_blk);
+        let ge_w = b
+            .ins()
+            .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, cur_pc, 0x7000_0000i64);
+        let lt_w = b
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThan, cur_pc, 0x7010_0000i64);
+        let in_win_stub = b.ins().band(ge_w, lt_w);
+        let ge_l = b
+            .ins()
+            .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, cur_pc, 0x7100_0000i64);
+        let lt_l = b
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThan, cur_pc, 0x7110_0000i64);
+        let in_lin_stub = b.ins().band(ge_l, lt_l);
+        let is_stub = b.ins().bor(in_win_stub, in_lin_stub);
+        let stub_blk = b.create_block();
+        let bsearch_init_blk = b.create_block();
+        b.ins().brif(is_stub, stub_blk, &[], bsearch_init_blk, &[]);
+
+        b.switch_to_block(stub_blk);
+        let sc = b.ins().call(fn_dispatch_stub, &[vm_ptr, cur_pc, last_pc]);
+        let stub_next = b.inst_results(sc)[0];
+        b.ins().jump(
+            loop_blk,
+            &[BlockArg::Value(stub_next), BlockArg::Value(last_pc)],
+        );
+
+        let bsearch_blk = b.create_block();
+        b.append_block_param(bsearch_blk, types::I64);
+        b.append_block_param(bsearch_blk, types::I64);
+        let miss_blk = b.create_block();
+        let hit_blk = b.create_block();
+        b.append_block_param(hit_blk, types::I64);
+
+        b.switch_to_block(bsearch_init_blk);
+        let zero = b.ins().iconst(types::I64, 0);
+        let hi_init = b.ins().iconst(types::I64, table_len as i64);
+        b.ins().jump(
+            bsearch_blk,
+            &[BlockArg::Value(zero), BlockArg::Value(hi_init)],
+        );
+
+        b.switch_to_block(bsearch_blk);
+        let lo = b.block_params(bsearch_blk)[0];
+        let hi = b.block_params(bsearch_blk)[1];
+        let cond = b.ins().icmp(IntCC::UnsignedLessThan, lo, hi);
+        let body_blk = b.create_block();
+        b.ins().brif(cond, body_blk, &[], miss_blk, &[]);
+
+        b.switch_to_block(body_blk);
+        let diff = b.ins().isub(hi, lo);
+        let half = b.ins().ushr_imm(diff, 1);
+        let mid = b.ins().iadd(lo, half);
+        let off = b.ins().ishl_imm(mid, 4);
+        let entry_ptr = b.ins().iadd(table_base, off);
+        let mid_pc = b.ins().load(types::I64, MemFlags::trusted(), entry_ptr, 0);
+        let eq = b.ins().icmp(IntCC::Equal, cur_pc, mid_pc);
+        let neq_blk = b.create_block();
+        b.ins()
+            .brif(eq, hit_blk, &[BlockArg::Value(entry_ptr)], neq_blk, &[]);
+
+        b.switch_to_block(neq_blk);
+        let lt = b.ins().icmp(IntCC::UnsignedLessThan, cur_pc, mid_pc);
+        let mid_p1 = b.ins().iadd_imm(mid, 1);
+        let new_lo = b.ins().select(lt, lo, mid_p1);
+        let new_hi = b.ins().select(lt, mid, hi);
+        b.ins().jump(
+            bsearch_blk,
+            &[BlockArg::Value(new_lo), BlockArg::Value(new_hi)],
+        );
+
+        b.switch_to_block(miss_blk);
+        let fcode = b.ins().iconst(types::I64, 125);
+        let fmsg = b.ins().iconst(types::I64, 0);
+        b.ins().call(fn_fault, &[fcode, last_pc, fmsg]);
+        let r125 = b.ins().iconst(types::I64, 125);
+        b.ins().return_(&[r125]);
+
+        b.switch_to_block(hit_blk);
+        let hit_ptr = b.block_params(hit_blk)[0];
+        let fn_ptr = b.ins().load(types::I64, MemFlags::trusted(), hit_ptr, 8);
+        let call_res =
+            b.ins()
+                .call_indirect(region_sig_ref, fn_ptr, &[vm_ptr, cur_pc, next_pc_ptr]);
+        let status = b.inst_results(call_res)[0];
+        let is_cont = b.ins().icmp_imm(IntCC::Equal, status, 0);
+        let cont_blk = b.create_block();
+        let done_blk = b.create_block();
+        b.ins().brif(is_cont, cont_blk, &[], done_blk, &[]);
+
+        b.switch_to_block(cont_blk);
+        let next_pc = b
+            .ins()
+            .load(types::I64, MemFlags::trusted(), next_pc_ptr, 0);
+        b.ins().jump(
+            loop_blk,
+            &[BlockArg::Value(next_pc), BlockArg::Value(cur_pc)],
+        );
+
+        b.switch_to_block(done_blk);
+        let is_exit = b.ins().icmp_imm(IntCC::Equal, status, 1);
+        let exit_blk = b.create_block();
+        let fault_ret_blk = b.create_block();
+        b.ins().brif(is_exit, exit_blk, &[], fault_ret_blk, &[]);
+
+        b.switch_to_block(exit_blk);
+        let exit_val = b
+            .ins()
+            .load(types::I64, MemFlags::trusted(), next_pc_ptr, 0);
+        b.ins().return_(&[exit_val]);
+
+        b.switch_to_block(fault_ret_blk);
+        let fault_val = b
+            .ins()
+            .load(types::I64, MemFlags::trusted(), next_pc_ptr, 0);
+        b.ins().return_(&[fault_val]);
+
+        b.seal_all_blocks();
+        b.finalize();
+    }
+    module
+        .define_function(main_id, &mut ctx)
+        .map_err(|e| format!("Cranelift define_function chimera_guest_enter: {e}"))?;
+    module.clear_context(&mut ctx);
+
+    let product = module.finish();
+    let object_bytes = product
+        .emit()
+        .map_err(|e| format!("Cranelift object emit failed: {e}"))?;
+
+    let compile_ms = t_compile.elapsed().as_millis() as u64;
+    let telemetry = VelocityTelemetry {
+        partition_ms: 0,
+        compile_ms,
+        total_blocks: all_keys.len(),
+        region_count,
+        cache_hits,
+        cache_misses,
+        spilled_object_bytes,
+        peak_rss_kib: read_peak_rss_kib(),
+        cgroup_memory_bytes: read_cgroup_memory_bytes(),
+        corrupt_cache_recoveries,
+        jobs: effective_jobs,
+        proof_eligible_regions,
+        proof_exact_byte_hits,
+        proof_semantic_hits,
+        proof_sat_fallbacks,
+        proof_unknown_or_timeout_fallbacks,
+        proof_ineligible_fallbacks,
+        proof_overhead_ms,
+        proof_reused_obj_bytes,
+        proof_codegen_avoided_regions,
+    };
+    let runtime_c = emit_runtime_c(shell, &reg_map);
+    Ok(CraneliftArtifact {
+        object_bytes,
+        runtime_c,
+        target_triple: triple_str.to_string(),
+        block_count: all_keys.len(),
+        region_count,
+        region_hashes,
+        extra_object_paths,
+        telemetry,
+        validated_region_digests,
+        staging_dir: Some(staging_dir),
+    })
+}
+
+/// Backwards-compatible entry point compiling for the configured (AArch64 by default) target.
+pub fn compile_aarch64_object(
+    program: &Program,
+    cfg: &CraneliftConfig,
+) -> Result<CraneliftArtifact, String> {
+    compile_native_object(program, cfg)
 }
 
 struct RtFuncRefs {
@@ -811,6 +2414,7 @@ struct RtFuncRefs {
     vint_bin: cranelift_codegen::ir::FuncRef,
     vint_shift: cranelift_codegen::ir::FuncRef,
     vfp_bin: cranelift_codegen::ir::FuncRef,
+    vfp_sqrt: cranelift_codegen::ir::FuncRef,
     vfma: cranelift_codegen::ir::FuncRef,
     vshuffle: cranelift_codegen::ir::FuncRef,
     vf64_cmp: cranelift_codegen::ir::FuncRef,
@@ -820,6 +2424,7 @@ struct RtFuncRefs {
     x87: cranelift_codegen::ir::FuncRef,
     syscall: cranelift_codegen::ir::FuncRef,
     dispatch_stub: cranelift_codegen::ir::FuncRef,
+    checkpoint_bb: cranelift_codegen::ir::FuncRef,
 }
 
 fn import_rt_refs(
@@ -847,6 +2452,7 @@ fn import_rt_refs(
         vint_bin: module.declare_func_in_func(rt.vint_bin, func),
         vint_shift: module.declare_func_in_func(rt.vint_shift, func),
         vfp_bin: module.declare_func_in_func(rt.vfp_bin, func),
+        vfp_sqrt: module.declare_func_in_func(rt.vfp_sqrt, func),
         vfma: module.declare_func_in_func(rt.vfma, func),
         vshuffle: module.declare_func_in_func(rt.vshuffle, func),
         vf64_cmp: module.declare_func_in_func(rt.vf64_cmp, func),
@@ -856,6 +2462,7 @@ fn import_rt_refs(
         x87: module.declare_func_in_func(rt.x87, func),
         syscall: module.declare_func_in_func(rt.syscall, func),
         dispatch_stub: module.declare_func_in_func(rt.dispatch_stub, func),
+        checkpoint_bb: module.declare_func_in_func(rt.checkpoint_bb, func),
     }
 }
 
@@ -872,7 +2479,7 @@ fn lower_blocks_into_func<F>(
     alloc_msg: &mut F,
     blocks: &[&chimera_ir::Block],
     block_map: &BTreeMap<Key, ClBlock>,
-    all_known_keys: &HashSet<Key>,
+    key_dispatch_ids: &HashMap<Key, u64>,
     reg_map: &HashMap<String, usize>,
     vm_ptr: ClValue,
     scratch_slot: StackSlot,
@@ -901,6 +2508,7 @@ where
     let fn_vint_bin = rt_refs.vint_bin;
     let fn_vint_shift = rt_refs.vint_shift;
     let fn_vfp_bin = rt_refs.vfp_bin;
+    let fn_vfp_sqrt = rt_refs.vfp_sqrt;
     let fn_vfma = rt_refs.vfma;
     let fn_vshuffle = rt_refs.vshuffle;
     let fn_vf64_cmp = rt_refs.vf64_cmp;
@@ -966,11 +2574,11 @@ where
             if let Some(&dst) = block_map.get(target) {
                 b.ins().jump(dst, &[]);
                 Ok(())
-            } else if all_known_keys.contains(target) {
+            } else if let Some(&did) = key_dispatch_ids.get(target) {
                 match mode {
                     LoweringMode::Monolithic { .. } => Err(format!("missing {label} {target:?}")),
                     LoweringMode::Modular { out_next_pc_ptr } => {
-                        let nxt = b.ins().iconst(types::I64, target.pc as i64);
+                        let nxt = b.ins().iconst(types::I64, did as i64);
                         b.ins().store(MemFlags::trusted(), nxt, out_next_pc_ptr, 0);
                         let c0 = b.ins().iconst(types::I64, 0);
                         b.ins().return_(&[c0]);
@@ -988,12 +2596,12 @@ where
      -> Result<(ClBlock, Option<(ClBlock, u64)>), String> {
         if let Some(&dst) = block_map.get(target) {
             Ok((dst, None))
-        } else if all_known_keys.contains(target) {
+        } else if let Some(&did) = key_dispatch_ids.get(target) {
             match mode {
                 LoweringMode::Monolithic { .. } => Err(format!("missing {label} {target:?}")),
                 LoweringMode::Modular { .. } => {
                     let stub = b.create_block();
-                    Ok((stub, Some((stub, target.pc))))
+                    Ok((stub, Some((stub, did))))
                 }
             }
         } else {
@@ -1017,10 +2625,15 @@ where
         LoweringMode::Modular { out_next_pc_ptr } => Some(out_next_pc_ptr),
     };
 
+    let emit_bb_ckpt = std::env::var("CHIMERA_EMIT_BLOCK_CHECKPOINTS").as_deref() == Ok("1");
     for &ir_blk in blocks {
         let clb = block_map[&ir_blk.key];
         b.switch_to_block(clb);
         let pc = ir_blk.key.pc;
+        if emit_bb_ckpt {
+            let pc_val = b.ins().iconst(types::I64, pc as i64);
+            b.ins().call(rt_refs.checkpoint_bb, &[vm_ptr, pc_val]);
+        }
         let mut temps: HashMap<u16, ClValue> = HashMap::new();
         let mut vtemps: HashMap<u16, StackSlot> = HashMap::new();
 
@@ -1226,11 +2839,11 @@ where
                         }
                         "ashr" => {
                             let sh = b.ins().band_imm(r, i64::from(w - 1));
-                            if w == 32 {
-                                let l32 = b.ins().ireduce(types::I32, l);
-                                let sh32 = b.ins().ireduce(types::I32, sh);
-                                let s32 = b.ins().sshr(l32, sh32);
-                                b.ins().uextend(types::I64, s32)
+                            if w < 64 {
+                                let sign_sh = i64::from(64 - w);
+                                let sext = b.ins().ishl_imm(l, sign_sh);
+                                let sext = b.ins().sshr_imm(sext, sign_sh);
+                                b.ins().sshr(sext, sh)
                             } else {
                                 b.ins().sshr(l, sh)
                             }
@@ -1492,6 +3105,17 @@ where
                     let pcv = b.ins().iconst(types::I64, pc as i64);
                     b.ins().call(fn_store, &[vm_ptr, a, sz, v, pcv]);
                 }
+                Effect::ReadFsBase { out } | Effect::ReadGsBase { out } => {
+                    let base_off = if matches!(eff, Effect::ReadFsBase { .. }) {
+                        VM_FS_BASE_OFF
+                    } else {
+                        VM_GS_BASE_OFF
+                    };
+                    let base = b
+                        .ins()
+                        .load(types::I64, MemFlags::trusted(), vm_ptr, base_off);
+                    temps.insert(out.id, base);
+                }
                 Effect::FsLoad { out, disp } | Effect::GsLoad { out, disp } => {
                     let base_off = if matches!(eff, Effect::FsLoad { .. }) {
                         VM_FS_BASE_OFF
@@ -1571,6 +3195,10 @@ where
                         "and" => 3,
                         "or" => 4,
                         "xor" => 5,
+                        "smin" => 6,
+                        "smax" => 7,
+                        "umin" => 8,
+                        "umax" => 9,
                         _ => return Err(format!("unsupported atomic_rmw {rmw_op}")),
                     };
                     let a = resolve_atom(b, &temps, addr)?;
@@ -1921,6 +3549,25 @@ where
                     let w_c = b.ins().iconst(types::I32, i64::from(*width));
                     b.ins().call(fn_vfp_bin, &[dp, lp, rp, fc, eb_c, w_c]);
                 }
+                Effect::VFpSqrt {
+                    out,
+                    elem_bits,
+                    width,
+                    src,
+                } => {
+                    if !matches!(*elem_bits, 32 | 64) {
+                        return Err(format!("unsupported v_fp_sqrt elem_bits {elem_bits}"));
+                    }
+                    if !matches!(*width, 128 | 256) {
+                        return Err(format!("unsupported v_fp_sqrt width {width}"));
+                    }
+                    let sp = get_vslot_addr(b, &vtemps, src.id)?;
+                    let slot = alloc_vslot(b, &mut vtemps, out.id);
+                    let dp = b.ins().stack_addr(types::I64, slot, 0);
+                    let eb_c = b.ins().iconst(types::I32, i64::from(*elem_bits));
+                    let w_c = b.ins().iconst(types::I32, i64::from(*width));
+                    b.ins().call(fn_vfp_sqrt, &[dp, sp, eb_c, w_c]);
+                }
                 Effect::VF64Bin { out, fop, lhs, rhs } => {
                     let lp = get_vslot_addr(b, &vtemps, lhs.id)?;
                     let rp = get_vslot_addr(b, &vtemps, rhs.id)?;
@@ -2059,12 +3706,18 @@ where
                         "aesdeclast" => 59,
                         "aesimc" => 60,
                         "aeskeygenassist" => 61,
+                        "broadcast_8" => 62,
+                        "broadcast_16" => 63,
+                        "pcmpistri" => 64,
+                        "pcmpestri32" => 65,
+                        "pcmpestri64" => 66,
                         _ => return Err(format!("unsupported v_shuffle {kind}")),
                     };
                     let k_v = b.ins().iconst(types::I32, kc);
                     let w_c = b.ins().iconst(types::I32, i64::from(*width));
                     let im_c = b.ins().iconst(types::I32, i64::from(*imm8));
-                    b.ins().call(fn_vshuffle, &[dp, lp, rp, k_v, w_c, im_c]);
+                    b.ins()
+                        .call(fn_vshuffle, &[vm_ptr, dp, lp, rp, k_v, w_c, im_c]);
                 }
                 Effect::VF64Cmp {
                     zf,
@@ -2372,7 +4025,14 @@ where
                 Effect::VPmovmskb { out, src } => {
                     let sp = get_vslot_addr(b, &vtemps, src.id)?;
                     let kc = b.ins().iconst(types::I32, 1);
-                    let ic = b.ins().iconst(types::I32, 0);
+                    let ic = b.ins().iconst(types::I32, 16);
+                    let call = b.ins().call(fn_vscalar, &[sp, kc, ic]);
+                    temps.insert(out.id, b.inst_results(call)[0]);
+                }
+                Effect::VPmovmskb256 { out, src } => {
+                    let sp = get_vslot_addr(b, &vtemps, src.id)?;
+                    let kc = b.ins().iconst(types::I32, 1);
+                    let ic = b.ins().iconst(types::I32, 32);
                     let call = b.ins().call(fn_vscalar, &[sp, kc, ic]);
                     temps.insert(out.id, b.inst_results(call)[0]);
                 }
@@ -2545,17 +4205,19 @@ where
             } => {
                 let sid = syscall_id(service)
                     .ok_or_else(|| format!("unsupported Cranelift syscall {service}"))?;
-                let mut call_args = Vec::with_capacity(9);
+                let mut call_args = Vec::with_capacity(11);
                 call_args.push(vm_ptr);
                 call_args.push(b.ins().iconst(types::I64, sid as i64));
-                for i in 0..6 {
+                for i in 0..7 {
                     if let Some(a) = args.get(i) {
                         call_args.push(resolve_atom(b, &temps, a)?);
                     } else {
                         call_args.push(b.ins().iconst(types::I64, 0));
                     }
                 }
+                let next_did = key_dispatch_ids.get(next).copied().unwrap_or(next.pc);
                 call_args.push(b.ins().iconst(types::I64, pc as i64));
+                call_args.push(b.ins().iconst(types::I64, next_did as i64));
                 let call = b.ins().call(fn_syscall, &call_args);
                 let rv = b.inst_results(call)[0];
                 let ridx = *reg_map
@@ -2617,8 +4279,45 @@ where
                 b.ins().call(fn_fault, &[c124, pcv, mptr]);
                 emit_ret_fault(b, 124);
             }
-            Terminator::LinkCall { .. } | Terminator::LinkRet { .. } => {
-                return Err("LinkCall/LinkRet not supported in x86-64 Cranelift backend".into());
+            Terminator::LinkCall {
+                target,
+                return_pc,
+                link_reg,
+            } => {
+                // AArch64-style link-register call: record the return PC in the guest link
+                // register (e.g. x30) with a fully defined mask, then jump to the statically
+                // resolved callee block. The return context lives in the target `Key`.
+                let idx = reg_map
+                    .get(link_reg)
+                    .ok_or_else(|| format!("undeclared link register {link_reg}"))?;
+                let off = VM_REGS_OFF + (*idx as i32) * 16;
+                let rpc = b.ins().iconst(types::I64, *return_pc as i64);
+                b.ins().store(MemFlags::trusted(), rpc, vm_ptr, off);
+                let all1 = b.ins().iconst(types::I64, -1i64);
+                b.ins().store(MemFlags::trusted(), all1, vm_ptr, off + 8);
+                jump_or_region_exit(b, target, "link call target")?;
+            }
+            Terminator::LinkRet {
+                target,
+                expected,
+                link_reg,
+            } => {
+                // Verify the guest link register still holds the statically approved return PC
+                // before following the resolved continuation (fail closed on mismatch).
+                let idx = reg_map
+                    .get(link_reg)
+                    .ok_or_else(|| format!("undeclared link register {link_reg}"))?;
+                let off = VM_REGS_OFF + (*idx as i32) * 16;
+                let lv = b.ins().load(types::I64, MemFlags::trusted(), vm_ptr, off);
+                let ok = b.ins().icmp_imm(IntCC::Equal, lv, *expected as i64);
+                let ok_blk = b.create_block();
+                let bad_blk = b.create_block();
+                b.ins().brif(ok, ok_blk, &[], bad_blk, &[]);
+                b.switch_to_block(bad_blk);
+                emit_fault(b, 125, pc);
+                emit_ret_fault(b, 125);
+                b.switch_to_block(ok_blk);
+                jump_or_region_exit(b, target, "link ret target")?;
             }
         }
     }
@@ -2788,13 +4487,24 @@ pub fn link_aarch64_binary(
 }
 
 /// Link a `CraneliftArtifact` with optional native bridge sources, libraries, or `-shared` output.
-pub fn link_aarch64_binary_with_opts(
+///
+/// The destination architecture is derived from the artifact's target triple, so one shared
+/// linker path serves AArch64 Linux, Android ARM64 PIE, and RV64GC Linux outputs.
+pub fn link_native_binary_with_opts(
     artifact: &CraneliftArtifact,
     out_path: &Path,
     compiler: &str,
-    android: bool,
     opts: &LinkOptions,
 ) -> Result<(), String> {
+    let target = if artifact.target_triple.contains("android") {
+        NativeTarget::Aarch64Android
+    } else if artifact.target_triple.contains("riscv64") {
+        NativeTarget::Riscv64Linux
+    } else if artifact.target_triple.contains("x86_64") {
+        NativeTarget::X86_64Linux
+    } else {
+        NativeTarget::Aarch64Linux
+    };
     let guest_o = out_path.with_extension("cranelift.o");
     let rt_c = out_path.with_extension("chimera_rt.c");
     fs::write(&guest_o, &artifact.object_bytes).map_err(|e| format!("write guest object: {e}"))?;
@@ -2803,7 +4513,7 @@ pub fn link_aarch64_binary_with_opts(
     let is_zig = Path::new(compiler).file_name().is_some_and(|n| n == "zig");
     let mut cmd = Command::new(compiler);
     if is_zig {
-        cmd.args(["cc", "-target", "aarch64-linux-musl", "-O2"]);
+        cmd.args(["cc", "-target", target.zig_target(), "-O2"]);
         if opts.shared_lib {
             cmd.args(["-shared", "-fPIC", "-DCHIMERA_BUILD_SHARED"]);
         } else if opts.extra_libs.is_empty() {
@@ -2811,7 +4521,7 @@ pub fn link_aarch64_binary_with_opts(
         } else {
             cmd.args(["-Wl,--build-id=none"]);
         }
-    } else if android {
+    } else if target.is_android() {
         cmd.args([
             "-O2",
             "-Wl,-z,noexecstack",
@@ -2823,15 +4533,13 @@ pub fn link_aarch64_binary_with_opts(
         } else {
             cmd.arg("-pie");
         }
-        cmd.arg("-lm");
     } else {
-        cmd.args(["-O2", "-Wl,--build-id=none"]);
+        cmd.args(["-O2", "-pthread", "-Wl,--build-id=none"]);
         if opts.shared_lib {
             cmd.args(["-shared", "-fPIC", "-DCHIMERA_BUILD_SHARED"]);
         } else if opts.extra_libs.is_empty() {
             cmd.arg("-static");
         }
-        cmd.arg("-lm");
     }
     let inc_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
     cmd.arg("-I").arg(inc_dir);
@@ -2845,12 +4553,29 @@ pub fn link_aarch64_binary_with_opts(
     for cfile in &opts.extra_c_files {
         cmd.arg(cfile);
     }
-    cmd.arg(&guest_o);
+    let objs_rsp = out_path.with_extension("objs.rsp");
+    if artifact.extra_object_paths.is_empty() {
+        cmd.arg(&guest_o);
+    } else {
+        let mut rsp = String::new();
+        rsp.push_str(&format!("{}\n", guest_o.display()));
+        for p in &artifact.extra_object_paths {
+            rsp.push_str(&format!("{}\n", p.display()));
+        }
+        fs::write(&objs_rsp, rsp).map_err(|e| format!("write objs.rsp: {e}"))?;
+        cmd.arg(format!("@{}", objs_rsp.display()));
+    }
     for ld in &opts.lib_dirs {
         cmd.arg("-L").arg(ld);
     }
     for lib in &opts.extra_libs {
         cmd.arg(format!("-l{lib}"));
+    }
+    if !is_zig {
+        cmd.arg("-lm");
+        if !target.is_android() {
+            cmd.arg("-lpthread");
+        }
     }
     cmd.arg("-o").arg(out_path);
     let out = cmd
@@ -2858,11 +4583,28 @@ pub fn link_aarch64_binary_with_opts(
         .map_err(|e| format!("invoke linker {compiler}: {e}"))?;
     let _ = fs::remove_file(&guest_o);
     let _ = fs::remove_file(&rt_c);
+    let _ = fs::remove_file(&objs_rsp);
     if !out.status.success() {
         return Err(format!(
-            "Cranelift AArch64 link failed: {}",
+            "Cranelift {} link failed: {}",
+            target.arch_label(),
             String::from_utf8_lossy(&out.stderr)
         ));
     }
     Ok(())
+}
+
+/// Link a `CraneliftArtifact` with optional native bridge sources, libraries, or `-shared` output.
+pub fn link_aarch64_binary_with_opts(
+    artifact: &CraneliftArtifact,
+    out_path: &Path,
+    compiler: &str,
+    android: bool,
+    opts: &LinkOptions,
+) -> Result<(), String> {
+    let mut art = artifact.clone();
+    if android && !art.target_triple.contains("android") {
+        art.target_triple = NativeTarget::Aarch64Android.cranelift_triple().to_string();
+    }
+    link_native_binary_with_opts(&art, out_path, compiler, opts)
 }

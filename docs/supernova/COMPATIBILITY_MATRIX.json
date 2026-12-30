@@ -1,0 +1,15 @@
+{
+  "schema": "canopus-supernova-compatibility-matrix-1.0",
+  "verified_at": "2026-12-29",
+  "architectural_policy": "AOT native recompilation via Canopus IR + Cranelift 0.124.0; zero runtime CPU interpreters; fail-closed on unsupported opcodes/imports.",
+  "real_world_workloads": [
+    {"name": "sbase (tr, wc, sort, sha256sum)", "source_isa": "x86-64", "targets": ["aarch64-linux", "riscv64gc-linux"], "status": "verified_bit_exact"},
+    {"name": "Lua 5.4.7", "source_isa": "x86-64", "targets": ["aarch64-linux", "riscv64gc-linux"], "status": "verified_bit_exact"},
+    {"name": "SQLite 3.47.2", "source_isa": "x86-64", "targets": ["aarch64-linux", "riscv64gc-linux"], "status": "verified_bit_exact"},
+    {"name": "BusyBox 1.35.0 (expr, basename, sha256sum, tr, wc)", "source_isa": "x86-64", "targets": ["aarch64-linux", "riscv64gc-linux"], "status": "verified_bit_exact"},
+    {"name": "GNU coreutils 9.1 (dynamic PIE: sha256sum, basename)", "source_isa": "x86-64", "targets": ["aarch64-linux", "riscv64gc-linux"], "status": "verified_bit_exact"},
+    {"name": "Nexus 6-direction ISA matrix (x86-64 <-> AArch64 <-> RV64GC, -O2/-O0)", "source_isa": "multi-isa", "targets": ["x86-64", "aarch64", "riscv64gc"], "status": "verified_6_of_6_bit_exact"},
+    {"name": "C-Dogs SDL (PE32+ Win32 + SDL2/SDL2_mixer)", "source_isa": "x86-64-pe", "targets": ["aarch64-android"], "status": "merged_from_v2.8_eclipse_with_device_receipt"},
+    {"name": "7-Zip (7zzs static / 7zz dynamic)", "source_isa": "x86-64", "targets": ["aarch64-linux", "riscv64gc-linux"], "status": "tracked_compatibility_workload", "notes": "7zzs static C++ exceeds 350k BBs (OOMs 7.8 GiB container at --max-blocks 524288); dynamic 7zz fails closed on missing libstdc++.so.6 ABI bridge."}
+  ]
+}

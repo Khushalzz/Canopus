@@ -1,0 +1,685 @@
+{
+  "milestone": "Operation Supernova \u2014 Milestone 4",
+  "integration_branch": "supernova/integration",
+  "base_commit_m3": "4943235",
+  "tested_code_sha": "6bed279f7b09b58b244907585fb1990d80787d68",
+  "protected_refs": {
+    "origin/main": "e691993c8718a67bde5e0fa5f170a11897d985fa",
+    "origin/develop/v2.8-eclipse": "1a9cd959826d65cc3181cdc737d792f8de9edb50"
+  },
+  "fixture_sha256": {
+    "busybox_x86_64_stripped_static": {
+      "path": "/usr/bin/busybox",
+      "bytes": 1982256,
+      "sha256": "3d9f2889d6782537624a4e1a10e68a2ddd53e0ee8bac02676f27308f42ec6bf6"
+    },
+    "busybox_arm64_aot": {
+      "path": "/tmp/m4_busybox.aarch64",
+      "bytes": 40753048,
+      "sha256": "f5ac5919f1b96a9a51379feec21d5589d535deb67dca750a4109627620dc5728"
+    },
+    "busybox_rv64_aot": {
+      "path": "/tmp/m4_busybox_warm.riscv64",
+      "bytes": 54388928,
+      "sha256": "4b2c8dc4e5f5025894d26b352b76ae85436df0d6479c677ac2992f0989b524d9"
+    },
+    "cpp_app_source": {
+      "path": "tests/supernova_m4/app_cpp_m4.cpp",
+      "bytes": 880,
+      "sha256": "7856cbf3486e64f2a6fd49f75cff7a3f394e299704830b51631709eff543848f"
+    },
+    "cpp_dso_source": {
+      "path": "tests/supernova_m4/libcpp_m4_guest.cpp",
+      "bytes": 740,
+      "sha256": "82f11d30fc1e0dd08efaeb8ee3704b11131db1a09ce3a2edb8dca0d17a01e44a"
+    },
+    "cpp_app_x86_64": {
+      "path": "/tmp/supernova_m4_evidence/app_cpp_m4.x86_64",
+      "bytes": 17000,
+      "sha256": "f25e72dfba260c9e24cc696ebedcbac58081c57ff31772d2f9bdbc54ab09e1de"
+    },
+    "cpp_dso_x86_64": {
+      "path": "/tmp/supernova_m4_evidence/libcpp_m4_guest.so",
+      "bytes": 17360,
+      "sha256": "ff94a962b5415fa9cb58fdbb5e73b4e622105bb3fa4eec6816fef5aa15f08380"
+    },
+    "libstdcxx_x86_64": {
+      "path": "/usr/lib/x86_64-linux-gnu/libstdc++.so.6",
+      "bytes": 2190440,
+      "sha256": "e7848e32af4932840ba775169041759a2a8dd5a008af360e5c55bce506eebcf4"
+    },
+    "libgcc_s_x86_64": {
+      "path": "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1",
+      "bytes": 125312,
+      "sha256": "2bd1552c47799ef67e701e81d4383061fd76059868e446e63560f0dd0d5ec14e"
+    },
+    "cpp_app_arm64_aot": {
+      "path": "/tmp/m4_cpp.aarch64",
+      "bytes": 28828648,
+      "sha256": "8416ba0e9b8c11af75198932eff831a2f881d0186778accfddbdd9af2c23aaf2"
+    },
+    "cpp_app_rv64_aot": {
+      "path": "/tmp/m4_cpp.riscv64",
+      "bytes": 34783896,
+      "sha256": "c681568312566b4c11d355c78dab1512c07934a1fa23b22b37c1215ab0bbb4a4"
+    },
+    "coreutils_wc_x86_64": {
+      "path": "/usr/bin/wc",
+      "bytes": 52280,
+      "sha256": "7480f7cb7110af0f45b6e04b50f8d1fb2c6392cf911cb3a28c516ef1b725823e"
+    },
+    "coreutils_wc_arm64_aot": {
+      "path": "/tmp/m4_wc.aarch64",
+      "bytes": 1739208,
+      "sha256": "f209c6aeefdc93264f2153baf678b9f66dee77de99458a4a2ac65c2579ae2a96"
+    },
+    "spectra_d3d11_source": {
+      "path": "tests/supernova_m3/m3_d3d11_triangle.c",
+      "bytes": 6246,
+      "sha256": "48ee7ae9d3b4cc7be1d49aa9a079f46b0419711c68478a424c3aa2ee9749200f"
+    },
+    "spectra_d3d11_pe32plus": {
+      "path": "/tmp/supernova_m4_evidence/m3_d3d11_triangle.exe",
+      "bytes": 604469,
+      "sha256": "911b45af08ea6809734a433892e5cb930402df18c6bb9efad41a46ba2b3c01ec"
+    },
+    "spectra_d3d11_arm64_aot": {
+      "path": "/tmp/m4_d3d11.aarch64",
+      "bytes": 2269624,
+      "sha256": "2a956d1d298a7bb83e191c8965f3a8c782b08548f6f8086a4dd83de11927f963"
+    },
+    "spectra_vulkan_probe_source": {
+      "path": "tests/supernova_m4/vulkan_cap_probe.c",
+      "bytes": 3666,
+      "sha256": "9e636be33a70ddf6986822a8a148b9994848e0c672ca22a1158318bb69cdb2e0"
+    },
+    "spectra_vulkan_probe_arm64": {
+      "path": "/tmp/supernova_m4_evidence/vulkan_cap_probe_arm64",
+      "bytes": 70952,
+      "sha256": "f023a7548b7b312f543f934778f5e16040d4ba1e409585b397487f2de7b82212"
+    }
+  },
+  "workstream_1_velocity_streaming": {
+    "branch": "supernova/m4-velocity-streaming",
+    "commit": "6a76dd5",
+    "monolithic_vs_streaming_parity": "velocity_streaming_vs_monolithic_ir_and_native_parity (PASS)",
+    "busybox_arm64_cold": {
+      "backend": "cranelift",
+      "blocks": 101934,
+      "cache_hit": false,
+      "destination_arch": "aarch64",
+      "dispatch_entries": 101934,
+      "format": "elf64-static",
+      "ok": true,
+      "pic_jump_tables": 210,
+      "recovered_seeds": 4887,
+      "regions": 548,
+      "streaming": true,
+      "target": "aarch64-linux-musl",
+      "target_triple": "aarch64-unknown-linux-musl",
+      "unimplemented_pcs": 627,
+      "velocity": {
+        "cgroup_memory_bytes": 0,
+        "compile_ms": 13548,
+        "discover_ms": 254,
+        "link_ms": 3136,
+        "partition_ms": 127,
+        "peak_rss_kib": 349424,
+        "region_cache_hits": 0,
+        "region_cache_misses": 548,
+        "spilled_object_bytes": 48829064
+      }
+    },
+    "busybox_arm64_warm": {
+      "backend": "cranelift",
+      "blocks": 101934,
+      "cache_hit": true,
+      "destination_arch": "aarch64",
+      "dispatch_entries": 101934,
+      "format": "elf64-static",
+      "ok": true,
+      "pic_jump_tables": 210,
+      "recovered_seeds": 4887,
+      "regions": 548,
+      "streaming": true,
+      "target": "aarch64-linux-musl",
+      "target_triple": "aarch64-unknown-linux-musl",
+      "unimplemented_pcs": 627,
+      "velocity": {
+        "cgroup_memory_bytes": 0,
+        "compile_ms": 578,
+        "discover_ms": 246,
+        "link_ms": 2991,
+        "partition_ms": 96,
+        "peak_rss_kib": 79712,
+        "region_cache_hits": 548,
+        "region_cache_misses": 0,
+        "spilled_object_bytes": 48829064
+      }
+    },
+    "busybox_rv64_cold": {
+      "backend": "cranelift",
+      "blocks": 107850,
+      "cache_hit": false,
+      "destination_arch": "riscv64",
+      "dispatch_entries": 107850,
+      "format": "elf64-static",
+      "ok": true,
+      "pic_jump_tables": 343,
+      "recovered_seeds": 7211,
+      "regions": 568,
+      "streaming": true,
+      "target": "riscv64-linux-gnu",
+      "target_triple": "riscv64gc-unknown-linux-musl",
+      "unimplemented_pcs": 929,
+      "velocity": {
+        "cgroup_memory_bytes": 0,
+        "compile_ms": 15007,
+        "discover_ms": 270,
+        "link_ms": 3575,
+        "partition_ms": 121,
+        "peak_rss_kib": 362672,
+        "region_cache_hits": 0,
+        "region_cache_misses": 568,
+        "spilled_object_bytes": 72212144
+      }
+    },
+    "busybox_rv64_warm": {
+      "backend": "cranelift",
+      "blocks": 107850,
+      "cache_hit": true,
+      "destination_arch": "riscv64",
+      "dispatch_entries": 107850,
+      "format": "elf64-static",
+      "ok": true,
+      "pic_jump_tables": 343,
+      "recovered_seeds": 7211,
+      "regions": 568,
+      "streaming": true,
+      "target": "riscv64-linux-gnu",
+      "target_triple": "riscv64gc-unknown-linux-musl",
+      "unimplemented_pcs": 929,
+      "velocity": {
+        "cgroup_memory_bytes": 0,
+        "compile_ms": 628,
+        "discover_ms": 289,
+        "link_ms": 3600,
+        "partition_ms": 121,
+        "peak_rss_kib": 82664,
+        "region_cache_hits": 568,
+        "region_cache_misses": 0,
+        "spilled_object_bytes": 72212144
+      }
+    },
+    "busybox_11_applets_oracle": {
+      "arm64_passed": 10,
+      "rv64_passed": 10,
+      "total": 11,
+      "applets": [
+        {
+          "applet": "true",
+          "x86": {
+            "exit": 0,
+            "stdout": "",
+            "stderr": ""
+          },
+          "arm64": {
+            "exit": 0,
+            "stdout": "",
+            "stderr": ""
+          },
+          "rv64": {
+            "exit": 0,
+            "stdout": "",
+            "stderr": ""
+          },
+          "arm64_match": true,
+          "rv64_match": true
+        },
+        {
+          "applet": "false",
+          "x86": {
+            "exit": 1,
+            "stdout": "",
+            "stderr": ""
+          },
+          "arm64": {
+            "exit": 1,
+            "stdout": "",
+            "stderr": ""
+          },
+          "rv64": {
+            "exit": 1,
+            "stdout": "",
+            "stderr": ""
+          },
+          "arm64_match": true,
+          "rv64_match": true
+        },
+        {
+          "applet": "echo",
+          "x86": {
+            "exit": 0,
+            "stdout": "CANOPUS_M4_BUSYBOX_STREAMING_OK\n",
+            "stderr": ""
+          },
+          "arm64": {
+            "exit": 0,
+            "stdout": "CANOPUS_M4_BUSYBOX_STREAMING_OK\n",
+            "stderr": ""
+          },
+          "rv64": {
+            "exit": 0,
+            "stdout": "CANOPUS_M4_BUSYBOX_STREAMING_OK\n",
+            "stderr": ""
+          },
+          "arm64_match": true,
+          "rv64_match": true
+        },
+        {
+          "applet": "expr",
+          "x86": {
+            "exit": 0,
+            "stdout": "42\n",
+            "stderr": ""
+          },
+          "arm64": {
+            "exit": 0,
+            "stdout": "42\n",
+            "stderr": ""
+          },
+          "rv64": {
+            "exit": 0,
+            "stdout": "42\n",
+            "stderr": ""
+          },
+          "arm64_match": true,
+          "rv64_match": true
+        },
+        {
+          "applet": "wc",
+          "x86": {
+            "exit": 0,
+            "stdout": "        2         5        32\n",
+            "stderr": ""
+          },
+          "arm64": {
+            "exit": 0,
+            "stdout": "        2         5        32\n",
+            "stderr": ""
+          },
+          "rv64": {
+            "exit": 0,
+            "stdout": "        2         5        32\n",
+            "stderr": ""
+          },
+          "arm64_match": true,
+          "rv64_match": true
+        },
+        {
+          "applet": "tr",
+          "x86": {
+            "exit": 0,
+            "stdout": "CANOPUS SUPERNOVA M4\n",
+            "stderr": ""
+          },
+          "arm64": {
+            "exit": 0,
+            "stdout": "CANOPUS SUPERNOVA M4\n",
+            "stderr": ""
+          },
+          "rv64": {
+            "exit": 0,
+            "stdout": "CANOPUS SUPERNOVA M4\n",
+            "stderr": ""
+          },
+          "arm64_match": true,
+          "rv64_match": true
+        },
+        {
+          "applet": "sort",
+          "x86": {
+            "exit": 0,
+            "stdout": "alpha\nbravo\ncharlie\ndelta\n",
+            "stderr": ""
+          },
+          "arm64": {
+            "exit": 125,
+            "stdout": "",
+            "stderr": "CHIMERA: guest fault (125) at 0x5600ba"
+          },
+          "rv64": {
+            "exit": 125,
+            "stdout": "",
+            "stderr": "CHIMERA: guest fault (125) at 0x5600ba"
+          },
+          "arm64_match": false,
+          "rv64_match": false
+        },
+        {
+          "applet": "md5sum",
+          "x86": {
+            "exit": 0,
+            "stdout": "51a21f620a461593d3626048b6febe69  -\n",
+            "stderr": ""
+          },
+          "arm64": {
+            "exit": 0,
+            "stdout": "51a21f620a461593d3626048b6febe69  -\n",
+            "stderr": ""
+          },
+          "rv64": {
+            "exit": 0,
+            "stdout": "51a21f620a461593d3626048b6febe69  -\n",
+            "stderr": ""
+          },
+          "arm64_match": true,
+          "rv64_match": true
+        },
+        {
+          "applet": "sha256sum",
+          "x86": {
+            "exit": 0,
+            "stdout": "56ad2537df9ea4e79477ece7d0e46cd7ec129413e9a34e423ae72df1c0885cb8  -\n",
+            "stderr": ""
+          },
+          "arm64": {
+            "exit": 0,
+            "stdout": "56ad2537df9ea4e79477ece7d0e46cd7ec129413e9a34e423ae72df1c0885cb8  -\n",
+            "stderr": ""
+          },
+          "rv64": {
+            "exit": 0,
+            "stdout": "56ad2537df9ea4e79477ece7d0e46cd7ec129413e9a34e423ae72df1c0885cb8  -\n",
+            "stderr": ""
+          },
+          "arm64_match": true,
+          "rv64_match": true
+        },
+        {
+          "applet": "head",
+          "x86": {
+            "exit": 0,
+            "stdout": "line1\nline2\n",
+            "stderr": ""
+          },
+          "arm64": {
+            "exit": 0,
+            "stdout": "line1\nline2\n",
+            "stderr": ""
+          },
+          "rv64": {
+            "exit": 0,
+            "stdout": "line1\nline2\n",
+            "stderr": ""
+          },
+          "arm64_match": true,
+          "rv64_match": true
+        },
+        {
+          "applet": "base64",
+          "x86": {
+            "exit": 0,
+            "stdout": "Q2Fub3B1cyBBT1QK\n",
+            "stderr": ""
+          },
+          "arm64": {
+            "exit": 0,
+            "stdout": "Q2Fub3B1cyBBT1QK\n",
+            "stderr": ""
+          },
+          "rv64": {
+            "exit": 0,
+            "stdout": "Q2Fub3B1cyBBT1QK\n",
+            "stderr": ""
+          },
+          "arm64_match": true,
+          "rv64_match": true
+        }
+      ]
+    },
+    "busybox_sort_status": {
+      "status": "blocked_fail_closed",
+      "exit_code": 125,
+      "guest_pc": "0x5600ba",
+      "reason": "Undiscovered indirect qsort comparator callback in stripped static .rodata; fails closed rather than interpreting or truncating."
+    }
+  },
+  "workstream_2_atlas_cpp_dso": {
+    "branch": "supernova/m4-atlas-cpp-dso",
+    "commit": "5ca09fa",
+    "cpp_cross_dso_oracle": {
+      "fixture": "tests/supernova_m4/app_cpp_m4.cpp + libcpp_m4_guest.cpp (DT_RUNPATH=$ORIGIN + real libstdc++.so.6 + libgcc_s.so.1)",
+      "x86_64_oracle": {
+        "cmd": "/tmp/supernova_m4_evidence/app_cpp_m4.x86_64",
+        "rc": 0,
+        "stdout": "ATLAS_CPP_M4 tag=0x4200 ok=16941 caught=777 msg=m4_cross_dso_boom\n",
+        "stderr": ""
+      },
+      "arm64_native": {
+        "cmd": "qemu-aarch64 /tmp/m4_cpp.aarch64",
+        "rc": 0,
+        "stdout": "ATLAS_CPP_M4 tag=0x4200 ok=16941 caught=777 msg=m4_cross_dso_boom\n",
+        "stderr": ""
+      },
+      "rv64gc_native": {
+        "cmd": "qemu-riscv64 /tmp/m4_cpp.riscv64",
+        "rc": 0,
+        "stdout": "ATLAS_CPP_M4 tag=0x4200 ok=16941 caught=777 msg=m4_cross_dso_boom\n",
+        "stderr": ""
+      },
+      "rv64_compile_telemetry": {
+        "backend": "cranelift",
+        "blocks": 69408,
+        "cache_hit": false,
+        "destination_arch": "riscv64",
+        "dispatch_entries": 69408,
+        "format": "elf64-dynamic",
+        "ok": true,
+        "pic_jump_tables": 139,
+        "recovered_seeds": 8856,
+        "regions": 355,
+        "streaming": true,
+        "target": "riscv64-linux-gnu",
+        "target_triple": "riscv64gc-unknown-linux-musl",
+        "unimplemented_pcs": 278,
+        "velocity": {
+          "cgroup_memory_bytes": 0,
+          "compile_ms": 8692,
+          "discover_ms": 166,
+          "link_ms": 3216,
+          "partition_ms": 70,
+          "peak_rss_kib": 94804,
+          "region_cache_hits": 0,
+          "region_cache_misses": 355,
+          "spilled_object_bytes": 47167864
+        }
+      },
+      "bit_exact_3way": true
+    },
+    "stock_7zz_status": "absent_in_offline_sandbox"
+  },
+  "workstream_3_spectra_vulkan": {
+    "branch": "supernova/m4-spectra-vulkan",
+    "commit": "5a83560",
+    "target_device": "Moto G51 5G (Qualcomm Snapdragon 480+ / Adreno 619, Vulkan 1.1.128)",
+    "x86_64_lavapipe_probe": {
+      "vulkan_loaded": true,
+      "device_name": "llvmpipe (LLVM 15.0.6, 256 bits)",
+      "device_type": 4,
+      "api_version": "1.3.230",
+      "total_device_extensions": 101,
+      "vk11_required_present": 8,
+      "vk11_required_total": 9
+    },
+    "arm64_pe32_d3d11_stdout": "SPECTRA_D3D11_E2E fl=0xb000 corner=(25,51,102,255) center=(125,66,63,255) fnv=0x74b2286da20414ed com=(2,1,0)",
+    "arm64_pe32_d3d11_trace_lines": 28,
+    "arm64_pe32_d3d11_trace_sample": [
+      "{\"backend\":\"headless_sw_rasterizer\",\"iface\":\"d3d11\",\"method\":\"D3D11CreateDeviceAndSwapChain\",\"obj\":\"0x600000002270\",\"arg0\":8388704,\"hr\":\"0x0\"}",
+      "{\"backend\":\"headless_sw_rasterizer\",\"iface\":\"IDXGISwapChain\",\"method\":\"GetBuffer\",\"obj\":\"0x6000000020f0\",\"arg0\":105553116276400,\"hr\":\"0x0\"}",
+      "{\"backend\":\"headless_sw_rasterizer\",\"iface\":\"ID3D11Device\",\"method\":\"CreateRenderTargetView\",\"obj\":\"0x600000002270\",\"arg0\":105553116276528,\"hr\":\"0x0\"}",
+      "{\"backend\":\"headless_sw_rasterizer\",\"iface\":\"ID3D11Device\",\"method\":\"CreateVertexShader\",\"obj\":\"0x600000002270\",\"arg0\":16,\"hr\":\"0x0\"}",
+      "{\"backend\":\"headless_sw_rasterizer\",\"iface\":\"ID3D11Device\",\"method\":\"CreatePixelShader\",\"obj\":\"0x600000002270\",\"arg0\":16,\"hr\":\"0x0\"}"
+    ],
+    "honest_limitations": {
+      "x86_64_vulkan_probe": "Verified against x86-64 Mesa Lavapipe software Vulkan ICD (8/9 Vulkan 1.1 required extensions; missing physical display/hardware extension).",
+      "arm64_dxvk_native_build": "Blocked in offline sandbox: Android NDK, meson, ninja, SDL2 headers, and DXVK 1.10.3 source are absent.",
+      "physical_adreno619_gpu": "pending_physical_device (Moto G51 5G deployment manifest + script packaged)."
+    }
+  },
+  "verification_gates": {
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_locked_deny_warnings": "PASS",
+    "cargo_test_workspace_locked": {
+      "passed": 130,
+      "failed": 0,
+      "filtered_out": 1,
+      "skipped_filter": "parses_and_resolves_star_dynamic_elf"
+    },
+    "pytest_python_backend": "522 passed, 26 skipped, 1 warning, 402 subtests passed in 5.67s",
+    "z3_validator_self_test": {
+      "solver": "Z3 5.5.0",
+      "model_version": "canopus-v4-qfbv-multi-isa-1.1",
+      "all_passed": true,
+      "cases": [
+        {
+          "name": "positive_algebraic_identity",
+          "expected": "UNSAT",
+          "observed": "UNSAT",
+          "passed": true
+        },
+        {
+          "name": "negative_wrong_constant_fold",
+          "expected": "SAT",
+          "observed": "SAT",
+          "passed": true,
+          "counterexample": {}
+        },
+        {
+          "name": "negative_dropped_live_zf_flag",
+          "expected": "SAT",
+          "observed": "SAT",
+          "passed": true
+        },
+        {
+          "name": "negative_broken_32bit_zero_extend",
+          "expected": "SAT",
+          "observed": "SAT",
+          "passed": true
+        },
+        {
+          "name": "unmodeled_memory_load_explicit",
+          "expected": "UNMODELED",
+          "observed": "UNMODELED",
+          "passed": true
+        }
+      ]
+    },
+    "coreutils_wc_regression": {
+      "x86_64_oracle": "2       5      27",
+      "arm64_aot": "2       5      27",
+      "bit_exact": true
+    },
+    "m2_m3_and_six_direction_regressions": {
+      "m2_aegis_pthread": {
+        "x86": {
+          "rc": 0,
+          "stdout": "AEGIS_E2E main_tls=0x00000000cafe0000 w0_tls=0x00000000cafe0001 w1_tls=0x00000000cafe0002 sum=2000 alloc_ok=1 distinct_tids=1",
+          "stderr": ""
+        },
+        "arm64": {
+          "rc": 0,
+          "stdout": "AEGIS_E2E main_tls=0x00000000cafe0000 w0_tls=0x00000000cafe0001 w1_tls=0x00000000cafe0002 sum=2000 alloc_ok=1 distinct_tids=1",
+          "stderr": ""
+        },
+        "pass": true
+      },
+      "m2_aegis_ro_fault": {
+        "arm64": {
+          "rc": 125,
+          "stdout": "",
+          "stderr": "CHIMERA: guest fault at 0x401051: write to read-only guest page"
+        },
+        "pass": true
+      },
+      "m2_prometheus_x87": {
+        "x86": {
+          "rc": 0,
+          "stdout": "PROMETHEUS_X87 third=3ffdaaaaaaaaaaaaaaab sqrt2=3fffb504f333f9de6484 chain=40018000000000000000",
+          "stderr": ""
+        },
+        "arm64": {
+          "rc": 0,
+          "stdout": "PROMETHEUS_X87 third=3ffdaaaaaaaaaaaaaaab sqrt2=3fffb504f333f9de6484 chain=40018000000000000000",
+          "stderr": ""
+        },
+        "pass": true
+      },
+      "m2_atlas_recursive_dso": {
+        "x86": {
+          "rc": 0,
+          "stdout": "ATLAS_DYN_E2E order=0x000000000000000c base_tls=0x0000000000002111 dso_tls=0x0000000000001244 app_tls=0x0000000000007055 dispatched=0x000000005150f4b8",
+          "stderr": ""
+        },
+        "arm64": {
+          "rc": 0,
+          "stdout": "ATLAS_DYN_E2E order=0x000000000000000c base_tls=0x0000000000002111 dso_tls=0x0000000000001244 app_tls=0x0000000000007055 dispatched=0x000000005150f4b8",
+          "stderr": ""
+        },
+        "pass": true
+      },
+      "m3_atlas_typed_ffi": {
+        "manifest_sig": "u64(u64,u64,f64,buf_rw,len,cb_u64_u64_ctx,ctx)",
+        "x86": {
+          "rc": 0,
+          "stdout": "ATLAS_FFI_E2E res=0x0000000000000511 bsum=0x00000000000000c8 tls=0x00000000beef0042",
+          "stderr": ""
+        },
+        "arm64": {
+          "rc": 124,
+          "stdout": "",
+          "stderr": "CHIMERA: unimplemented bridge stub libc.so.6!host_compute_and_callback at guest 0x401082"
+        },
+        "pass": false
+      },
+      "six_direction_aot": {
+        "x86_64->aarch64": {
+          "compile_rc": 0,
+          "exec_rc": 42,
+          "pass": true
+        },
+        "x86_64->riscv64": {
+          "compile_rc": 0,
+          "exec_rc": 42,
+          "pass": true
+        },
+        "aarch64->x86_64": {
+          "compile_rc": 0,
+          "exec_rc": 42,
+          "pass": true
+        },
+        "aarch64->riscv64": {
+          "compile_rc": 0,
+          "exec_rc": 42,
+          "pass": true
+        },
+        "riscv64->x86_64": {
+          "compile_rc": 0,
+          "exec_rc": 42,
+          "pass": true
+        },
+        "riscv64->aarch64": {
+          "compile_rc": 0,
+          "exec_rc": 42,
+          "pass": true
+        }
+      }
+    },
+    "absent_sandbox_fixtures": [
+      "lua",
+      "sqlite3",
+      "7zz",
+      "cdogs"
+    ]
+  }
+}

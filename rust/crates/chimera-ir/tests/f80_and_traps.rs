@@ -66,6 +66,8 @@ fn interpreter_evaluates_canonical_f80_comparison_and_json_roundtrips() {
         external_stubs: vec![],
         guest_imports: vec![],
         init_array: vec![],
+        initial_fs_base: 0,
+        plugin_modules: vec![],
     };
     let json = program.to_json().expect("serialize");
     let parsed = Program::from_json(&json).expect("deserialize");
@@ -100,6 +102,8 @@ fn unimplemented_trap_exits_124_distinct_from_guest_hlt_125() {
         external_stubs: vec![],
         guest_imports: vec![],
         init_array: vec![],
+        initial_fs_base: 0,
+        plugin_modules: vec![],
     };
 
     let unimpl = make_prog(Terminator::UnimplementedTrap {

@@ -9,6 +9,113 @@
 use chimera_ir::{Block, Key, Program, Terminator};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+/// Byte order of the guest ISA (ASCENSION ISA-neutral streaming & cache isolation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Endianness {
+    Little,
+    Big,
+}
+
+impl Endianness {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Endianness::Little => "le",
+            Endianness::Big => "be",
+        }
+    }
+}
+
+/// ISA-neutral descriptor folded into VELOCITY region cache keys and streaming pipelines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsaProfile {
+    pub isa_name: &'static str,
+    pub addr_width_bits: u8,
+    pub endianness: Endianness,
+    pub min_insn_align: u8,
+    pub abi_key: &'static str,
+}
+
+impl IsaProfile {
+    pub const fn x86_64_linux() -> Self {
+        Self {
+            isa_name: "x86_64",
+            addr_width_bits: 64,
+            endianness: Endianness::Little,
+            min_insn_align: 1,
+            abi_key: "sysv_amd64",
+        }
+    }
+
+    pub const fn x86_64_pe() -> Self {
+        Self {
+            isa_name: "x86_64",
+            addr_width_bits: 64,
+            endianness: Endianness::Little,
+            min_insn_align: 1,
+            abi_key: "win64_pe",
+        }
+    }
+
+    pub const fn i386_linux() -> Self {
+        Self {
+            isa_name: "i386",
+            addr_width_bits: 32,
+            endianness: Endianness::Little,
+            min_insn_align: 1,
+            abi_key: "sysv_i386",
+        }
+    }
+
+    pub const fn i386_pe() -> Self {
+        Self {
+            isa_name: "i386",
+            addr_width_bits: 32,
+            endianness: Endianness::Little,
+            min_insn_align: 1,
+            abi_key: "win32_pe",
+        }
+    }
+
+    pub const fn aarch64_linux() -> Self {
+        Self {
+            isa_name: "aarch64",
+            addr_width_bits: 64,
+            endianness: Endianness::Little,
+            min_insn_align: 4,
+            abi_key: "aapcs64",
+        }
+    }
+
+    pub const fn riscv64_linux() -> Self {
+        Self {
+            isa_name: "riscv64",
+            addr_width_bits: 64,
+            endianness: Endianness::Little,
+            min_insn_align: 2,
+            abi_key: "rv64_lp64d",
+        }
+    }
+
+    /// Canonical string tag folded into per-region cache keys so distinct guest ISAs,
+    /// address widths, endianness, alignment, or ABIs never alias cached object files.
+    pub fn cache_tag(&self) -> String {
+        format!(
+            "{}:w{}:{}:a{}:{}",
+            self.isa_name,
+            self.addr_width_bits,
+            self.endianness.as_str(),
+            self.min_insn_align,
+            self.abi_key
+        )
+    }
+}
+
+impl Default for IsaProfile {
+    fn default() -> Self {
+        Self::x86_64_linux()
+    }
+}
+
 /// A single bounded compilation unit emitted as its own native Cranelift function.
 #[derive(Debug, Clone)]
 pub struct CompilationRegion {
@@ -147,39 +254,29 @@ pub fn tarjan_scc(adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
     sccs
 }
 
-fn hash_region(blocks: &[Block], indices: &[usize]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mix = |h: &mut u64, v: u64| {
-        *h ^= v;
-        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    for &idx in indices {
-        let blk = &blocks[idx];
-        mix(&mut h, blk.key.pc);
-        mix(&mut h, blk.key.context.len() as u64);
-        for &c in &blk.key.context {
-            mix(&mut h, c);
+struct FnvFmtWriter(u64);
+
+impl std::fmt::Write for FnvFmtWriter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let mut h = self.0;
+        for &b in s.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        mix(&mut h, blk.effects.len() as u64);
-        let term_tag = match &blk.terminator {
-            Terminator::Goto { .. } => 1,
-            Terminator::Branch { .. } => 2,
-            Terminator::Call { .. } => 3,
-            Terminator::DynamicCall { .. } => 4,
-            Terminator::Ret { .. } => 5,
-            Terminator::DynamicRet { .. } => 6,
-            Terminator::IndirectCall { .. } => 7,
-            Terminator::IndirectJump { .. } => 8,
-            Terminator::Syscall { .. } => 9,
-            Terminator::Exit { .. } => 10,
-            Terminator::GuestTrap => 11,
-            Terminator::UnimplementedTrap { .. } => 12,
-            Terminator::LinkCall { .. } => 13,
-            Terminator::LinkRet { .. } => 14,
-        };
-        mix(&mut h, term_tag);
+        self.0 = h;
+        Ok(())
     }
-    h
+}
+
+/// Deterministic full-content hash of all blocks in a region (keys, effects, operands,
+/// and terminators) via zero-allocation streaming FNV-1a over canonical Debug representation.
+fn hash_region(blocks: &[Block], indices: &[usize]) -> u64 {
+    use std::fmt::Write as _;
+    let mut w = FnvFmtWriter(0xcbf2_9ce4_8422_2325);
+    for &idx in indices {
+        let _ = write!(&mut w, "{:?}\0", &blocks[idx]);
+    }
+    w.0
 }
 
 /// Partition `program` into bounded compilation regions using Tarjan's SCC
@@ -356,9 +453,7 @@ pub fn partition_program(program: &Program, max_blocks_per_region: usize) -> Reg
         for &idx in &block_indices {
             let blk = &program.blocks[idx];
             key_to_region.insert(blk.key.clone(), rid);
-            if blk.key.context.is_empty() {
-                entry_pcs_set.insert(blk.key.pc);
-            }
+            entry_pcs_set.insert(blk.key.pc);
         }
         let content_hash = hash_region(&program.blocks, &block_indices);
         regions.push(CompilationRegion {
@@ -434,6 +529,8 @@ mod tests {
             external_stubs: Vec::new(),
             guest_imports: Vec::new(),
             init_array: Vec::new(),
+            initial_fs_base: 0,
+            plugin_modules: vec![],
         }
     }
 
@@ -473,5 +570,208 @@ mod tests {
             context: Vec::new(),
         }];
         assert_eq!(r2, r5, "loop SCC must stay in the same region");
+    }
+}
+
+/// Compact CFG node input for streaming two-pass region partitioning without materializing `Block`s.
+#[derive(Debug, Clone)]
+pub struct CfgNodeInfo {
+    pub key: Key,
+    pub successors: Vec<Key>,
+    pub is_call_root: bool,
+}
+
+/// Deterministic full-content streaming FNV-1a hash of a region's lifted blocks.
+pub fn hash_region_blocks(blocks: &[Block]) -> u64 {
+    use std::fmt::Write as _;
+    let mut w = FnvFmtWriter(0xcbf2_9ce4_8422_2325);
+    for blk in blocks {
+        let _ = write!(&mut w, "{blk:?}\0");
+    }
+    w.0
+}
+
+/// Partition a compact CFG index into bounded Tarjan-SCC compilation regions without holding
+/// any `chimera_ir::Block` or `Effect` ASTs in memory.
+pub fn partition_cfg_nodes(
+    entry: &Key,
+    init_array: &[u64],
+    nodes: &[CfgNodeInfo],
+    max_blocks_per_region: usize,
+) -> RegionPlan {
+    let n = nodes.len();
+    if n == 0 {
+        return RegionPlan {
+            regions: Vec::new(),
+            key_to_region: HashMap::new(),
+            scc_count: 0,
+            max_scc_size: 0,
+            call_root_count: 0,
+        };
+    }
+
+    let mut key_to_idx: HashMap<&Key, usize> = HashMap::with_capacity(n);
+    for (i, node) in nodes.iter().enumerate() {
+        key_to_idx.insert(&node.key, i);
+    }
+
+    let mut pc_groups: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (i, node) in nodes.iter().enumerate() {
+        pc_groups.entry(node.key.pc).or_default().push(i);
+    }
+
+    let mut call_roots: HashSet<usize> = HashSet::new();
+    if let Some(&entry_idx) = key_to_idx.get(entry) {
+        call_roots.insert(entry_idx);
+    }
+    for &init_pc in init_array {
+        let k = Key {
+            pc: init_pc,
+            context: Vec::new(),
+        };
+        if let Some(&idx) = key_to_idx.get(&k) {
+            call_roots.insert(idx);
+        }
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        if node.is_call_root {
+            call_roots.insert(i);
+        }
+    }
+
+    if max_blocks_per_region == 0 || n <= max_blocks_per_region {
+        let indices: Vec<usize> = (0..n).collect();
+        let entry_pcs: Vec<u64> = nodes
+            .iter()
+            .map(|b| b.key.pc)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut key_to_region = HashMap::with_capacity(n);
+        for node in nodes {
+            key_to_region.insert(node.key.clone(), 0);
+        }
+        return RegionPlan {
+            regions: vec![CompilationRegion {
+                id: 0,
+                block_indices: indices,
+                entry_pcs,
+                content_hash: 0,
+            }],
+            key_to_region,
+            scc_count: 1,
+            max_scc_size: n,
+            call_root_count: call_roots.len(),
+        };
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, node) in nodes.iter().enumerate() {
+        for succ in &node.successors {
+            if let Some(&j) = key_to_idx.get(succ) {
+                adj[i].push(j);
+            }
+        }
+    }
+    for group in pc_groups.values() {
+        if group.len() > 1 {
+            for w in group.windows(2) {
+                adj[w[0]].push(w[1]);
+                adj[w[1]].push(w[0]);
+            }
+        }
+    }
+    for edges in &mut adj {
+        edges.sort_unstable();
+        edges.dedup();
+    }
+
+    let sccs = tarjan_scc(&adj);
+    let scc_count = sccs.len();
+    let max_scc_size = sccs.iter().map(Vec::len).max().unwrap_or(0);
+
+    // Pack SCCs in reverse (topological) order into bounded regions, splitting at call roots.
+    let mut regions: Vec<CompilationRegion> = Vec::new();
+    let mut cur_indices: Vec<usize> = Vec::new();
+    let flush_region = |cur: &mut Vec<usize>, regions: &mut Vec<CompilationRegion>| {
+        if cur.is_empty() {
+            return;
+        }
+        cur.sort_unstable();
+        cur.dedup();
+        let entry_pcs: Vec<u64> = cur
+            .iter()
+            .map(|&idx| nodes[idx].key.pc)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let id = regions.len();
+        regions.push(CompilationRegion {
+            id,
+            block_indices: std::mem::take(cur),
+            entry_pcs,
+            content_hash: 0,
+        });
+    };
+
+    for scc in sccs.into_iter().rev() {
+        let scc_has_root = scc.iter().any(|idx| call_roots.contains(idx));
+        if !cur_indices.is_empty()
+            && (cur_indices.len() + scc.len() > max_blocks_per_region
+                || (scc_has_root && cur_indices.len() >= max_blocks_per_region / 2))
+        {
+            flush_region(&mut cur_indices, &mut regions);
+        }
+        cur_indices.extend(scc);
+    }
+    flush_region(&mut cur_indices, &mut regions);
+
+    let mut key_to_region = HashMap::with_capacity(n);
+    for r in &regions {
+        for &idx in &r.block_indices {
+            key_to_region.insert(nodes[idx].key.clone(), r.id);
+        }
+    }
+
+    RegionPlan {
+        regions,
+        key_to_region,
+        scc_count,
+        max_scc_size,
+        call_root_count: call_roots.len(),
+    }
+}
+
+#[cfg(test)]
+mod isa_profile_tests {
+    use super::*;
+    use crate::cranelift_backend::velocity_region_cache_key_for_isa;
+
+    #[test]
+    fn isa_profile_isolates_region_cache_keys() {
+        let profiles = [
+            IsaProfile::x86_64_linux(),
+            IsaProfile::x86_64_pe(),
+            IsaProfile::i386_linux(),
+            IsaProfile::i386_pe(),
+            IsaProfile::aarch64_linux(),
+            IsaProfile::riscv64_linux(),
+        ];
+        let mut keys = std::collections::BTreeSet::new();
+        for prof in &profiles {
+            let k = velocity_region_cache_key_for_isa(
+                prof,
+                "aarch64-unknown-linux-musl",
+                "speed",
+                0,
+                0xdead_beef_cafe_babe,
+            );
+            assert!(
+                keys.insert(k.clone()),
+                "duplicate region cache key {k} for ISA {}",
+                prof.cache_tag()
+            );
+        }
+        assert_eq!(keys.len(), profiles.len());
     }
 }

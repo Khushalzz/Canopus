@@ -121,6 +121,8 @@ fn sample_program() -> Program {
         external_stubs: vec![],
         guest_imports: vec![],
         init_array: vec![],
+        initial_fs_base: 0,
+        plugin_modules: vec![],
     }
 }
 

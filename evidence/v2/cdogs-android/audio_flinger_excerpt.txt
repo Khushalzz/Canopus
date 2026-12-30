@@ -1,0 +1,55 @@
+  2661  10272  com.qualcomm.qti.telephonyservice
+  2663  10230  com.dolby.daxservice
+  4115  10131  com.motorola.dynamicvolume
+ 10606  10161  com.motorola.motodisplay
+ 22022  10333  dev.chimera.cdogs
+ 24990   1041  audioserver
+Global session refs:
+  session  cnt     pid    uid  name
+     5961    1   24990   1041  audioserver
+--
+  Thread throttle time (msecs): 0
+  AudioMixer tracks: 55 
+  Master mono: off
+  Master balance: 0.000000 (0.000000)
+  FastMixer thread 0xb400007616a8c020 tid=25017  FastMixer command=MIX_WRITE writeSequence=12353 framesWritten=1185792
+            numTracks=1 writeErrors=0 underruns=0 overruns=0
+            sampleRate=48000 frameCount=192 measuredWarmup=62.2 ms, warmupCycles=4
+            mixPeriod=4.00 ms latency=21.00 ms
+  FastMixer Timestamp stats: n=6172 disc=0 cold=1 nRdy=0 err=0 rate=1 jitterMs(ave=-4.22465e-05 std=0.127759 min=-0.72026 max=0.701302) localSR(47997.4, 1.18126e-07) correctedJitterMs(ave=7.45377e-05 std=0.00861852 min=-0.0224483 max=0.0337503)
+--
+  Distribution of mix cycle times in ms for the tails (> ~3 stddev outliers):
+    left tail: mean=2.49 min=2.24 max=2.77 stddev=0.21
+    right tail: mean=5.64 min=5.48 max=5.88 stddev=0.15
+  Fast tracks: sMaxFastTracks=8 activeMask=0x1
+  Index Active Full Partial Empty  Recent Ready    Written
+      0    yes   29       0     0    full  2496    1185024
+      1     no    0       0     0    full     0          0
+      2     no    0       0     0    full     0          0
+      3     no    0       0     0    full     0          0
+--
+  Thread throttle time (msecs): 0
+  AudioMixer tracks: 
+  Master mono: off
+  Master balance: 0.000000 (0.000000)
+  FastMixer thread 0xb400007616bac050 tid=25025  FastMixer command=COLD_IDLE writeSequence=0 framesWritten=0
+            numTracks=0 writeErrors=0 underruns=0 overruns=0
+            sampleRate=0 frameCount=0 measuredWarmup=0 ms, warmupCycles=0
+            mixPeriod=nan ms latency=0.00 ms
+  FastMixer Timestamp stats: n=0 disc=0 cold=0 nRdy=0 err=0 jitterMs(unavail) localSR(nan, nan) correctedJitterMs(unavail)
+  No FastMixer statistics available currently
+  Fast tracks: sMaxFastTracks=8 activeMask=0
+  Index Active Full Partial Empty  Recent Ready    Written
+      0     no    0       0     0    full     0          0
+      1     no    0       0     0    full     0          0
+      2     no    0       0     0    full     0          0
+      3     no    0       0     0    full     0          0
+--
+  Thread throttle time (msecs): 0
+  AudioMixer tracks: 
+  Master mono: off
+  Master balance: 0.000000 (0.000000)
+  FastMixer thread 0xb400007616c6c070 tid=25027  FastMixer command=COLD_IDLE writeSequence=0 framesWritten=0
+            numTracks=0 writeErrors=0 underruns=0 overruns=0
+            sampleRate=0 frameCount=0 measuredWarmup=0 ms, warmupCycles=0
+            mixPeriod=nan ms latency=0.00 ms

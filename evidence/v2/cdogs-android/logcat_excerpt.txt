@@ -1,0 +1,24 @@
+22022
+--------- beginning of main
+12-29 22:14:17.661 22022 22036 W AudioSystem: AudioPolicyService server died!
+12-29 22:14:17.664 22022 22267 W AudioTrack: restoreTrack_l(25): dead IAudioTrack, PCM, creating a new one from obtainBuffer()
+12-29 22:14:17.664 22022 22560 E AudioSystem-JNI: Command failed for android_media_AudioSystem_error_callback: -32
+12-29 22:14:17.664 22022 22560 W AudioSystem: AudioFlinger server died!
+12-29 22:14:17.666 22022 22121 I ServiceManager: Waiting for service 'media.audio_policy' on '/dev/binder'...
+12-29 22:14:19.668 22022 22121 I ServiceManager: Waiting for service 'media.audio_policy' on '/dev/binder' successful after waiting 2002ms
+12-29 22:14:19.677 22022 22121 I BpBinder: onLastStrongRef automatically unlinking death recipients: <uncached descriptor>
+12-29 22:14:20.252 22022 22267 D AudioTrack: createTrack_l(25): AUDIO_OUTPUT_FLAG_FAST denied by server; frameCount 2658 -> 2658
+12-29 22:14:20.264 22022 22267 D AudioTrack: releaseBuffer is no-op due to IAudioTrack sequence mismatch 2 != 3
+12-29 22:14:24.484 22022 22022 V SDL     : surfaceChanged()
+12-29 22:14:24.485 22022 22022 V SDL     : Window size: 2460x1080
+12-29 22:14:24.485 22022 22022 V SDL     : Device size: 2460x1080
+12-29 22:14:32.382 22022 22125 I CanopusStdio: 20261229-221432 INFO  [MAIN ] [campaigns.c:317] CampaignSeedRandom(): Seeding with 0
+12-29 22:14:32.765 22022 22022 V SDL     : onWindowFocusChanged(): false
+12-29 22:14:32.769 22022 22022 V SDL     : nativeFocusChanged()
+12-29 22:14:33.436 22022 22022 V SDL     : onPause()
+12-29 22:14:33.446 22022 22022 V SDL     : surfaceDestroyed()
+12-29 22:14:33.446 22022 22022 V SDL     : nativePause()
+12-29 22:14:33.951 22022 24987 D v.chimera.cdog: TrackPlayerBase::~TrackPlayerBase()
+12-29 22:14:33.952 22022 24987 D v.chimera.cdog: PlayerBase::~PlayerBase()
+12-29 22:14:34.415 22022 22022 V SDL     : onStop()
+12-29 22:14:44.390 22022 22125 I CanopusStdio: 20261229-221444 INFO  [MAIN ] [player.c:118] PlayerDataAddOrUpdate(): update player UID(0) maxHealth(150) excessHealth(300)  HP(150)

@@ -7,7 +7,9 @@
 //! with zero `unsafe` code (`#![forbid(unsafe_code)]`).
 
 use crate::loader::{BinaryFormat, LoadedImage};
-use chimera_ir::{ExternalStub, GuestGlobalImport, Segment, StubAbi};
+use chimera_ir::{
+    ExternalStub, GuestGlobalImport, GuestPluginExport, GuestPluginModule, Segment, StubAbi,
+};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,11 +33,13 @@ pub const GUEST_SO_ALIGN: u64 = 0x1_0000;
 pub const DEFAULT_PIE_BASE: u64 = 0x0040_0000;
 
 /// Canonical native-bridge shared library sonames.
-pub const BRIDGED_NATIVE_LIBS: [&str; 7] = [
+pub const BRIDGED_NATIVE_LIBS: [&str; 9] = [
     "libc.so.6",
     "libm.so.6",
     "libpthread.so.0",
     "libdl.so.2",
+    "ld-linux-x86-64.so.2",
+    "ld-linux-aarch64.so.1",
     "libSDL2-2.0.so.0",
     "libSDL2_mixer-2.0.so.0",
     "libvulkan.so.1",
@@ -48,12 +52,15 @@ const ELFDATA2LSB: u8 = 1;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 62;
+const EM_AARCH64: u16 = 183;
 const SHN_UNDEF: u16 = 0;
 
 // Program header types.
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
+const PT_TLS: u32 = 7;
+const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
 
 // Dynamic tags.
 const DT_NULL: i64 = 0;
@@ -81,6 +88,8 @@ const DT_FINI_ARRAYSZ: i64 = 28;
 const DT_RUNPATH: i64 = 29;
 const DT_GNU_HASH: i64 = 0x6fff_fef5;
 const DT_VERSYM: i64 = 0x6fff_fff0;
+const DT_VERDEF: i64 = 0x6fff_fffc;
+const DT_VERDEFNUM: i64 = 0x6fff_fffd;
 const DT_VERNEED: i64 = 0x6fff_fffe;
 const DT_VERNEEDNUM: i64 = 0x6fff_ffff;
 
@@ -91,12 +100,23 @@ pub const R_X86_64_COPY: u32 = 5;
 pub const R_X86_64_GLOB_DAT: u32 = 6;
 pub const R_X86_64_JUMP_SLOT: u32 = 7;
 pub const R_X86_64_RELATIVE: u32 = 8;
+pub const R_X86_64_DTPMOD64: u32 = 16;
+pub const R_X86_64_DTPOFF64: u32 = 17;
+pub const R_X86_64_TPOFF64: u32 = 18;
 pub const R_X86_64_IRELATIVE: u32 = 37;
+pub const R_AARCH64_NONE: u32 = 0;
+pub const R_AARCH64_ABS64: u32 = 257;
+pub const R_AARCH64_COPY: u32 = 1024;
+pub const R_AARCH64_GLOB_DAT: u32 = 1025;
+pub const R_AARCH64_JUMP_SLOT: u32 = 1026;
+pub const R_AARCH64_RELATIVE: u32 = 1027;
+pub const R_AARCH64_IRELATIVE: u32 = 1032;
 
 // Symbol binding and type.
 pub const STB_LOCAL: u8 = 0;
 pub const STB_GLOBAL: u8 = 1;
 pub const STB_WEAK: u8 = 2;
+pub const STB_GNU_UNIQUE: u8 = 10;
 pub const STT_NOTYPE: u8 = 0;
 pub const STT_OBJECT: u8 = 1;
 pub const STT_FUNC: u8 = 2;
@@ -166,6 +186,8 @@ pub struct DynLoadConfig {
     pub guest_so_base: u64,
     /// Exclusive end VA of the guest-to-guest `.so` arena.
     pub guest_so_end: u64,
+    /// Precompiled guest plugin DSOs loaded for runtime `dlopen`/`dlsym`/`dlclose`.
+    pub plugin_dsos: Vec<PathBuf>,
 }
 
 impl Default for DynLoadConfig {
@@ -179,6 +201,7 @@ impl Default for DynLoadConfig {
             pie_base: DEFAULT_PIE_BASE,
             guest_so_base: GUEST_SO_BASE,
             guest_so_end: GUEST_SO_END,
+            plugin_dsos: Vec::new(),
         }
     }
 }
@@ -201,6 +224,8 @@ pub struct ElfDynSym {
     pub version: Option<String>,
     /// Library soname owning `version` in `DT_VERNEED`, if known.
     pub version_lib: Option<String>,
+    /// True when the GNU `.gnu.version` hidden bit (`0x8000`) is set.
+    pub version_hidden: bool,
     pub value: u64,
     pub size: u64,
     pub bind: u8,
@@ -216,7 +241,8 @@ impl ElfDynSym {
 
     /// True if this symbol is exported for dynamic lookup.
     pub fn is_exported(&self) -> bool {
-        self.is_defined() && (self.bind == STB_GLOBAL || self.bind == STB_WEAK)
+        self.is_defined()
+            && (self.bind == STB_GLOBAL || self.bind == STB_WEAK || self.bind == STB_GNU_UNIQUE)
     }
 
     /// True if this is a weak binding (`STB_WEAK`).
@@ -237,6 +263,7 @@ pub struct ElfRela {
 /// Parsed dynamic metadata for a single ELF64 x86-64 module.
 #[derive(Debug, Clone)]
 pub struct DynElfInfo {
+    pub e_machine: u16,
     pub is_shared_object: bool,
     pub entry_pc: u64,
     pub interp: Option<String>,
@@ -253,6 +280,10 @@ pub struct DynElfInfo {
     pub fini_array_sz: u64,
     pub init_array: Vec<u64>,
     pub fini_array: Vec<u64>,
+    /// Optional ELF PT_TLS template: (init_bytes, memsz, align).
+    pub tls_template: Option<(Vec<u8>, u64, u64)>,
+    /// Optional ELF PT_GNU_EH_FRAME header: (relocated_va, memsz).
+    pub eh_frame_hdr: Option<(u64, u64)>,
     pub has_gnu_hash: bool,
     pub has_sysv_hash: bool,
     pub syms: Vec<ElfDynSym>,
@@ -311,6 +342,7 @@ pub struct GuestLibrary {
     pub segments: Vec<Segment>,
     pub init_array: Vec<u64>,
     pub fini_array: Vec<u64>,
+    pub eh_frame_hdr: Option<(u64, u64)>,
     pub exported_symbols: BTreeMap<String, u64>,
 }
 
@@ -339,6 +371,10 @@ pub struct ResolvedDynClosure {
     pub stub_map: BTreeMap<u64, (String, String)>,
     /// Map from PLT thunk guest VA to resolved native-bridge stub VA.
     pub plt_stub_map: BTreeMap<u64, u64>,
+    /// Initial Variant-II static TLS thread pointer (`fs_base`), or 0 if no PT_TLS.
+    pub initial_fs_base: u64,
+    /// AOT-precompiled guest plugin DSOs available to runtime `dlopen`/`dlsym`/`dlclose`.
+    pub plugin_modules: Vec<GuestPluginModule>,
 }
 
 /// Return true if `va` lies inside `[0x7100_0000, 0x7110_0000)`.
@@ -620,10 +656,13 @@ impl SysvHashTable {
 /// Raw parsed ELF64 module prior to relocation.
 struct RawDynModule {
     is_shared_object: bool,
+    e_machine: u16,
     e_entry: u64,
     ph_loads: Vec<(u64, u64, u64, u8, Vec<u8>)>, // (p_vaddr, p_memsz, p_align, flags, file_bytes)
     pt_dynamic: Option<(u64, u64)>,              // (p_offset, p_filesz)
     pt_interp: Option<(u64, u64)>,               // (p_offset, p_filesz)
+    pt_tls: Option<(Vec<u8>, u64, u64)>,         // (init_bytes, memsz, align)
+    pt_eh_frame: Option<(u64, u64)>,             // (vaddr, memsz)
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
@@ -778,9 +817,9 @@ fn parse_raw_elf64(bytes: &[u8]) -> Result<RawDynModule, DynElfError> {
         read_u16_le(bytes, 16).ok_or_else(|| DynElfError::InvalidElf("truncated e_type".into()))?;
     let e_machine = read_u16_le(bytes, 18)
         .ok_or_else(|| DynElfError::InvalidElf("truncated e_machine".into()))?;
-    if e_machine != EM_X86_64 {
+    if e_machine != EM_X86_64 && e_machine != EM_AARCH64 {
         return Err(DynElfError::Unsupported(format!(
-            "expected EM_X86_64 (62), got {e_machine}"
+            "expected EM_X86_64 (62) or EM_AARCH64 (183), got {e_machine}"
         )));
     }
     let is_shared_object = match e_type {
@@ -812,6 +851,8 @@ fn parse_raw_elf64(bytes: &[u8]) -> Result<RawDynModule, DynElfError> {
     let mut ph_loads = Vec::new();
     let mut pt_dynamic = None;
     let mut pt_interp = None;
+    let mut pt_tls = None;
+    let mut pt_eh_frame = None;
 
     for i in 0..e_phnum {
         let off = (e_phoff as usize)
@@ -855,6 +896,19 @@ fn parse_raw_elf64(bytes: &[u8]) -> Result<RawDynModule, DynElfError> {
             PT_INTERP => {
                 pt_interp = Some((p_offset, p_filesz));
             }
+            PT_TLS => {
+                let fend = p_offset
+                    .checked_add(p_filesz)
+                    .ok_or_else(|| DynElfError::InvalidElf("PT_TLS file range overflow".into()))?;
+                if fend as usize > bytes.len() {
+                    return Err(DynElfError::InvalidElf("PT_TLS exceeds file size".into()));
+                }
+                let tdata = bytes[p_offset as usize..fend as usize].to_vec();
+                pt_tls = Some((tdata, p_memsz, p_align.max(1)));
+            }
+            PT_GNU_EH_FRAME => {
+                pt_eh_frame = Some((p_vaddr, p_memsz));
+            }
             _ => {}
         }
     }
@@ -867,10 +921,13 @@ fn parse_raw_elf64(bytes: &[u8]) -> Result<RawDynModule, DynElfError> {
 
     Ok(RawDynModule {
         is_shared_object,
+        e_machine,
         e_entry,
         ph_loads,
         pt_dynamic,
         pt_interp,
+        pt_tls,
+        pt_eh_frame,
     })
 }
 
@@ -970,6 +1027,46 @@ fn parse_verneed_map(
         cur = cur
             .checked_add(u64::from(vn_next))
             .ok_or_else(|| DynElfError::MalformedDynamic("DT_VERNEED next overflow".into()))?;
+    }
+    Ok(map)
+}
+
+fn parse_verdef_map(
+    segs: &[Segment],
+    verdef_va: u64,
+    verdef_num: u64,
+    strtab_va: u64,
+    strsz: u64,
+) -> Result<BTreeMap<u16, String>, DynElfError> {
+    let mut map = BTreeMap::new();
+    let mut cur = verdef_va;
+    for i in 0..verdef_num {
+        if i as usize >= MAX_VER_ENTRIES {
+            break;
+        }
+        let vd_ndx = read_u16_va(segs, cur + 4)
+            .ok_or_else(|| DynElfError::MalformedDynamic("truncated DT_VERDEF ndx".into()))?;
+        let vd_cnt = read_u16_va(segs, cur + 6)
+            .ok_or_else(|| DynElfError::MalformedDynamic("truncated DT_VERDEF cnt".into()))?;
+        let vd_aux = read_u32_va(segs, cur + 12)
+            .ok_or_else(|| DynElfError::MalformedDynamic("truncated DT_VERDEF aux".into()))?;
+        let vd_next = read_u32_va(segs, cur + 16)
+            .ok_or_else(|| DynElfError::MalformedDynamic("truncated DT_VERDEF next".into()))?;
+        if vd_cnt > 0 {
+            let aux_va = cur
+                .checked_add(u64::from(vd_aux))
+                .ok_or_else(|| DynElfError::MalformedDynamic("DT_VERDEF aux overflow".into()))?;
+            let vda_name = read_u32_va(segs, aux_va)
+                .ok_or_else(|| DynElfError::MalformedDynamic("truncated Verdaux name".into()))?;
+            let ver_name = read_strtab_entry(segs, strtab_va, strsz, u64::from(vda_name))?;
+            map.insert(vd_ndx & 0x7fff, ver_name);
+        }
+        if vd_next == 0 {
+            break;
+        }
+        cur = cur
+            .checked_add(u64::from(vd_next))
+            .ok_or_else(|| DynElfError::MalformedDynamic("DT_VERDEF next overflow".into()))?;
     }
     Ok(map)
 }
@@ -1076,6 +1173,8 @@ fn parse_dyn_info_with_bias(
     let mut versym_va = None;
     let mut verneed_va = None;
     let mut verneed_num = 0u64;
+    let mut verdef_va = None;
+    let mut verdef_num = 0u64;
 
     let bias_va = |v: u64| v.wrapping_add(load_bias);
 
@@ -1113,6 +1212,8 @@ fn parse_dyn_info_with_bias(
             DT_VERSYM => versym_va = Some(bias_va(val)),
             DT_VERNEED => verneed_va = Some(bias_va(val)),
             DT_VERNEEDNUM => verneed_num = val,
+            DT_VERDEF => verdef_va = Some(bias_va(val)),
+            DT_VERDEFNUM => verdef_num = val,
             _ => {}
         }
     }
@@ -1198,6 +1299,10 @@ fn parse_dyn_info_with_bias(
         (Some(va), n) if n > 0 => parse_verneed_map(&segments, va, n, strtab_va, strsz)?,
         _ => BTreeMap::new(),
     };
+    let verdef_map = match (verdef_va, verdef_num) {
+        (Some(va), n) if n > 0 => parse_verdef_map(&segments, va, n, strtab_va, strsz)?,
+        _ => BTreeMap::new(),
+    };
 
     let mut syms = Vec::with_capacity(sym_count);
     for idx in 0..sym_count {
@@ -1222,19 +1327,26 @@ fn parse_dyn_info_with_bias(
         };
         let name = strip_symbol_version(&raw_name).to_string();
 
-        let (version, version_lib) = if let Some(vs_va) = versym_va {
+        let (version, version_lib, version_hidden) = if let Some(vs_va) = versym_va {
             if let Some(raw_ver) = read_u16_va(&segments, vs_va + (idx as u64) * 2) {
                 let ver_idx = raw_ver & 0x7fff;
-                if let Some((lib, ver)) = verneed_map.get(&ver_idx) {
-                    (Some(ver.clone()), Some(lib.clone()))
+                let hidden = (raw_ver & 0x8000) != 0;
+                if st_shndx != SHN_UNDEF {
+                    if let Some(ver) = verdef_map.get(&ver_idx) {
+                        (Some(ver.clone()), soname.clone(), hidden)
+                    } else {
+                        (None, None, hidden)
+                    }
+                } else if let Some((lib, ver)) = verneed_map.get(&ver_idx) {
+                    (Some(ver.clone()), Some(lib.clone()), hidden)
                 } else {
-                    (None, None)
+                    (None, None, hidden)
                 }
             } else {
-                (None, None)
+                (None, None, false)
             }
         } else {
-            (None, None)
+            (None, None, false)
         };
 
         syms.push(ElfDynSym {
@@ -1243,6 +1355,7 @@ fn parse_dyn_info_with_bias(
             name,
             version,
             version_lib,
+            version_hidden,
             value: st_value,
             size: st_size,
             bind: st_info >> 4,
@@ -1262,6 +1375,7 @@ fn parse_dyn_info_with_bias(
 
     Ok(DynElfInfo {
         is_shared_object: raw.is_shared_object,
+        e_machine: raw.e_machine,
         entry_pc: raw.e_entry.wrapping_add(load_bias),
         interp,
         soname,
@@ -1277,6 +1391,8 @@ fn parse_dyn_info_with_bias(
         fini_array_sz,
         init_array,
         fini_array,
+        tls_template: raw.pt_tls.clone(),
+        eh_frame_hdr: raw.pt_eh_frame.map(|(v, sz)| (bias_va(v), sz)),
         has_gnu_hash: gnu_hash.is_some(),
         has_sysv_hash: sysv_hash.is_some(),
         syms,
@@ -1385,7 +1501,10 @@ fn infer_bridged_library(sym: &ElfDynSym, bridged_needed: &[String]) -> String {
             return l;
         }
     }
-    if matches!(name, "dlopen" | "dlsym" | "dlclose" | "dlerror" | "dladdr") {
+    if matches!(
+        name,
+        "dlopen" | "dlsym" | "dlvsym" | "dlclose" | "dlerror" | "dladdr"
+    ) {
         if let Some(l) = pick("libdl.so.2") {
             return l;
         }
@@ -1420,6 +1539,14 @@ fn infer_bridged_library(sym: &ElfDynSym, bridged_needed: &[String]) -> String {
     ) {
         if let Some(l) = pick("libm.so.6") {
             return l;
+        }
+    }
+    if sym.version_lib.is_none() {
+        if let Some(custom) = bridged_needed
+            .iter()
+            .find(|b| !is_bridged_native_lib(b.as_str()))
+        {
+            return custom.clone();
         }
     }
     if let Some(l) = pick("libc.so.6") {
@@ -1500,6 +1627,7 @@ struct LoadedModuleWork {
     min_va: u64,
     max_va: u64,
     info: DynElfInfo,
+    is_plugin: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1566,6 +1694,7 @@ pub fn resolve_dyn_closure(
         min_va: root_min,
         max_va: root_max,
         info: root_info,
+        is_plugin: false,
     }];
 
     let mut bridged_libraries: Vec<String> = Vec::new();
@@ -1657,12 +1786,142 @@ pub fn resolve_dyn_closure(
             min_va: next_guest_va,
             max_va: placed_end,
             info: so_info,
+            is_plugin: false,
         });
         next_guest_va = placed_end;
     }
 
-    // Build global symbol table in ELF load order (root first, then guest .so modules).
+    // Load AOT-precompiled guest plugin DSOs (--plugin-dso) into the unified guest VA space.
+    for plugin_path in &cfg.plugin_dsos {
+        let p_bytes = fs::read(plugin_path).map_err(|source| DynElfError::Io {
+            path: plugin_path.display().to_string(),
+            source,
+        })?;
+        let raw_p = parse_raw_elf64(&p_bytes)?;
+        if !raw_p.is_shared_object {
+            return Err(DynElfError::Unsupported(format!(
+                "plugin `{}` is not an ET_DYN shared object",
+                plugin_path.display()
+            )));
+        }
+        next_guest_va = align_up(next_guest_va, GUEST_SO_ALIGN).ok_or_else(|| {
+            DynElfError::GuestSpaceExhausted {
+                library: plugin_path.display().to_string(),
+            }
+        })?;
+        let (min_raw, max_raw) = module_va_span(&raw_p)?;
+        let span = max_raw - min_raw;
+        let placed_end =
+            next_guest_va
+                .checked_add(span)
+                .ok_or_else(|| DynElfError::GuestSpaceExhausted {
+                    library: plugin_path.display().to_string(),
+                })?;
+        if placed_end > cfg.guest_so_end {
+            return Err(DynElfError::GuestSpaceExhausted {
+                library: plugin_path.display().to_string(),
+            });
+        }
+        let load_bias = next_guest_va.wrapping_sub(min_raw);
+        let p_info = parse_dyn_info_with_bias(&p_bytes, &raw_p, load_bias)?;
+        let p_name = p_info.soname.clone().unwrap_or_else(|| {
+            plugin_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| plugin_path.display().to_string())
+        });
+        let p_dir = plugin_path.parent();
+        let child_search = expand_search_paths(
+            &cfg.search_paths,
+            p_dir,
+            p_info.rpath.as_deref(),
+            p_info.runpath.as_deref(),
+        );
+        for dep in &p_info.needed {
+            queue.push_back((dep.clone(), p_name.clone(), child_search.clone()));
+        }
+        if let Some(soname) = &p_info.soname {
+            loaded_guest_set.insert(soname.clone());
+        }
+        loaded_guest_set.insert(p_name.clone());
+        modules.push(LoadedModuleWork {
+            name: p_name,
+            path: Some(plugin_path.clone()),
+            load_bias,
+            min_va: next_guest_va,
+            max_va: placed_end,
+            info: p_info,
+            is_plugin: true,
+        });
+        next_guest_va = placed_end;
+
+        while let Some((needed, required_by, search_dirs)) = queue.pop_front() {
+            if cfg.is_bridged(&needed) {
+                if bridged_set.insert(needed.clone()) {
+                    bridged_libraries.push(needed);
+                }
+                continue;
+            }
+            if loaded_guest_set.contains(&needed) {
+                continue;
+            }
+            let found_path = search_dirs
+                .iter()
+                .map(|d| d.join(&needed))
+                .find(|cand| cand.is_file())
+                .ok_or_else(|| DynElfError::MissingLibrary {
+                    needed: needed.clone(),
+                    required_by: required_by.clone(),
+                })?;
+            let so_bytes = fs::read(&found_path).map_err(|source| DynElfError::Io {
+                path: found_path.display().to_string(),
+                source,
+            })?;
+            let raw_so = parse_raw_elf64(&so_bytes)?;
+            next_guest_va = align_up(next_guest_va, GUEST_SO_ALIGN).ok_or_else(|| {
+                DynElfError::GuestSpaceExhausted {
+                    library: needed.clone(),
+                }
+            })?;
+            let (dmin, dmax) = module_va_span(&raw_so)?;
+            let dspan = dmax - dmin;
+            let dend = next_guest_va.checked_add(dspan).ok_or_else(|| {
+                DynElfError::GuestSpaceExhausted {
+                    library: needed.clone(),
+                }
+            })?;
+            let dbias = next_guest_va.wrapping_sub(dmin);
+            let dinfo = parse_dyn_info_with_bias(&so_bytes, &raw_so, dbias)?;
+            let dsearch = expand_search_paths(
+                &cfg.search_paths,
+                found_path.parent(),
+                dinfo.rpath.as_deref(),
+                dinfo.runpath.as_deref(),
+            );
+            for dep in &dinfo.needed {
+                queue.push_back((dep.clone(), needed.clone(), dsearch.clone()));
+            }
+            if let Some(soname) = &dinfo.soname {
+                loaded_guest_set.insert(soname.clone());
+            }
+            loaded_guest_set.insert(needed.clone());
+            modules.push(LoadedModuleWork {
+                name: needed,
+                path: Some(found_path),
+                load_bias: dbias,
+                min_va: next_guest_va,
+                max_va: dend,
+                info: dinfo,
+                is_plugin: false,
+            });
+            next_guest_va = dend;
+        }
+    }
+
+    // Build global symbol tables (unversioned default + GNU versioned) in ELF load order.
     let mut global_exports: BTreeMap<String, ExportedDef> = BTreeMap::new();
+    let mut global_exports_versioned: BTreeMap<(String, String), ExportedDef> = BTreeMap::new();
+    let is_strong = |bind: u8| bind == STB_GLOBAL || bind == STB_GNU_UNIQUE;
     for m in &modules {
         for sym in &m.info.syms {
             if !sym.is_exported() || sym.name.is_empty() {
@@ -1670,14 +1929,30 @@ pub fn resolve_dyn_closure(
             }
             let va = sym.value.wrapping_add(m.load_bias);
             let candidate = ExportedDef { va, bind: sym.bind };
-            match global_exports.get(&sym.name) {
-                None => {
-                    global_exports.insert(sym.name.clone(), candidate);
+            if let Some(ref ver) = sym.version {
+                let vkey = (sym.name.clone(), ver.clone());
+                match global_exports_versioned.get(&vkey) {
+                    None => {
+                        global_exports_versioned.insert(vkey, candidate);
+                    }
+                    Some(existing) if existing.bind == STB_WEAK && is_strong(sym.bind) => {
+                        global_exports_versioned.insert(vkey, candidate);
+                    }
+                    Some(_) => {}
                 }
-                Some(existing) if existing.bind == STB_WEAK && sym.bind == STB_GLOBAL => {
-                    global_exports.insert(sym.name.clone(), candidate);
+            }
+            if !sym.version_hidden {
+                match global_exports.get(&sym.name) {
+                    None => {
+                        global_exports.insert(sym.name.clone(), candidate);
+                    }
+                    Some(existing) if existing.bind == STB_WEAK && is_strong(sym.bind) => {
+                        global_exports.insert(sym.name.clone(), candidate);
+                    }
+                    Some(_) => {}
                 }
-                Some(_) => {}
+            } else {
+                global_exports.entry(sym.name.clone()).or_insert(candidate);
             }
         }
     }
@@ -1689,6 +1964,7 @@ pub fn resolve_dyn_closure(
     let mut unresolved_weak: Vec<String> = Vec::new();
     let mut weak_seen: BTreeSet<String> = BTreeSet::new();
     let mut next_stub_va = LINUX_DYN_STUB_BASE;
+    let root_is_aarch64 = modules[0].info.e_machine == EM_AARCH64;
 
     let alloc_stub = |sym: &ElfDynSym,
                       bridged: &[String],
@@ -1714,7 +1990,11 @@ pub fn resolve_dyn_closure(
         smap.insert(va, key);
         stubs.push(ExternalStub {
             stub_va: va,
-            abi: StubAbi::Sysv,
+            abi: if root_is_aarch64 {
+                StubAbi::Aapcs64
+            } else {
+                StubAbi::Sysv
+            },
             library: lib,
             symbol: sym.name.clone(),
             arg_count,
@@ -1725,6 +2005,55 @@ pub fn resolve_dyn_closure(
     };
 
     // Apply relocations across root and all guest .so modules.
+    // Build x86-64 Variant-II static TLS layout across all loaded modules with PT_TLS.
+    let mut tls_tp_offsets: Vec<Option<i64>> = vec![None; modules.len()];
+    let mut total_tls_size: u64 = 0;
+    for (idx, m) in modules.iter().enumerate() {
+        if let Some((_, memsz, align)) = &m.info.tls_template {
+            let al = (*align).max(1);
+            total_tls_size = (total_tls_size + *memsz + al - 1) & !(al - 1);
+            tls_tp_offsets[idx] = Some(-(total_tls_size as i64));
+        }
+    }
+    let mut static_tls_segment: Option<Segment> = None;
+    let mut initial_fs_base: u64 = 0;
+    if total_tls_size > 0 {
+        let tls_block_aligned = (total_tls_size + 0xfff) & !0xfff;
+        let max_mod_va = modules
+            .iter()
+            .map(|m| m.max_va)
+            .max()
+            .unwrap_or(0x4000_0000);
+        let tls_seg_va = ((max_mod_va + 0x10000) + 0xfff) & !0xfff;
+        let tp_va = tls_seg_va + tls_block_aligned;
+        let total_seg_len = (tls_block_aligned + 4096) as usize;
+        let mut buf = vec![0u8; total_seg_len];
+        for (idx, m) in modules.iter().enumerate() {
+            if let (Some(tp_off), Some((tdata, _, _))) = (tls_tp_offsets[idx], &m.info.tls_template)
+            {
+                let start = (tls_block_aligned as i64 + tp_off) as usize;
+                let end = start + tdata.len();
+                if end <= buf.len() {
+                    buf[start..end].copy_from_slice(tdata);
+                }
+            }
+        }
+        // Populate Variant-II TCB at tp_va: self-pointer (+0x00), stack canary (+0x28), pointer guard (+0x30).
+        let tcb_off = tls_block_aligned as usize;
+        buf[tcb_off..tcb_off + 8].copy_from_slice(&tp_va.to_le_bytes());
+        buf[tcb_off + 0x28..tcb_off + 0x30]
+            .copy_from_slice(&0x5A3C_9E1F_7B2D_4800u64.to_le_bytes());
+        buf[tcb_off + 0x30..tcb_off + 0x38]
+            .copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        static_tls_segment = Some(Segment {
+            vaddr: tls_seg_va,
+            memsz: total_seg_len as u64,
+            data: buf,
+            flags: 6, // PF_R | PF_W
+        });
+        initial_fs_base = tp_va;
+    }
+
     // We snapshot immutable segment slices from guest modules to satisfy R_X86_64_COPY cleanly.
     let copy_sources: Vec<Vec<Segment>> = modules.iter().map(|m| m.info.segments.clone()).collect();
 
@@ -1743,7 +2072,7 @@ pub fn resolve_dyn_closure(
             let reloc_va = rel.offset.wrapping_add(load_bias);
             match rel.r_type {
                 R_X86_64_NONE => {}
-                R_X86_64_RELATIVE => {
+                R_X86_64_RELATIVE | R_AARCH64_RELATIVE => {
                     let val = load_bias.wrapping_add(rel.addend as u64);
                     ensure_writable_and_write(
                         &mut modules[mod_idx].info.segments,
@@ -1752,7 +2081,7 @@ pub fn resolve_dyn_closure(
                         &val.to_le_bytes(),
                     )?;
                 }
-                R_X86_64_COPY => {
+                R_X86_64_COPY | R_AARCH64_COPY => {
                     if mod_idx != 0 {
                         return Err(DynElfError::UnsupportedRelocation {
                             module: mod_name,
@@ -1823,7 +2152,8 @@ pub fn resolve_dyn_closure(
                         });
                     }
                 }
-                R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT | R_X86_64_64 => {
+                R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT | R_X86_64_64 | R_AARCH64_GLOB_DAT
+                | R_AARCH64_JUMP_SLOT | R_AARCH64_ABS64 => {
                     if rel.sym_idx == 0 {
                         let val = rel.addend as u64;
                         ensure_writable_and_write(
@@ -1842,9 +2172,15 @@ pub fn resolve_dyn_closure(
                         .ok_or_else(|| {
                             DynElfError::MalformedDynamic("relocation bad sym_idx".into())
                         })?;
+                    let versioned_def = sym
+                        .version
+                        .as_ref()
+                        .and_then(|v| global_exports_versioned.get(&(sym.name.clone(), v.clone())));
                     let target_va = if sym.bind == STB_LOCAL && sym.is_defined() {
                         sym.value.wrapping_add(load_bias)
-                    } else if let Some(def) = global_exports.get(&sym.name) {
+                    } else if let Some(def) =
+                        versioned_def.or_else(|| global_exports.get(&sym.name))
+                    {
                         def.va
                     } else if sym.is_weak() {
                         if weak_seen.insert(sym.name.clone()) {
@@ -1852,7 +2188,27 @@ pub fn resolve_dyn_closure(
                         }
                         0
                     } else if !bridged_libraries.is_empty() {
-                        if rel.r_type == R_X86_64_64 && rel.addend != 0 {
+                        if (rel.r_type == R_X86_64_GLOB_DAT || rel.r_type == R_AARCH64_GLOB_DAT)
+                            && sym.sym_type == 1
+                        {
+                            let lib = infer_bridged_library(&sym, &bridged_libraries);
+                            guest_imports.push(GuestGlobalImport {
+                                guest_va: reloc_va,
+                                symbol: sym.name.clone(),
+                                library: lib,
+                                size: 8,
+                            });
+                            ensure_writable_and_write(
+                                &mut modules[mod_idx].info.segments,
+                                &mod_name,
+                                reloc_va,
+                                &0u64.to_le_bytes(),
+                            )?;
+                            continue;
+                        }
+                        if (rel.r_type == R_X86_64_64 || rel.r_type == R_AARCH64_ABS64)
+                            && rel.addend != 0
+                        {
                             return Err(DynElfError::UnsupportedRelocation {
                                 module: mod_name,
                                 r_type: rel.r_type,
@@ -1875,7 +2231,9 @@ pub fn resolve_dyn_closure(
                         });
                     };
 
-                    let final_val = if rel.r_type == R_X86_64_64 && target_va != 0 {
+                    let final_val = if (rel.r_type == R_X86_64_64 || rel.r_type == R_AARCH64_ABS64)
+                        && target_va != 0
+                    {
                         target_va.wrapping_add(rel.addend as u64)
                     } else {
                         target_va
@@ -1887,7 +2245,94 @@ pub fn resolve_dyn_closure(
                         &final_val.to_le_bytes(),
                     )?;
                 }
-                R_X86_64_IRELATIVE => {
+                R_X86_64_TPOFF64 => {
+                    let sym_opt = modules[mod_idx].info.syms.get(rel.sym_idx).cloned();
+                    let (def_mod_idx, sym_val) =
+                        if let Some(sym) = sym_opt.as_ref().filter(|s| !s.name.is_empty()) {
+                            let mut found = None;
+                            for (mi, m) in modules.iter().enumerate() {
+                                if let Some(sdef) = m
+                                    .info
+                                    .syms
+                                    .iter()
+                                    .find(|s| s.name == sym.name && s.is_defined())
+                                {
+                                    found = Some((mi, sdef.value));
+                                    break;
+                                }
+                            }
+                            found.unwrap_or((mod_idx, sym.value))
+                        } else {
+                            (mod_idx, 0u64)
+                        };
+                    let tp_base = tls_tp_offsets
+                        .get(def_mod_idx)
+                        .and_then(|o| *o)
+                        .ok_or_else(|| {
+                            DynElfError::MalformedDynamic(format!(
+                                "R_X86_64_TPOFF64 in `{mod_name}` references module without PT_TLS"
+                            ))
+                        })?;
+                    let val = tp_base
+                        .wrapping_add(sym_val as i64)
+                        .wrapping_add(rel.addend) as u64;
+                    ensure_writable_and_write(
+                        &mut modules[mod_idx].info.segments,
+                        &mod_name,
+                        reloc_va,
+                        &val.to_le_bytes(),
+                    )?;
+                }
+                R_X86_64_DTPMOD64 => {
+                    let sym_opt = modules[mod_idx].info.syms.get(rel.sym_idx).cloned();
+                    let def_mod_idx =
+                        if let Some(sym) = sym_opt.as_ref().filter(|s| !s.name.is_empty()) {
+                            modules
+                                .iter()
+                                .position(|m| {
+                                    m.info
+                                        .syms
+                                        .iter()
+                                        .any(|s| s.name == sym.name && s.is_defined())
+                                })
+                                .unwrap_or(mod_idx)
+                        } else {
+                            mod_idx
+                        };
+                    let mod_id = (def_mod_idx as u64) + 1;
+                    ensure_writable_and_write(
+                        &mut modules[mod_idx].info.segments,
+                        &mod_name,
+                        reloc_va,
+                        &mod_id.to_le_bytes(),
+                    )?;
+                }
+                R_X86_64_DTPOFF64 => {
+                    let sym_opt = modules[mod_idx].info.syms.get(rel.sym_idx).cloned();
+                    let sym_val = if let Some(sym) = sym_opt.as_ref().filter(|s| !s.name.is_empty())
+                    {
+                        modules
+                            .iter()
+                            .find_map(|m| {
+                                m.info
+                                    .syms
+                                    .iter()
+                                    .find(|s| s.name == sym.name && s.is_defined())
+                                    .map(|s| s.value)
+                            })
+                            .unwrap_or(sym.value)
+                    } else {
+                        0u64
+                    };
+                    let val = (sym_val as i64).wrapping_add(rel.addend) as u64;
+                    ensure_writable_and_write(
+                        &mut modules[mod_idx].info.segments,
+                        &mod_name,
+                        reloc_va,
+                        &val.to_le_bytes(),
+                    )?;
+                }
+                R_X86_64_IRELATIVE | R_AARCH64_IRELATIVE => {
                     return Err(DynElfError::UnsupportedRelocation {
                         module: mod_name,
                         r_type: rel.r_type,
@@ -1927,13 +2372,70 @@ pub fn resolve_dyn_closure(
     for m in &modules {
         merged_segments.extend(m.info.segments.clone());
     }
+    if let Some(tls_seg) = static_tls_segment {
+        merged_segments.push(tls_seg);
+    }
     check_no_segment_overlap(&merged_segments)?;
 
     for m in modules.iter().rev() {
-        init_array.extend_from_slice(&m.info.init_array);
+        if !m.is_plugin {
+            init_array.extend_from_slice(&m.info.init_array);
+        }
     }
     for m in &modules {
-        fini_array.extend_from_slice(&m.info.fini_array);
+        if !m.is_plugin {
+            fini_array.extend_from_slice(&m.info.fini_array);
+        }
+    }
+    let mut plugin_modules: Vec<GuestPluginModule> = Vec::new();
+    for (midx, m) in modules.iter().enumerate() {
+        if !m.is_plugin {
+            continue;
+        }
+        let mut aliases: Vec<String> = Vec::new();
+        aliases.push(m.name.clone());
+        if let Some(soname) = &m.info.soname {
+            if !aliases.contains(soname) {
+                aliases.push(soname.clone());
+            }
+        }
+        if let Some(pth) = &m.path {
+            let full = pth.display().to_string();
+            if !aliases.contains(&full) {
+                aliases.push(full);
+            }
+            if let Some(fname) = pth.file_name().map(|n| n.to_string_lossy().to_string()) {
+                if !aliases.contains(&fname) {
+                    aliases.push(fname);
+                }
+            }
+        }
+        let mut exports: Vec<GuestPluginExport> = Vec::new();
+        for sym in &m.info.syms {
+            if sym.is_exported() && !sym.name.is_empty() {
+                exports.push(GuestPluginExport {
+                    name: sym.name.clone(),
+                    version: sym.version.clone().unwrap_or_default(),
+                    va: sym.value.wrapping_add(m.load_bias),
+                });
+            }
+        }
+        plugin_modules.push(GuestPluginModule {
+            name: m.name.clone(),
+            min_va: m.min_va,
+            max_va: m.max_va,
+            tls_modid: (midx as u64) + 1,
+            tls_va: if let Some(off) = tls_tp_offsets[midx] {
+                initial_fs_base.wrapping_add(off as u64)
+            } else {
+                0
+            },
+            tls_memsz: m.info.tls_template.as_ref().map(|t| t.1).unwrap_or(0),
+            aliases,
+            init_array: m.info.init_array.clone(),
+            fini_array: m.info.fini_array.clone(),
+            exports,
+        });
     }
 
     let mut guest_libraries = Vec::with_capacity(modules.len().saturating_sub(1));
@@ -1955,17 +2457,23 @@ pub fn resolve_dyn_closure(
             segments: m.info.segments.clone(),
             init_array: m.info.init_array.clone(),
             fini_array: m.info.fini_array.clone(),
+            eh_frame_hdr: m.info.eh_frame_hdr,
             exported_symbols,
         });
     }
 
     let image = LoadedImage {
-        format: BinaryFormat::Elf64X86_64,
+        format: if root_is_aarch64 {
+            BinaryFormat::Elf64Aarch64
+        } else {
+            BinaryFormat::Elf64X86_64
+        },
         entry_pc: modules[0].info.entry_pc,
         image_base: modules[0].min_va,
         segments: merged_segments,
         imports: Vec::new(),
         stub_map: stub_map.clone(),
+        phdr: None,
     };
     let plt_stub_map = resolve_plt_stub_map(&image);
 
@@ -1981,6 +2489,8 @@ pub fn resolve_dyn_closure(
         unresolved_weak,
         stub_map,
         plt_stub_map,
+        initial_fs_base,
+        plugin_modules,
     })
 }
 

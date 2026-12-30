@@ -1,0 +1,188 @@
+{
+  "schema": "canopus-supernova-progress-ledger-1.0",
+  "updated_at": "2026-12-29",
+  "protected_refs_untouched": [
+    "main",
+    "develop/v2.8-eclipse",
+    "release tags"
+  ],
+  "milestones": [
+    {
+      "id": "M0-GEN4-P6",
+      "branch": "develop/gen4-horizon",
+      "status": "completed",
+      "summary": "ShiftRegImm flags, 32-bit LEA zero-extension, FS/GS reg-base TLS, AVX2 Vpmovmskb/Vpbroadcastb/Vmovd, Shld/Shrd, page-aligned mprotect, non-PIE mov imm32 seeds."
+    },
+    {
+      "id": "M1-UNIFY-ECLIPSE",
+      "branch": "supernova/integration",
+      "status": "completed",
+      "summary": "Unified develop/gen4-horizon (063011e) with origin/develop/v2.8-eclipse (1a9cd95), preserving all Horizon P6 fixes and Eclipse Win32/SDL2/sqrtpd/Android receipts."
+    },
+    {
+      "id": "M2-AEGIS",
+      "branch": "supernova/aegis",
+      "status": "completed",
+      "summary": "Integrated rustix 1.1.7 and cap-std 3.4.6 into thread-safe GuestProcess runtime: 4 KiB logical page table decoupled from host page size, coalescing free-list mmap/munmap/mprotect/brk, kernel-enforced symlink-safe VirtualFdTable (dup/dup2/fcntl), FutexTable, and narrow syscall arg normalizer."
+    },
+    {
+      "id": "M3-PROMETHEUS-SENTINEL",
+      "branch": "supernova/prometheus",
+      "status": "completed",
+      "summary": "Implemented generic Ghidra P-code -> Canopus IR lowering engine (pcode_lower.rs) with fail-closed CALLOTHER, plus Z3 QF_BV --self-test positive/negative-control/UNMODELED battery."
+    },
+    {
+      "id": "M4-ATLAS-SPECTRA",
+      "branch": "supernova/atlas",
+      "status": "completed",
+      "summary": "Added Win32Metadata-aligned COM vtable & Win64->AAPCS64/RV64 ABI bridge generator (gen_com_vtables.py -> com_vtable.rs) and SPECTRA runtime Vulkan 1.1/1.3 (DXVK Native 1.10.3 / DXVK 2.x / VKD3D-Proton) & FAudio capability router."
+    },
+    {
+      "id": "M5",
+      "title": "M3 Typed FFI Repro, Generalized Indirect Callback Recovery (BusyBox 11/11 + sort), ISA-Neutral Streaming & Real i386 ELF32/PE32",
+      "tested_code_commit": "7d19ec33624e3bf1e3f82fb21b4af13e275494ee",
+      "receipt": "docs/supernova/M5_VERIFICATION_RECEIPT.json",
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M6",
+      "name": "Operation Supernova Milestone 6",
+      "status": "COMPLETE_WITH_HONEST_BLOCKERS",
+      "tested_code_sha": "a412892d2586a201fed9f6f770b0efd3edfed525",
+      "receipt": "docs/supernova/M6_VERIFICATION_RECEIPT.json",
+      "highlights": [
+        "ATLAS guest dlopen/dlsym/dlvsym/dlclose plugin closures (3-way bit-exact 10/10 lines)",
+        "AEGIS i386 multithreading (clone/TLS/mmap2/futex32 timeout/clear-child-TID, 3x stress + neg OOB rc=125)",
+        "PE32 (0x010b) i386 ABI fixture 3-way parity (rc=77; distinct from full Windows PE32 loader)",
+        "Production SSE4.2 PCMPISTRI/PCMPESTRI + pushfq/pushfd: 14,539/14,539 cases bit-exact vs x86-64 SSE4.2 HW",
+        "Stock BusyBox fresh-process benchmarks (ARM64 18.84s/342.4 MiB -> 4.66s/313.1 MiB; RV64 20.07s/354.0 MiB -> 4.97s/304.0 MiB) + 17/20 independent workloads PASS (3 genuinely blocked recorded)",
+        "Hardened host-native x86-64 Mesa Lavapipe offscreen Vulkan probe (4096/4096 pixels, FNV1A=0xdf48cf684e74c325)"
+      ]
+    },
+    {
+      "milestone": "M9",
+      "status": "COMPLETED",
+      "tested_code_sha": "d7846fb26e9bdbd494ec689f9e7a5a258e178ea7",
+      "highlights": [
+        "SPECTRA: First AArch64 guest ELF (e_machine=183) AOT -> x86-64 host (e_machine=62) real Vulkan 1.1 calls to Mesa Lavapipe (32 traced calls, 4096/4096 exact bytes match native x86-64 oracle, 8/8 fail-closed negative controls, AArch64 ADRP << 12 bug fixed)",
+        "ATLAS: Untouched stock GNU /usr/bin/sed (72dcf1ad...) with real DSO closure (libacl/libselinux/libpcre2-8), process-scoped opaque regex_t registry, bounded C-locale strcoll: 8/8 stream cases + RW -i + RO negative match native x86-64 on ARM64 & RV64 (59 reached vs 74 merely imported symbols)",
+        "VELOCITY: Exact-input preflight alias cache: stock BusyBox warm median 366.4 ms ARM64 / 440.8 ms RV64 (measured sub-second, bit-exact, 54.5-67.7 MiB RSS) + 8/8 invalidation/corruption/wrapper/concurrency checks",
+        "PROMETHEUS & AEGIS: SYS_openat2 (RESOLVE_BENEATH|NO_MAGICLINKS|NO_SYMLINKS) confinement + 5/5 escape/OFD/mmap tests on ARM64 & RV64 + 4 Z3 IR slices + edge-case TV (caught shift-by-0 CF gap)"
+      ]
+    }
+  ],
+  "milestone_2": {
+    "status": "completed",
+    "base_commit": "634b912",
+    "branches": [
+      "supernova/m2-aegis-runtime",
+      "supernova/m2-prometheus-active",
+      "supernova/m2-atlas-dynelf",
+      "supernova/integration"
+    ],
+    "highlights": [
+      "AEGIS wired into Cranelift native runtime: per-4 KiB page prot (mmap/mprotect/munmap), futex wait/wake, Linux clone/pthreads with isolated per-thread fs_base TLS, and GNU ld -lm/-lpthread link-order fix",
+      "PROMETHEUS pcode_lower activated as real fallback in iced_lower backed by pinned Ghidra 11.0.3 SLEIGH rule table (MOVBE/BEXTR/BZHI), IntLess borrow flag bug fixed, SoftFloat extF80 reference vectors added, native 80-bit x87 verified bit-exact on AArch64 and RV64GC",
+      "ATLAS dynamic ELF loader extended with PT_TLS Variant-II layout, R_X86_64_TPOFF64/DTPMOD64/DTPOFF64 relocations, and initial_fs_base wiring; recursive 2-level DT_NEEDED DSO + TLS + .init_array + indirect callback verified bit-exact on AArch64 and RV64GC",
+      "Six-direction cross-ISA matrix (x86_64 <-> aarch64 <-> riscv64) 6/6 verified"
+    ],
+    "receipt": "docs/supernova/M2_VERIFICATION_RECEIPT.json"
+  },
+  "milestone_3": {
+    "status": "completed",
+    "base_commit": "0a66e44",
+    "branches": [
+      "supernova/m3-spectra-d3d11",
+      "supernova/m3-atlas-libffi",
+      "supernova/m3-velocity-cache",
+      "supernova/integration"
+    ],
+    "highlights": [
+      "SPECTRA: wired D3D11CreateDevice/SwapChain, shaders, input layout, staging CopyResource/Map/Unmap readback, COM AddRef/Release lifecycle, and JSONL API trace; translated unchanged x86-64 PE32+ D3D11 sample to native ARM64 with bit-exact barycentric frame verification; documented Moto G34 / Adreno 619 Vulkan 1.1 deployment (hardware_verification_status: pending_physical_device)",
+      "ATLAS Typed FFI: integrated explicit manifest allowlist, ABI validation, AEGIS checked R/W guest buffers, and TLS-preserving host->guest callback trampoline into production ELF bridge; verified bit-exact 3-way match across x86-64 oracle, native ARM64, and native RV64GC plus 3 fail-closed negative controls (RO buffer exit 125, unlisted symbol exit 124, unsupported ABI exit 124)",
+      "VELOCITY: implemented bounded per-region ObjectModule disk-spilled .o cache, fixed full-content region hashing for selective invalidation, added @objs.rsp linker response files and VelocityTelemetry; scaled 50k->100k->200k->350k basic blocks (350k cold 5.84s / warm 0.89s / 1-block selective 0.82s at 467.75 MiB peak RSS, 13x below 6 GiB budget)"
+    ],
+    "receipt": "docs/supernova/M3_VERIFICATION_RECEIPT.json"
+  },
+  "milestone_4": {
+    "status": "completed",
+    "base_commit": "4943235",
+    "tested_code_sha": "6bed279f7b09b58b244907585fb1990d80787d68",
+    "branches_merged": [
+      "supernova/m4-velocity-streaming",
+      "supernova/m4-atlas-cpp-dso",
+      "supernova/m4-spectra-vulkan"
+    ],
+    "summary": {
+      "velocity_busybox_arm64_cold_rss_kib": 349424,
+      "velocity_busybox_arm64_warm_rss_kib": 79712,
+      "velocity_busybox_rv64_cold_rss_kib": 362672,
+      "velocity_busybox_rv64_warm_rss_kib": 82664,
+      "velocity_busybox_applets": "10/11 bit-exact on ARM64 and RV64GC; sort explicitly blocked fail-closed rc=125 at 0x5600ba",
+      "atlas_cpp_cross_dso": "3-way bit-exact (x86-64, ARM64 89.6 MiB RSS, RV64GC 92.6 MiB RSS)",
+      "spectra_d3d11_arm64": "28-call JSONL trace with backend=headless_sw_rasterizer, fnv=0x74b2286da20414ed; Moto G51 5G physical GPU pending",
+      "gates": "rust=130 passed/0 failed, pytest=522 passed, z3=5/5, 6/6 cross-ISA AOT"
+    }
+  },
+  "latest_milestone": "M8",
+  "latest_tested_code_commit": "ff1b814e8e1c77cb2aaac6f8e1366de7ebb56cb7",
+  "current_milestone": "Milestone 8",
+  "latest_tested_sha": "ff1b814",
+  "milestone_7": {
+    "status": "completed",
+    "base_commit": "dfe17b8570bc3f1825efb81f0dedc8c54c46eeeb",
+    "tested_code_sha": "626536e137ed8afb419898c134b4d0a508460898",
+    "branches_merged": [
+      "supernova/m7-aegis-vfs",
+      "supernova/m7-prometheus-atlas",
+      "supernova/m7-velocity-jobs"
+    ],
+    "receipt": "docs/supernova/M7_VERIFICATION_RECEIPT.json",
+    "summary": {
+      "aegis_vfs_and_busybox": "20/20 stock BusyBox applets 3-way bit-exact (incl. printf, find, tar -cf/-tf/-xf) + RO/RW/badbuf negative controls PASS",
+      "prometheus_atlas": "Unchanged /usr/bin/sha256sum 3-way bit-exact; /usr/bin/sed diagnosed & 4 libc stubs added; RTLD_LOCAL/GLOBAL + concurrent per-thread plugin DTV TLS 3-way PASS; opt-in CHIMERA_CHECKPOINT_SYSCALLS/PCS verified",
+      "velocity_jobs": "ARM64 --jobs 2: 1.82x cold speedup (2.25x compile) at 379.50 MiB RSS; RV64 --jobs 2: 1.74x cold speedup (2.16x compile) at 401.39 MiB RSS; parity/corrupt-recovery/concurrent/selective-invalidation all PASS",
+      "gates": "fmt/clippy/133 rust tests/522 pytest/Z3 5.5.0 + all M2-M6 regressions PASS"
+    }
+  },
+  "milestone_8": {
+    "status": "completed",
+    "base_commit": "9f8ec87e45d4a65e798c53f9d4bf9d96f0099117",
+    "tested_code_sha": "ff1b814e8e1c77cb2aaac6f8e1366de7ebb56cb7",
+    "branches_merged": [
+      "supernova/m8-prometheus-tv",
+      "supernova/m8-aegis-fd-lifecycle",
+      "supernova/m8-velocity-exe-cache"
+    ],
+    "receipt": "docs/supernova/M8_VERIFICATION_RECEIPT.json",
+    "summary": {
+      "ws1_prometheus_tv": "Real x86-64 ptrace oracle 30/30 BB checkpoints 0-div + 1-bit reg/flag mutants caught + Z3 5.5.0 IR slice unsat x3 / mutant sat; PF & AF fixed in lifter/iced_lower and verified 6-flag (CF|PF|AF|ZF|SF|OF) 0-div vs hardware ptrace oracle (AF explicitly undefined on logic ops) + PF/AF 1-bit mutants caught",
+      "ws2_aegis_fd_and_sed": "Shared-OFD FD lifecycle (dup/dup2/dup3/F_DUPFD_CLOEXEC/pread/pwrite/ftruncate/RO mmap reject/VFS access) PASS across -O2 streaming (budget 256 & 32) and monolithic on ARM64/RV64 + host sentinel unchanged; bijective multi-context PC dispatch fix verified with two contexts sharing same PC across --region-budget 2; untouched /usr/bin/sed compiled with hashed real DSOs and first unbridged strcoll@plt honestly deferred to M9",
+      "ws3_velocity_crypto_cache": "Pure-Rust FIPS 180-4 SHA-256 (NIST empty/abc/1M-a + 55/56/63/64/65-byte incremental vectors), 0700/0600 private cache, zero-TOCTOU read-verify-stage/install, 1-bit .o & .bin corruption recovery, concurrent writers, 1-region mutation, cflag/runtime/linker invalidation, checkpoint instrumentation isolation ALL PASS; warm medians: sha256sum 59.9ms ARM64 / 62.1ms RV64, busybox 1749.9ms ARM64 / 2173.6ms RV64",
+      "gates_and_regressions": "fmt/clippy/136 rust tests (1 excluded: parses_and_resolves_star_dynamic_elf)/522 pytest/Z3 5.5.0 + BusyBox 20/20 + SSE4.2 14,539 + M2-M7 regressions ALL PASS"
+    }
+  },
+  "milestone_10": {
+    "status": "partial_sealed_with_explicit_blockers",
+    "base_commit": "00a4916",
+    "tested_code_sha": "00f677452661db7a51d4f44c31df3726f9f0e967",
+    "branches_merged": [
+      "supernova/m10-prometheus-shifts (cc2e609 -> 57c9315)",
+      "supernova/m10-spectra-compute (c65a647 -> 1f2a717)",
+      "supernova/m10-velocity-proof-reuse (e4154b7 -> 8e2991f)",
+      "supernova/m10-aegis-concurrent-ofd (4c284db -> 295eb24)",
+      "supernova/m10-velocity-compiler-proof-reuse (0f8cca4 -> d5b57ac)",
+      "supernova/m10-spectra-atlas-real-apps (6ad219a -> 17a4b8a)",
+      "clippy/fmt closeout fix (00f6774)"
+    ],
+    "receipt": "docs/supernova/M10_VERIFICATION_RECEIPT.json",
+    "summary": {
+      "ws1_prometheus": "PASS \u2014 86,376/86,376 silicon oracle PASS ARM64/RV64 streaming+monolithic, mutant caught, 28/28 IR Z3 UNSAT + mutant SAT",
+      "ws2_spectra": "Custom compute PASS (16 Vulkan 1.1 APIs, 86 calls, 3 datasets match native Lavapipe+CPU); upstream Erkaman/vulkan_minimal_compute PARTIAL_BLOCKED (32/32 Vulkan VK_SUCCESS, post-Vulkan lodepng rc=125 at 0x404ce0, no PNG)",
+      "ws3_velocity": "Compiler-integrated --proof-reuse-cache PASS on controlled cross-ELF gate (ARM64/RV64); honest 0/587 eligible and 0 semantic hits on stock sha256sum/basename/busybox corpus",
+      "ws4_aegis": "PASS \u2014 atomic OFD pin/deferred-close + closed dup2 EBADF + SYS_clone lifted boundary, 3/3 seeds Native/ARM64/RV64, sentinel unchanged",
+      "ws5_atlas_openssl": "PARTIAL_BLOCKED \u2014 stock /usr/bin/openssl 3.0.22 AOT compiles on ARM64 & RV64 (no host crypto passthrough), runtime rc=125 at 0x42dfbbb",
+      "gates_on_tested_sha": "cargo fmt PASS, cargo clippy -D warnings PASS, pytest PASS, m8_critical_regressions PASS, m10 WS1/WS2-custom/WS3/WS4 PASS; cargo test workspace FAIL (1 test: cranelift_e2e_bmi_adc_cpuid_xgetbv_matches_interpreter rc 125 vs 20), m8_ws3_cache_suite FAIL, m9_prometheus_tv FAIL; M2-M7 legacy suite NOT_RUN before cutoff"
+    }
+  }
+}

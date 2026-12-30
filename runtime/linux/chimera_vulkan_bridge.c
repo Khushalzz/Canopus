@@ -54,7 +54,19 @@ typedef uint32_t VkStructureType;
 #define VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO      39U
 #define VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO  40U
 #define VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO     42U
-#define VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER         44U
+#define VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO          16U
+#define VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO  18U
+#define VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO       29U
+#define VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO        30U
+#define VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO  32U
+#define VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO        33U
+#define VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO       34U
+#define VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET               35U
+#define VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER              44U
+
+#define VK_PIPELINE_BIND_POINT_COMPUTE                       1U
+#define VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER                    6U
+#define VK_DESCRIPTOR_TYPE_STORAGE_BUFFER                    7U
 
 typedef void *HostVkInstance;
 typedef void *HostVkPhysicalDevice;
@@ -65,6 +77,13 @@ typedef uint64_t HostVkBuffer;
 typedef uint64_t HostVkDeviceMemory;
 typedef uint64_t HostVkCommandPool;
 typedef uint64_t HostVkFence;
+typedef uint64_t HostVkShaderModule;
+typedef uint64_t HostVkDescriptorSetLayout;
+typedef uint64_t HostVkPipelineLayout;
+typedef uint64_t HostVkPipeline;
+typedef uint64_t HostVkPipelineCache;
+typedef uint64_t HostVkDescriptorPool;
+typedef uint64_t HostVkDescriptorSet;
 
 /* Host Vulkan ABI structs (LP64, identical layout on AArch64 and x86-64 Linux) */
 typedef struct {
@@ -344,6 +363,212 @@ typedef struct {
     uint64_t pSignalSemaphores;
 } GuestVkSubmitInfo;
 
+/* Compute pipeline & descriptor ABI structs (LP64, identical on AArch64 and x86-64) */
+typedef struct {
+    VkStructureType sType;
+    const void     *pNext;
+    VkFlags         flags;
+    size_t          codeSize;
+    const uint32_t *pCode;
+} HostVkShaderModuleCreateInfo;
+
+typedef struct {
+    VkStructureType sType;
+    uint32_t        _pad0;
+    uint64_t        pNext;
+    VkFlags         flags;
+    uint32_t        _pad1;
+    uint64_t        codeSize;
+    uint64_t        pCode;
+} GuestVkShaderModuleCreateInfo;
+
+typedef struct {
+    uint32_t    binding;
+    uint32_t    descriptorType;
+    uint32_t    descriptorCount;
+    VkFlags     stageFlags;
+    const void *pImmutableSamplers;
+} HostVkDescriptorSetLayoutBinding;
+
+typedef struct {
+    uint32_t binding;
+    uint32_t descriptorType;
+    uint32_t descriptorCount;
+    VkFlags  stageFlags;
+    uint64_t pImmutableSamplers;
+} GuestVkDescriptorSetLayoutBinding;
+
+typedef struct {
+    VkStructureType                         sType;
+    const void                             *pNext;
+    VkFlags                                 flags;
+    uint32_t                                bindingCount;
+    const HostVkDescriptorSetLayoutBinding *pBindings;
+} HostVkDescriptorSetLayoutCreateInfo;
+
+typedef struct {
+    VkStructureType sType;
+    uint32_t        _pad0;
+    uint64_t        pNext;
+    VkFlags         flags;
+    uint32_t        bindingCount;
+    uint64_t        pBindings;
+} GuestVkDescriptorSetLayoutCreateInfo;
+
+typedef struct {
+    VkFlags  stageFlags;
+    uint32_t offset;
+    uint32_t size;
+} HostVkPushConstantRange;
+
+typedef struct {
+    VkStructureType                  sType;
+    const void                      *pNext;
+    VkFlags                          flags;
+    uint32_t                         setLayoutCount;
+    const HostVkDescriptorSetLayout *pSetLayouts;
+    uint32_t                         pushConstantRangeCount;
+    const HostVkPushConstantRange   *pPushConstantRanges;
+} HostVkPipelineLayoutCreateInfo;
+
+typedef struct {
+    VkStructureType sType;
+    uint32_t        _pad0;
+    uint64_t        pNext;
+    VkFlags         flags;
+    uint32_t        setLayoutCount;
+    uint64_t        pSetLayouts;
+    uint32_t        pushConstantRangeCount;
+    uint32_t        _pad1;
+    uint64_t        pPushConstantRanges;
+} GuestVkPipelineLayoutCreateInfo;
+
+typedef struct {
+    VkStructureType    sType;
+    const void        *pNext;
+    VkFlags            flags;
+    VkFlags            stage;
+    HostVkShaderModule module;
+    const char        *pName;
+    const void        *pSpecializationInfo;
+} HostVkPipelineShaderStageCreateInfo;
+
+typedef struct {
+    VkStructureType sType;
+    uint32_t        _pad0;
+    uint64_t        pNext;
+    VkFlags         flags;
+    VkFlags         stage;
+    uint64_t        module;
+    uint64_t        pName;
+    uint64_t        pSpecializationInfo;
+} GuestVkPipelineShaderStageCreateInfo;
+
+typedef struct {
+    VkStructureType                     sType;
+    const void                         *pNext;
+    VkFlags                             flags;
+    HostVkPipelineShaderStageCreateInfo stage;
+    HostVkPipelineLayout                layout;
+    HostVkPipeline                      basePipelineHandle;
+    int32_t                             basePipelineIndex;
+} HostVkComputePipelineCreateInfo;
+
+typedef struct {
+    VkStructureType                      sType;
+    uint32_t                             _pad0;
+    uint64_t                             pNext;
+    VkFlags                              flags;
+    uint32_t                             _pad1;
+    GuestVkPipelineShaderStageCreateInfo stage;
+    uint64_t                             layout;
+    uint64_t                             basePipelineHandle;
+    int32_t                              basePipelineIndex;
+    uint32_t                             _pad2;
+} GuestVkComputePipelineCreateInfo;
+
+typedef struct {
+    uint32_t type;
+    uint32_t descriptorCount;
+} HostVkDescriptorPoolSize;
+
+typedef struct {
+    VkStructureType                 sType;
+    const void                     *pNext;
+    VkFlags                         flags;
+    uint32_t                        maxSets;
+    uint32_t                        poolSizeCount;
+    const HostVkDescriptorPoolSize *pPoolSizes;
+} HostVkDescriptorPoolCreateInfo;
+
+typedef struct {
+    VkStructureType sType;
+    uint32_t        _pad0;
+    uint64_t        pNext;
+    VkFlags         flags;
+    uint32_t        maxSets;
+    uint32_t        poolSizeCount;
+    uint32_t        _pad1;
+    uint64_t        pPoolSizes;
+} GuestVkDescriptorPoolCreateInfo;
+
+typedef struct {
+    VkStructureType                  sType;
+    const void                      *pNext;
+    HostVkDescriptorPool             descriptorPool;
+    uint32_t                         descriptorSetCount;
+    const HostVkDescriptorSetLayout *pSetLayouts;
+} HostVkDescriptorSetAllocateInfo;
+
+typedef struct {
+    VkStructureType sType;
+    uint32_t        _pad0;
+    uint64_t        pNext;
+    uint64_t        descriptorPool;
+    uint32_t        descriptorSetCount;
+    uint32_t        _pad1;
+    uint64_t        pSetLayouts;
+} GuestVkDescriptorSetAllocateInfo;
+
+typedef struct {
+    HostVkBuffer buffer;
+    VkDeviceSize offset;
+    VkDeviceSize range;
+} HostVkDescriptorBufferInfo;
+
+typedef struct {
+    uint64_t buffer;
+    uint64_t offset;
+    uint64_t range;
+} GuestVkDescriptorBufferInfo;
+
+typedef struct {
+    VkStructureType                   sType;
+    const void                       *pNext;
+    HostVkDescriptorSet               dstSet;
+    uint32_t                          dstBinding;
+    uint32_t                          dstArrayElement;
+    uint32_t                          descriptorCount;
+    uint32_t                          descriptorType;
+    const void                       *pImageInfo;
+    const HostVkDescriptorBufferInfo *pBufferInfo;
+    const void                       *pTexelBufferView;
+} HostVkWriteDescriptorSet;
+
+typedef struct {
+    VkStructureType sType;
+    uint32_t        _pad0;
+    uint64_t        pNext;
+    uint64_t        dstSet;
+    uint32_t        dstBinding;
+    uint32_t        dstArrayElement;
+    uint32_t        descriptorCount;
+    uint32_t        descriptorType;
+    uint64_t        pImageInfo;
+    uint64_t        pBufferInfo;
+    uint64_t        pTexelBufferView;
+} GuestVkWriteDescriptorSet;
+
 /* Opaque handle table with generation + kind + parent verification */
 enum VkHandleKind {
     VKH_NONE = 0,
@@ -355,7 +580,13 @@ enum VkHandleKind {
     VKH_MEMORY = 6,
     VKH_CMDPOOL = 7,
     VKH_CMDBUF = 8,
-    VKH_FENCE = 9
+    VKH_FENCE = 9,
+    VKH_SHADER_MODULE = 10,
+    VKH_DESC_SET_LAYOUT = 11,
+    VKH_PIPELINE_LAYOUT = 12,
+    VKH_PIPELINE = 13,
+    VKH_DESC_POOL = 14,
+    VKH_DESC_SET = 15
 };
 
 #define VK_MAX_HANDLES 512U
@@ -417,6 +648,22 @@ typedef VkResult (*PFN_vkCreateFence)(HostVkDevice, const HostVkFenceCreateInfo*
 typedef void     (*PFN_vkDestroyFence)(HostVkDevice, HostVkFence, const void*);
 typedef VkResult (*PFN_vkQueueSubmit)(HostVkQueue, uint32_t, const HostVkSubmitInfo*, HostVkFence);
 typedef VkResult (*PFN_vkWaitForFences)(HostVkDevice, uint32_t, const HostVkFence*, VkBool32, uint64_t);
+typedef VkResult (*PFN_vkResetFences)(HostVkDevice, uint32_t, const HostVkFence*);
+typedef VkResult (*PFN_vkCreateShaderModule)(HostVkDevice, const HostVkShaderModuleCreateInfo*, const void*, HostVkShaderModule*);
+typedef void     (*PFN_vkDestroyShaderModule)(HostVkDevice, HostVkShaderModule, const void*);
+typedef VkResult (*PFN_vkCreateDescriptorSetLayout)(HostVkDevice, const HostVkDescriptorSetLayoutCreateInfo*, const void*, HostVkDescriptorSetLayout*);
+typedef void     (*PFN_vkDestroyDescriptorSetLayout)(HostVkDevice, HostVkDescriptorSetLayout, const void*);
+typedef VkResult (*PFN_vkCreatePipelineLayout)(HostVkDevice, const HostVkPipelineLayoutCreateInfo*, const void*, HostVkPipelineLayout*);
+typedef void     (*PFN_vkDestroyPipelineLayout)(HostVkDevice, HostVkPipelineLayout, const void*);
+typedef VkResult (*PFN_vkCreateComputePipelines)(HostVkDevice, HostVkPipelineCache, uint32_t, const HostVkComputePipelineCreateInfo*, const void*, HostVkPipeline*);
+typedef void     (*PFN_vkDestroyPipeline)(HostVkDevice, HostVkPipeline, const void*);
+typedef VkResult (*PFN_vkCreateDescriptorPool)(HostVkDevice, const HostVkDescriptorPoolCreateInfo*, const void*, HostVkDescriptorPool*);
+typedef void     (*PFN_vkDestroyDescriptorPool)(HostVkDevice, HostVkDescriptorPool, const void*);
+typedef VkResult (*PFN_vkAllocateDescriptorSets)(HostVkDevice, const HostVkDescriptorSetAllocateInfo*, HostVkDescriptorSet*);
+typedef void     (*PFN_vkUpdateDescriptorSets)(HostVkDevice, uint32_t, const HostVkWriteDescriptorSet*, uint32_t, const void*);
+typedef void     (*PFN_vkCmdBindPipeline)(HostVkCommandBuffer, uint32_t, HostVkPipeline);
+typedef void     (*PFN_vkCmdBindDescriptorSets)(HostVkCommandBuffer, uint32_t, HostVkPipelineLayout, uint32_t, uint32_t, const HostVkDescriptorSet*, uint32_t, const uint32_t*);
+typedef void     (*PFN_vkCmdDispatch)(HostVkCommandBuffer, uint32_t, uint32_t, uint32_t);
 
 static struct {
     PFN_vkCreateInstance                         vkCreateInstance;
@@ -450,6 +697,22 @@ static struct {
     PFN_vkDestroyFence                           vkDestroyFence;
     PFN_vkQueueSubmit                            vkQueueSubmit;
     PFN_vkWaitForFences                          vkWaitForFences;
+    PFN_vkResetFences                            vkResetFences;
+    PFN_vkCreateShaderModule                     vkCreateShaderModule;
+    PFN_vkDestroyShaderModule                    vkDestroyShaderModule;
+    PFN_vkCreateDescriptorSetLayout              vkCreateDescriptorSetLayout;
+    PFN_vkDestroyDescriptorSetLayout             vkDestroyDescriptorSetLayout;
+    PFN_vkCreatePipelineLayout                   vkCreatePipelineLayout;
+    PFN_vkDestroyPipelineLayout                  vkDestroyPipelineLayout;
+    PFN_vkCreateComputePipelines                 vkCreateComputePipelines;
+    PFN_vkDestroyPipeline                        vkDestroyPipeline;
+    PFN_vkCreateDescriptorPool                   vkCreateDescriptorPool;
+    PFN_vkDestroyDescriptorPool                  vkDestroyDescriptorPool;
+    PFN_vkAllocateDescriptorSets                 vkAllocateDescriptorSets;
+    PFN_vkUpdateDescriptorSets                   vkUpdateDescriptorSets;
+    PFN_vkCmdBindPipeline                        vkCmdBindPipeline;
+    PFN_vkCmdBindDescriptorSets                  vkCmdBindDescriptorSets;
+    PFN_vkCmdDispatch                            vkCmdDispatch;
 } g_vk;
 
 static void vk_trace_log(const char *sym, int32_t res, const char *detail) {
@@ -502,6 +765,22 @@ static int vk_ensure_loaded(void) {
     LOAD_VK(vkDestroyFence);
     LOAD_VK(vkQueueSubmit);
     LOAD_VK(vkWaitForFences);
+    LOAD_VK(vkResetFences);
+    LOAD_VK(vkCreateShaderModule);
+    LOAD_VK(vkDestroyShaderModule);
+    LOAD_VK(vkCreateDescriptorSetLayout);
+    LOAD_VK(vkDestroyDescriptorSetLayout);
+    LOAD_VK(vkCreatePipelineLayout);
+    LOAD_VK(vkDestroyPipelineLayout);
+    LOAD_VK(vkCreateComputePipelines);
+    LOAD_VK(vkDestroyPipeline);
+    LOAD_VK(vkCreateDescriptorPool);
+    LOAD_VK(vkDestroyDescriptorPool);
+    LOAD_VK(vkAllocateDescriptorSets);
+    LOAD_VK(vkUpdateDescriptorSets);
+    LOAD_VK(vkCmdBindPipeline);
+    LOAD_VK(vkCmdBindDescriptorSets);
+    LOAD_VK(vkCmdDispatch);
 #undef LOAD_VK
     return g_vk.vkCreateInstance != NULL;
 }
@@ -887,6 +1166,8 @@ int chimera_vulkan_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc,
                 res = g_vk.vkCreateBuffer((HostVkDevice)(uintptr_t)de->host_handle, &hci, NULL, &hbuf);
                 if (res == VK_SUCCESS && hbuf) {
                     uint64_t tok = vk_alloc_handle(VKH_BUFFER, a[0], 0, hbuf);
+                    VkHandleEntry *be = tok ? vk_lookup(tok, VKH_BUFFER, a[0]) : NULL;
+                    if (be) be->alloc_size = gci.size;
                     if (tok == 0 || !vk_guest_write(vm, a[3], &tok, sizeof(tok), pc)) {
                         g_vk.vkDestroyBuffer((HostVkDevice)(uintptr_t)de->host_handle, hbuf, NULL);
                         if (tok) vk_free_handle(vk_lookup(tok, VKH_BUFFER, a[0]));
@@ -1342,6 +1623,469 @@ int chimera_vulkan_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc,
             }
             if (!ok) res = VK_ERROR_UNKNOWN;
             else res = g_vk.vkWaitForFences((HostVkDevice)(uintptr_t)de->host_handle, cnt, hfs, (VkBool32)a[3], a[4]);
+        }
+    } else if (strcmp(sym, "vkResetFences") == 0) {
+        VkHandleEntry *de = vk_lookup(a[0], VKH_DEVICE, 0);
+        uint32_t cnt = (uint32_t)a[1];
+        if (!de || cnt == 0 || cnt > 16U || a[2] == 0) {
+            res = VK_ERROR_UNKNOWN;
+        } else {
+            uint64_t gtoks[16];
+            HostVkFence hfs[16];
+            int ok = vk_guest_read(vm, a[2], gtoks, sizeof(uint64_t) * cnt, pc);
+            for (uint32_t i = 0; ok && i < cnt; i++) {
+                VkHandleEntry *fe = vk_lookup(gtoks[i], VKH_FENCE, a[0]);
+                if (!fe) ok = 0;
+                else hfs[i] = fe->host_handle;
+            }
+            if (!ok) res = VK_ERROR_UNKNOWN;
+            else res = g_vk.vkResetFences((HostVkDevice)(uintptr_t)de->host_handle, cnt, hfs);
+        }
+    } else if (strcmp(sym, "vkCreateShaderModule") == 0) {
+        VkHandleEntry *de = vk_lookup(a[0], VKH_DEVICE, 0);
+        GuestVkShaderModuleCreateInfo gci;
+        if (!de || a[2] != 0 || a[3] == 0
+            || !vk_guest_read(vm, a[1], &gci, sizeof(gci), pc)
+            || gci.sType != VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO
+            || gci.pNext != 0 || gci.flags != 0
+            || gci.codeSize < 20ULL || gci.codeSize > (256ULL * 1024ULL)
+            || (gci.codeSize & 3ULL) != 0ULL || gci.pCode == 0) {
+            res = VK_ERROR_INITIALIZATION_FAILED;
+        } else {
+            uint32_t *code = (uint32_t *)malloc((size_t)gci.codeSize);
+            if (!code) {
+                res = VK_ERROR_OUT_OF_HOST_MEMORY;
+            } else if (!vk_guest_read(vm, gci.pCode, code, (size_t)gci.codeSize, pc)
+                       || code[0] != 0x07230203U) {
+                free(code);
+                res = VK_ERROR_INITIALIZATION_FAILED;
+            } else {
+                HostVkShaderModuleCreateInfo hci;
+                memset(&hci, 0, sizeof(hci));
+                hci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+                hci.codeSize = (size_t)gci.codeSize;
+                hci.pCode = code;
+                HostVkShaderModule hsm = 0;
+                res = g_vk.vkCreateShaderModule((HostVkDevice)(uintptr_t)de->host_handle, &hci, NULL, &hsm);
+                free(code);
+                if (res == VK_SUCCESS && hsm) {
+                    uint64_t tok = vk_alloc_handle(VKH_SHADER_MODULE, a[0], 0, hsm);
+                    if (tok == 0 || !vk_guest_write(vm, a[3], &tok, sizeof(tok), pc)) {
+                        g_vk.vkDestroyShaderModule((HostVkDevice)(uintptr_t)de->host_handle, hsm, NULL);
+                        if (tok) vk_free_handle(vk_lookup(tok, VKH_SHADER_MODULE, a[0]));
+                        res = VK_ERROR_OUT_OF_HOST_MEMORY;
+                    }
+                }
+            }
+        }
+    } else if (strcmp(sym, "vkDestroyShaderModule") == 0) {
+        has_ret = 0;
+        VkHandleEntry *de = vk_lookup(a[0], VKH_DEVICE, 0);
+        VkHandleEntry *se = vk_lookup(a[1], VKH_SHADER_MODULE, a[0]);
+        if (de && se) {
+            g_vk.vkDestroyShaderModule((HostVkDevice)(uintptr_t)de->host_handle, se->host_handle, NULL);
+            vk_free_handle(se);
+        }
+    } else if (strcmp(sym, "vkCreateDescriptorSetLayout") == 0) {
+        VkHandleEntry *de = vk_lookup(a[0], VKH_DEVICE, 0);
+        GuestVkDescriptorSetLayoutCreateInfo gci;
+        if (!de || a[2] != 0 || a[3] == 0
+            || !vk_guest_read(vm, a[1], &gci, sizeof(gci), pc)
+            || gci.sType != VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
+            || gci.pNext != 0
+            || gci.bindingCount > 32U
+            || (gci.bindingCount > 0 && gci.pBindings == 0)) {
+            res = VK_ERROR_INITIALIZATION_FAILED;
+        } else {
+            HostVkDescriptorSetLayoutBinding hb[32];
+            int ok = 1;
+            for (uint32_t i = 0; i < gci.bindingCount; i++) {
+                GuestVkDescriptorSetLayoutBinding gb;
+                if (!vk_guest_read(vm, gci.pBindings + (uint64_t)i * sizeof(gb), &gb, sizeof(gb), pc)
+                    || gb.pImmutableSamplers != 0 || gb.descriptorCount == 0 || gb.descriptorCount > 16U) {
+                    ok = 0;
+                    break;
+                }
+                hb[i].binding = gb.binding;
+                hb[i].descriptorType = gb.descriptorType;
+                hb[i].descriptorCount = gb.descriptorCount;
+                hb[i].stageFlags = gb.stageFlags;
+                hb[i].pImmutableSamplers = NULL;
+            }
+            if (!ok) {
+                res = VK_ERROR_INITIALIZATION_FAILED;
+            } else {
+                HostVkDescriptorSetLayoutCreateInfo hci;
+                memset(&hci, 0, sizeof(hci));
+                hci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+                hci.flags = gci.flags;
+                hci.bindingCount = gci.bindingCount;
+                hci.pBindings = gci.bindingCount ? hb : NULL;
+                HostVkDescriptorSetLayout hdsl = 0;
+                res = g_vk.vkCreateDescriptorSetLayout((HostVkDevice)(uintptr_t)de->host_handle, &hci, NULL, &hdsl);
+                if (res == VK_SUCCESS && hdsl) {
+                    uint64_t tok = vk_alloc_handle(VKH_DESC_SET_LAYOUT, a[0], 0, hdsl);
+                    if (tok == 0 || !vk_guest_write(vm, a[3], &tok, sizeof(tok), pc)) {
+                        g_vk.vkDestroyDescriptorSetLayout((HostVkDevice)(uintptr_t)de->host_handle, hdsl, NULL);
+                        if (tok) vk_free_handle(vk_lookup(tok, VKH_DESC_SET_LAYOUT, a[0]));
+                        res = VK_ERROR_OUT_OF_HOST_MEMORY;
+                    }
+                }
+            }
+        }
+    } else if (strcmp(sym, "vkDestroyDescriptorSetLayout") == 0) {
+        has_ret = 0;
+        VkHandleEntry *de = vk_lookup(a[0], VKH_DEVICE, 0);
+        VkHandleEntry *le = vk_lookup(a[1], VKH_DESC_SET_LAYOUT, a[0]);
+        if (de && le) {
+            g_vk.vkDestroyDescriptorSetLayout((HostVkDevice)(uintptr_t)de->host_handle, le->host_handle, NULL);
+            vk_free_handle(le);
+        }
+    } else if (strcmp(sym, "vkCreatePipelineLayout") == 0) {
+        VkHandleEntry *de = vk_lookup(a[0], VKH_DEVICE, 0);
+        GuestVkPipelineLayoutCreateInfo gci;
+        if (!de || a[2] != 0 || a[3] == 0
+            || !vk_guest_read(vm, a[1], &gci, sizeof(gci), pc)
+            || gci.sType != VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
+            || gci.pNext != 0
+            || gci.setLayoutCount > 8U || gci.pushConstantRangeCount > 8U
+            || (gci.setLayoutCount > 0 && gci.pSetLayouts == 0)
+            || (gci.pushConstantRangeCount > 0 && gci.pPushConstantRanges == 0)) {
+            res = VK_ERROR_INITIALIZATION_FAILED;
+        } else {
+            HostVkDescriptorSetLayout hdsls[8];
+            HostVkPushConstantRange hpcr[8];
+            int ok = 1;
+            if (gci.setLayoutCount > 0) {
+                uint64_t gtoks[8];
+                if (!vk_guest_read(vm, gci.pSetLayouts, gtoks, sizeof(uint64_t) * gci.setLayoutCount, pc)) {
+                    ok = 0;
+                } else {
+                    for (uint32_t i = 0; i < gci.setLayoutCount; i++) {
+                        VkHandleEntry *le = vk_lookup(gtoks[i], VKH_DESC_SET_LAYOUT, a[0]);
+                        if (!le) { ok = 0; break; }
+                        hdsls[i] = le->host_handle;
+                    }
+                }
+            }
+            if (ok && gci.pushConstantRangeCount > 0) {
+                ok = vk_guest_read(vm, gci.pPushConstantRanges, hpcr, sizeof(HostVkPushConstantRange) * gci.pushConstantRangeCount, pc);
+            }
+            if (!ok) {
+                res = VK_ERROR_UNKNOWN;
+            } else {
+                HostVkPipelineLayoutCreateInfo hci;
+                memset(&hci, 0, sizeof(hci));
+                hci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+                hci.flags = gci.flags;
+                hci.setLayoutCount = gci.setLayoutCount;
+                hci.pSetLayouts = gci.setLayoutCount ? hdsls : NULL;
+                hci.pushConstantRangeCount = gci.pushConstantRangeCount;
+                hci.pPushConstantRanges = gci.pushConstantRangeCount ? hpcr : NULL;
+                HostVkPipelineLayout hpl = 0;
+                res = g_vk.vkCreatePipelineLayout((HostVkDevice)(uintptr_t)de->host_handle, &hci, NULL, &hpl);
+                if (res == VK_SUCCESS && hpl) {
+                    uint64_t tok = vk_alloc_handle(VKH_PIPELINE_LAYOUT, a[0], 0, hpl);
+                    if (tok == 0 || !vk_guest_write(vm, a[3], &tok, sizeof(tok), pc)) {
+                        g_vk.vkDestroyPipelineLayout((HostVkDevice)(uintptr_t)de->host_handle, hpl, NULL);
+                        if (tok) vk_free_handle(vk_lookup(tok, VKH_PIPELINE_LAYOUT, a[0]));
+                        res = VK_ERROR_OUT_OF_HOST_MEMORY;
+                    }
+                }
+            }
+        }
+    } else if (strcmp(sym, "vkDestroyPipelineLayout") == 0) {
+        has_ret = 0;
+        VkHandleEntry *de = vk_lookup(a[0], VKH_DEVICE, 0);
+        VkHandleEntry *pe = vk_lookup(a[1], VKH_PIPELINE_LAYOUT, a[0]);
+        if (de && pe) {
+            g_vk.vkDestroyPipelineLayout((HostVkDevice)(uintptr_t)de->host_handle, pe->host_handle, NULL);
+            vk_free_handle(pe);
+        }
+    } else if (strcmp(sym, "vkCreateComputePipelines") == 0) {
+        /* vkCreateComputePipelines(device, pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines) */
+        VkHandleEntry *de = vk_lookup(a[0], VKH_DEVICE, 0);
+        uint32_t cnt = (uint32_t)a[2];
+        if (!de || a[1] != 0 || cnt == 0 || cnt > 8U || a[3] == 0 || a[4] != 0 || a[5] == 0) {
+            res = VK_ERROR_INITIALIZATION_FAILED;
+        } else {
+            HostVkComputePipelineCreateInfo hcis[8];
+            char entry_names[8][64];
+            int ok = 1;
+            int handle_err = 0;
+            for (uint32_t i = 0; i < cnt; i++) {
+                GuestVkComputePipelineCreateInfo gci;
+                if (!vk_guest_read(vm, a[3] + (uint64_t)i * sizeof(gci), &gci, sizeof(gci), pc)
+                    || gci.sType != VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO
+                    || gci.pNext != 0
+                    || gci.stage.sType != VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
+                    || gci.stage.pNext != 0
+                    || gci.stage.pSpecializationInfo != 0
+                    || gci.stage.pName == 0
+                    || gci.basePipelineHandle != 0) {
+                    ok = 0;
+                    break;
+                }
+                VkHandleEntry *sme = vk_lookup(gci.stage.module, VKH_SHADER_MODULE, a[0]);
+                VkHandleEntry *ple = vk_lookup(gci.layout, VKH_PIPELINE_LAYOUT, a[0]);
+                if (!sme || !ple) {
+                    ok = 0;
+                    handle_err = 1;
+                    break;
+                }
+                /* Bounded NUL-terminated entry point name read */
+                int name_ok = 0;
+                for (uint32_t k = 0; k < 64U; k++) {
+                    char ch = 0;
+                    if (!vk_guest_read(vm, gci.stage.pName + k, &ch, 1, pc)) break;
+                    entry_names[i][k] = ch;
+                    if (ch == 0) { name_ok = (k > 0); break; }
+                }
+                if (!name_ok) { ok = 0; break; }
+                memset(&hcis[i], 0, sizeof(hcis[i]));
+                hcis[i].sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+                hcis[i].flags = gci.flags;
+                hcis[i].stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+                hcis[i].stage.flags = gci.stage.flags;
+                hcis[i].stage.stage = gci.stage.stage;
+                hcis[i].stage.module = sme->host_handle;
+                hcis[i].stage.pName = entry_names[i];
+                hcis[i].layout = ple->host_handle;
+                hcis[i].basePipelineIndex = gci.basePipelineIndex;
+            }
+            if (!ok) {
+                res = handle_err ? VK_ERROR_UNKNOWN : VK_ERROR_INITIALIZATION_FAILED;
+            } else {
+                HostVkPipeline hpips[8];
+                memset(hpips, 0, sizeof(hpips));
+                res = g_vk.vkCreateComputePipelines((HostVkDevice)(uintptr_t)de->host_handle, 0, cnt, hcis, NULL, hpips);
+                if (res == VK_SUCCESS) {
+                    uint64_t gtoks[8];
+                    int alloc_ok = 1;
+                    for (uint32_t i = 0; i < cnt; i++) {
+                        gtoks[i] = vk_alloc_handle(VKH_PIPELINE, a[0], 0, hpips[i]);
+                        if (gtoks[i] == 0) { alloc_ok = 0; break; }
+                    }
+                    if (!alloc_ok || !vk_guest_write(vm, a[5], gtoks, sizeof(uint64_t) * cnt, pc)) {
+                        for (uint32_t i = 0; i < cnt; i++) {
+                            if (hpips[i]) g_vk.vkDestroyPipeline((HostVkDevice)(uintptr_t)de->host_handle, hpips[i], NULL);
+                            if (gtoks[i]) vk_free_handle(vk_lookup(gtoks[i], VKH_PIPELINE, a[0]));
+                        }
+                        res = VK_ERROR_OUT_OF_HOST_MEMORY;
+                    }
+                }
+            }
+        }
+    } else if (strcmp(sym, "vkDestroyPipeline") == 0) {
+        has_ret = 0;
+        VkHandleEntry *de = vk_lookup(a[0], VKH_DEVICE, 0);
+        VkHandleEntry *pe = vk_lookup(a[1], VKH_PIPELINE, a[0]);
+        if (de && pe) {
+            g_vk.vkDestroyPipeline((HostVkDevice)(uintptr_t)de->host_handle, pe->host_handle, NULL);
+            vk_free_handle(pe);
+        }
+    } else if (strcmp(sym, "vkCreateDescriptorPool") == 0) {
+        VkHandleEntry *de = vk_lookup(a[0], VKH_DEVICE, 0);
+        GuestVkDescriptorPoolCreateInfo gci;
+        if (!de || a[2] != 0 || a[3] == 0
+            || !vk_guest_read(vm, a[1], &gci, sizeof(gci), pc)
+            || gci.sType != VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
+            || gci.pNext != 0
+            || gci.maxSets == 0 || gci.maxSets > 64U
+            || gci.poolSizeCount == 0 || gci.poolSizeCount > 16U
+            || gci.pPoolSizes == 0) {
+            res = VK_ERROR_INITIALIZATION_FAILED;
+        } else {
+            HostVkDescriptorPoolSize hps[16];
+            if (!vk_guest_read(vm, gci.pPoolSizes, hps, sizeof(HostVkDescriptorPoolSize) * gci.poolSizeCount, pc)) {
+                res = VK_ERROR_INITIALIZATION_FAILED;
+            } else {
+                HostVkDescriptorPoolCreateInfo hci;
+                memset(&hci, 0, sizeof(hci));
+                hci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+                hci.flags = gci.flags;
+                hci.maxSets = gci.maxSets;
+                hci.poolSizeCount = gci.poolSizeCount;
+                hci.pPoolSizes = hps;
+                HostVkDescriptorPool hdp = 0;
+                res = g_vk.vkCreateDescriptorPool((HostVkDevice)(uintptr_t)de->host_handle, &hci, NULL, &hdp);
+                if (res == VK_SUCCESS && hdp) {
+                    uint64_t tok = vk_alloc_handle(VKH_DESC_POOL, a[0], 0, hdp);
+                    if (tok == 0 || !vk_guest_write(vm, a[3], &tok, sizeof(tok), pc)) {
+                        g_vk.vkDestroyDescriptorPool((HostVkDevice)(uintptr_t)de->host_handle, hdp, NULL);
+                        if (tok) vk_free_handle(vk_lookup(tok, VKH_DESC_POOL, a[0]));
+                        res = VK_ERROR_OUT_OF_HOST_MEMORY;
+                    }
+                }
+            }
+        }
+    } else if (strcmp(sym, "vkDestroyDescriptorPool") == 0) {
+        has_ret = 0;
+        VkHandleEntry *de = vk_lookup(a[0], VKH_DEVICE, 0);
+        VkHandleEntry *dpe = vk_lookup(a[1], VKH_DESC_POOL, a[0]);
+        if (de && dpe) {
+            /* Invalidate all descriptor sets allocated from this pool */
+            for (uint32_t i = 0; i < VK_MAX_HANDLES; i++) {
+                if (g_vk_handles[i].active && g_vk_handles[i].kind == VKH_DESC_SET
+                    && g_vk_handles[i].aux_token == a[1]) {
+                    vk_free_handle(&g_vk_handles[i]);
+                }
+            }
+            g_vk.vkDestroyDescriptorPool((HostVkDevice)(uintptr_t)de->host_handle, dpe->host_handle, NULL);
+            vk_free_handle(dpe);
+        }
+    } else if (strcmp(sym, "vkAllocateDescriptorSets") == 0) {
+        VkHandleEntry *de = vk_lookup(a[0], VKH_DEVICE, 0);
+        GuestVkDescriptorSetAllocateInfo gai;
+        if (!de || a[2] == 0
+            || !vk_guest_read(vm, a[1], &gai, sizeof(gai), pc)
+            || gai.sType != VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
+            || gai.pNext != 0
+            || gai.descriptorSetCount == 0 || gai.descriptorSetCount > 16U
+            || gai.pSetLayouts == 0) {
+            res = VK_ERROR_INITIALIZATION_FAILED;
+        } else {
+            VkHandleEntry *dpe = vk_lookup(gai.descriptorPool, VKH_DESC_POOL, a[0]);
+            uint64_t g_lays[16];
+            HostVkDescriptorSetLayout h_lays[16];
+            int ok = (dpe != NULL) && vk_guest_read(vm, gai.pSetLayouts, g_lays, sizeof(uint64_t) * gai.descriptorSetCount, pc);
+            for (uint32_t i = 0; ok && i < gai.descriptorSetCount; i++) {
+                VkHandleEntry *le = vk_lookup(g_lays[i], VKH_DESC_SET_LAYOUT, a[0]);
+                if (!le) ok = 0;
+                else h_lays[i] = le->host_handle;
+            }
+            if (!ok) {
+                res = VK_ERROR_UNKNOWN;
+            } else {
+                HostVkDescriptorSetAllocateInfo hai;
+                memset(&hai, 0, sizeof(hai));
+                hai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+                hai.descriptorPool = dpe->host_handle;
+                hai.descriptorSetCount = gai.descriptorSetCount;
+                hai.pSetLayouts = h_lays;
+                HostVkDescriptorSet hsets[16];
+                memset(hsets, 0, sizeof(hsets));
+                res = g_vk.vkAllocateDescriptorSets((HostVkDevice)(uintptr_t)de->host_handle, &hai, hsets);
+                if (res == VK_SUCCESS) {
+                    uint64_t gtoks[16];
+                    int alloc_ok = 1;
+                    for (uint32_t i = 0; i < gai.descriptorSetCount; i++) {
+                        gtoks[i] = vk_alloc_handle(VKH_DESC_SET, a[0], gai.descriptorPool, hsets[i]);
+                        if (gtoks[i] == 0) { alloc_ok = 0; break; }
+                    }
+                    if (!alloc_ok || !vk_guest_write(vm, a[2], gtoks, sizeof(uint64_t) * gai.descriptorSetCount, pc)) {
+                        for (uint32_t i = 0; i < gai.descriptorSetCount; i++) {
+                            if (gtoks[i]) vk_free_handle(vk_lookup(gtoks[i], VKH_DESC_SET, a[0]));
+                        }
+                        res = VK_ERROR_OUT_OF_HOST_MEMORY;
+                    }
+                }
+            }
+        }
+    } else if (strcmp(sym, "vkUpdateDescriptorSets") == 0) {
+        has_ret = 0;
+        VkHandleEntry *de = vk_lookup(a[0], VKH_DEVICE, 0);
+        uint32_t wcnt = (uint32_t)a[1];
+        uint32_t ccnt = (uint32_t)a[3];
+        if (!de || wcnt == 0 || wcnt > 32U || a[2] == 0 || ccnt != 0) {
+            snprintf(detail, sizeof(detail), "REJECTED");
+        } else {
+            HostVkWriteDescriptorSet hw[32];
+            HostVkDescriptorBufferInfo hbi[32][4];
+            int ok = 1;
+            for (uint32_t i = 0; i < wcnt; i++) {
+                GuestVkWriteDescriptorSet gw;
+                if (!vk_guest_read(vm, a[2] + (uint64_t)i * sizeof(gw), &gw, sizeof(gw), pc)
+                    || gw.sType != VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+                    || gw.pNext != 0
+                    || gw.descriptorCount == 0 || gw.descriptorCount > 4U
+                    || (gw.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                        && gw.descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+                    || gw.pBufferInfo == 0 || gw.pImageInfo != 0 || gw.pTexelBufferView != 0) {
+                    ok = 0;
+                    break;
+                }
+                VkHandleEntry *dse = vk_lookup(gw.dstSet, VKH_DESC_SET, a[0]);
+                if (!dse) { ok = 0; break; }
+                for (uint32_t j = 0; j < gw.descriptorCount; j++) {
+                    GuestVkDescriptorBufferInfo gbi;
+                    if (!vk_guest_read(vm, gw.pBufferInfo + (uint64_t)j * sizeof(gbi), &gbi, sizeof(gbi), pc)) {
+                        ok = 0;
+                        break;
+                    }
+                    VkHandleEntry *be = vk_lookup(gbi.buffer, VKH_BUFFER, a[0]);
+                    if (!be) { ok = 0; break; }
+                    if (gbi.offset > be->alloc_size) { ok = 0; break; }
+                    if (gbi.range != VK_WHOLE_SIZE) {
+                        if (gbi.range == 0 || gbi.range > (be->alloc_size - gbi.offset)) {
+                            ok = 0;
+                            break;
+                        }
+                    }
+                    hbi[i][j].buffer = be->host_handle;
+                    hbi[i][j].offset = gbi.offset;
+                    hbi[i][j].range = gbi.range;
+                }
+                if (!ok) break;
+                memset(&hw[i], 0, sizeof(hw[i]));
+                hw[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                hw[i].dstSet = dse->host_handle;
+                hw[i].dstBinding = gw.dstBinding;
+                hw[i].dstArrayElement = gw.dstArrayElement;
+                hw[i].descriptorCount = gw.descriptorCount;
+                hw[i].descriptorType = gw.descriptorType;
+                hw[i].pBufferInfo = hbi[i];
+            }
+            if (ok) {
+                g_vk.vkUpdateDescriptorSets((HostVkDevice)(uintptr_t)de->host_handle, wcnt, hw, 0, NULL);
+            } else {
+                snprintf(detail, sizeof(detail), "REJECTED");
+            }
+        }
+    } else if (strcmp(sym, "vkCmdBindPipeline") == 0) {
+        has_ret = 0;
+        VkHandleEntry *ce = vk_lookup(a[0], VKH_CMDBUF, 0);
+        VkHandleEntry *pe = ce ? vk_lookup(a[2], VKH_PIPELINE, ce->parent_token) : NULL;
+        if (ce && pe && (uint32_t)a[1] == VK_PIPELINE_BIND_POINT_COMPUTE) {
+            g_vk.vkCmdBindPipeline((HostVkCommandBuffer)(uintptr_t)ce->host_handle, (uint32_t)a[1], pe->host_handle);
+        } else {
+            snprintf(detail, sizeof(detail), "REJECTED");
+        }
+    } else if (strcmp(sym, "vkCmdBindDescriptorSets") == 0) {
+        has_ret = 0;
+        /* (commandBuffer, pipelineBindPoint, layout, firstSet, descriptorSetCount, pDescriptorSets, dynamicOffsetCount, pDynamicOffsets) */
+        VkHandleEntry *ce = vk_lookup(a[0], VKH_CMDBUF, 0);
+        VkHandleEntry *ple = ce ? vk_lookup(a[2], VKH_PIPELINE_LAYOUT, ce->parent_token) : NULL;
+        uint32_t scnt = (uint32_t)a[4];
+        uint32_t dcnt = (uint32_t)a[6];
+        if (!ce || !ple || (uint32_t)a[1] != VK_PIPELINE_BIND_POINT_COMPUTE
+            || scnt == 0 || scnt > 8U || a[5] == 0 || dcnt != 0) {
+            snprintf(detail, sizeof(detail), "REJECTED");
+        } else {
+            uint64_t gtoks[8];
+            HostVkDescriptorSet hsets[8];
+            int ok = vk_guest_read(vm, a[5], gtoks, sizeof(uint64_t) * scnt, pc);
+            for (uint32_t i = 0; ok && i < scnt; i++) {
+                VkHandleEntry *dse = vk_lookup(gtoks[i], VKH_DESC_SET, ce->parent_token);
+                if (!dse) ok = 0;
+                else hsets[i] = dse->host_handle;
+            }
+            if (ok) {
+                g_vk.vkCmdBindDescriptorSets((HostVkCommandBuffer)(uintptr_t)ce->host_handle,
+                                             (uint32_t)a[1], ple->host_handle,
+                                             (uint32_t)a[3], scnt, hsets, 0, NULL);
+            } else {
+                snprintf(detail, sizeof(detail), "REJECTED");
+            }
+        }
+    } else if (strcmp(sym, "vkCmdDispatch") == 0) {
+        has_ret = 0;
+        VkHandleEntry *ce = vk_lookup(a[0], VKH_CMDBUF, 0);
+        uint32_t gx = (uint32_t)a[1], gy = (uint32_t)a[2], gz = (uint32_t)a[3];
+        if (ce && gx > 0 && gy > 0 && gz > 0 && gx <= 65535U && gy <= 65535U && gz <= 65535U) {
+            g_vk.vkCmdDispatch((HostVkCommandBuffer)(uintptr_t)ce->host_handle, gx, gy, gz);
+        } else {
+            snprintf(detail, sizeof(detail), "REJECTED");
         }
     } else {
         handled = 0;

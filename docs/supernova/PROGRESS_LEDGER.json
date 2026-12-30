@@ -113,8 +113,25 @@
       "gates": "rust=130 passed/0 failed, pytest=522 passed, z3=5/5, 6/6 cross-ISA AOT"
     }
   },
-  "latest_milestone": "M5",
-  "latest_tested_code_commit": "7d19ec33624e3bf1e3f82fb21b4af13e275494ee",
-  "current_milestone": "Milestone 6",
-  "latest_tested_sha": "a412892"
+  "latest_milestone": "M7",
+  "latest_tested_code_commit": "626536e137ed8afb419898c134b4d0a508460898",
+  "current_milestone": "Milestone 7",
+  "latest_tested_sha": "626536e",
+  "milestone_7": {
+    "status": "completed",
+    "base_commit": "dfe17b8570bc3f1825efb81f0dedc8c54c46eeeb",
+    "tested_code_sha": "626536e137ed8afb419898c134b4d0a508460898",
+    "branches_merged": [
+      "supernova/m7-aegis-vfs",
+      "supernova/m7-prometheus-atlas",
+      "supernova/m7-velocity-jobs"
+    ],
+    "receipt": "docs/supernova/M7_VERIFICATION_RECEIPT.json",
+    "summary": {
+      "aegis_vfs_and_busybox": "20/20 stock BusyBox applets 3-way bit-exact (incl. printf, find, tar -cf/-tf/-xf) + RO/RW/badbuf negative controls PASS",
+      "prometheus_atlas": "Unchanged /usr/bin/sha256sum 3-way bit-exact; /usr/bin/sed diagnosed & 4 libc stubs added; RTLD_LOCAL/GLOBAL + concurrent per-thread plugin DTV TLS 3-way PASS; opt-in CHIMERA_CHECKPOINT_SYSCALLS/PCS verified",
+      "velocity_jobs": "ARM64 --jobs 2: 1.82x cold speedup (2.25x compile) at 379.50 MiB RSS; RV64 --jobs 2: 1.74x cold speedup (2.16x compile) at 401.39 MiB RSS; parity/corrupt-recovery/concurrent/selective-invalidation all PASS",
+      "gates": "fmt/clippy/133 rust tests/522 pytest/Z3 5.5.0 + all M2-M6 regressions PASS"
+    }
+  }
 }

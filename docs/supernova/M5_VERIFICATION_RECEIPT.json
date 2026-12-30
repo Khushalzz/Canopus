@@ -1,0 +1,378 @@
+{
+  "milestone": "Operation Supernova \u2014 Milestone 5",
+  "tested_code_commit": "7d19ec33624e3bf1e3f82fb21b4af13e275494ee",
+  "tested_code_short": "7d19ec3",
+  "branch": "supernova/integration",
+  "branches_merged": [
+    "supernova/m5-ffi-and-recovery",
+    "supernova/m5-ascension-32bit"
+  ],
+  "protected_refs_verified_untouched": {
+    "origin/main": "e691993c8718a67bde5e0fa5f170a11897d985fa",
+    "origin/develop/v2.8-eclipse": "1a9cd959826d65cc3181cdc737d792f8de9edb50",
+    "tag_count": 7
+  },
+  "locked_gates": {
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_all_targets_deny_warnings": "PASS",
+    "cargo_test_workspace_locked": {
+      "status": "PASS",
+      "passed": 133,
+      "failed": 0,
+      "filtered_out": 1,
+      "skipped_note": "parses_and_resolves_star_dynamic_elf (explicitly skipped)"
+    },
+    "pytest_python_backend": {
+      "status": "PASS",
+      "passed": 522,
+      "skipped": 26,
+      "subtests_passed": 402
+    },
+    "z3_validator_self_test": {
+      "status": "PASS",
+      "solver": "Z3 5.5.0",
+      "passed": 5,
+      "total": 5
+    }
+  },
+  "deliverables": {
+    "m3_typed_ffi_reproduction_and_fix": {
+      "status": "PASS",
+      "root_cause": "M4 ad-hoc harness used wrong symbol/ABI token (`sysv` instead of `sysv_amd64`); also enhanced `infer_bridged_library` in `dyn_elf.rs` so unversioned symbols prefer `--host-bridge-lib` sonames over `libc.so.6`, enabling exact-soname manifests without wildcards.",
+      "exact_results": {
+        "exact_soname_manifest": true,
+        "manifest_sig": "u64(u64,u64,f64,buf_rw,len,cb_u64_u64_ctx,ctx)",
+        "oracle_x86_64": {
+          "cmd": "/tmp/m5_ffi_repro/app_ffi_m3.x86_64",
+          "rc": 0,
+          "stdout": "ATLAS_FFI_E2E res=0x0000000000000511 bsum=0x00000000000000c8 tls=0x00000000beef0042",
+          "stderr": ""
+        },
+        "native_arm64": {
+          "cmd": "qemu-aarch64 -L /usr/aarch64-linux-gnu /tmp/m5_ffi_repro/app_ffi_m3.aarch64",
+          "rc": 0,
+          "stdout": "ATLAS_FFI_E2E res=0x0000000000000511 bsum=0x00000000000000c8 tls=0x00000000beef0042",
+          "stderr": ""
+        },
+        "native_riscv64": {
+          "cmd": "qemu-riscv64 -L /usr/riscv64-linux-gnu /tmp/m5_ffi_repro/app_ffi_m3.riscv64",
+          "rc": 0,
+          "stdout": "ATLAS_FFI_E2E res=0x0000000000000511 bsum=0x00000000000000c8 tls=0x00000000beef0042",
+          "stderr": ""
+        },
+        "bit_exact_3way": true,
+        "neg_ro_buffer": {
+          "cmd": "qemu-aarch64 -L /usr/aarch64-linux-gnu /tmp/m5_ffi_repro/app_ffi_neg_ro.aarch64",
+          "rc": 125,
+          "stdout": "",
+          "stderr": "CHIMERA: guest fault at 0x401020: write to read-only guest page"
+        },
+        "neg_unlisted_sym": {
+          "cmd": "qemu-aarch64 -L /usr/aarch64-linux-gnu /tmp/m5_ffi_repro/app_ffi_neg_unlisted.aarch64",
+          "rc": 124,
+          "stdout": "",
+          "stderr": "CHIMERA: unimplemented bridge stub libhost_m3_math.so!host_unlisted_secret at guest 0x401020"
+        },
+        "neg_unsupported_abi": {
+          "cmd": "qemu-aarch64 -L /usr/aarch64-linux-gnu /tmp/m5_ffi_repro/app_ffi_m3.aarch64",
+          "rc": 124,
+          "stdout": "",
+          "stderr": "CHIMERA typed-ffi: rejected unsupported ABI 'stdcall' for host_compute_and_callback\nCHIMERA: unimplemented bridge stub libhost_m3_math.so!host_compute_and_callback at guest 0x401082"
+        },
+        "all_negatives_rejected": true
+      }
+    },
+    "prometheus_velocity_generalized_indirect_recovery_and_busybox_11_of_11": {
+      "status": "PASS",
+      "mechanism": "Generalized bounded RIP-relative LEA executable-pointer callback discovery (`SeedSource::PcRelativeCallback` + `discover_pc_relative_exec_callbacks` in `recovery.rs`) with `iced_x86` multi-instruction validation; zero hardcoded BusyBox addresses; precise fail-closed traps retained.",
+      "binary": "/usr/bin/busybox",
+      "binary_sha256": "3d9f2889d6782537624a4e1a10e68a2ddd53e0ee8bac02676f27308f42ec6bf6",
+      "blocks": 107850,
+      "regions": 568,
+      "telemetry": {
+        "arm64_cold": {
+          "cgroup_memory_bytes": 0,
+          "compile_ms": 13410,
+          "discover_ms": 274,
+          "link_ms": 3085,
+          "partition_ms": 106,
+          "peak_rss_kib": 350568,
+          "region_cache_hits": 0,
+          "region_cache_misses": 568,
+          "spilled_object_bytes": 51847408
+        },
+        "arm64_warm": {
+          "cgroup_memory_bytes": 0,
+          "compile_ms": 630,
+          "discover_ms": 275,
+          "link_ms": 3259,
+          "partition_ms": 116,
+          "peak_rss_kib": 82568,
+          "region_cache_hits": 568,
+          "region_cache_misses": 0,
+          "spilled_object_bytes": 51847408
+        },
+        "rv64_cold": {
+          "cgroup_memory_bytes": 0,
+          "compile_ms": 15143,
+          "discover_ms": 261,
+          "link_ms": 3242,
+          "partition_ms": 100,
+          "peak_rss_kib": 362476,
+          "region_cache_hits": 0,
+          "region_cache_misses": 568,
+          "spilled_object_bytes": 72212144
+        },
+        "rv64_warm": {
+          "cgroup_memory_bytes": 0,
+          "compile_ms": 663,
+          "discover_ms": 284,
+          "link_ms": 3277,
+          "partition_ms": 127,
+          "peak_rss_kib": 82396,
+          "region_cache_hits": 568,
+          "region_cache_misses": 0,
+          "spilled_object_bytes": 72212144
+        }
+      },
+      "applets_verified": {
+        "passed": 14,
+        "total": 14,
+        "cases": {
+          "true": {
+            "match": true,
+            "rc": {
+              "x86": 0,
+              "arm64": 0,
+              "rv64": 0
+            },
+            "stdout_len": 0,
+            "stdout_sample": ""
+          },
+          "false": {
+            "match": true,
+            "rc": {
+              "x86": 1,
+              "arm64": 1,
+              "rv64": 1
+            },
+            "stdout_len": 0,
+            "stdout_sample": ""
+          },
+          "echo": {
+            "match": true,
+            "rc": {
+              "x86": 0,
+              "arm64": 0,
+              "rv64": 0
+            },
+            "stdout_len": 28,
+            "stdout_sample": "CANOPUS_M5_BUSYBOX_11_OF_11\n"
+          },
+          "expr": {
+            "match": true,
+            "rc": {
+              "x86": 0,
+              "arm64": 0,
+              "rv64": 0
+            },
+            "stdout_len": 3,
+            "stdout_sample": "42\n"
+          },
+          "wc": {
+            "match": true,
+            "rc": {
+              "x86": 0,
+              "arm64": 0,
+              "rv64": 0
+            },
+            "stdout_len": 30,
+            "stdout_sample": "        2         5        31\n"
+          },
+          "tr": {
+            "match": true,
+            "rc": {
+              "x86": 0,
+              "arm64": 0,
+              "rv64": 0
+            },
+            "stdout_len": 21,
+            "stdout_sample": "CANOPUS SUPERNOVA M5\n"
+          },
+          "md5sum": {
+            "match": true,
+            "rc": {
+              "x86": 0,
+              "arm64": 0,
+              "rv64": 0
+            },
+            "stdout_len": 36,
+            "stdout_sample": "d8ce6dbe7e7284b06c4d9ce373eb478d  -\n"
+          },
+          "sha256sum": {
+            "match": true,
+            "rc": {
+              "x86": 0,
+              "arm64": 0,
+              "rv64": 0
+            },
+            "stdout_len": 68,
+            "stdout_sample": "b79e4adbd8f3022fa52b69f5723572d2771de16da6c94d8fe53cffbaecc086f8  -\n"
+          },
+          "head": {
+            "match": true,
+            "rc": {
+              "x86": 0,
+              "arm64": 0,
+              "rv64": 0
+            },
+            "stdout_len": 12,
+            "stdout_sample": "line1\nline2\n"
+          },
+          "base64": {
+            "match": true,
+            "rc": {
+              "x86": 0,
+              "arm64": 0,
+              "rv64": 0
+            },
+            "stdout_len": 17,
+            "stdout_sample": "Q2Fub3B1cyBBT1QK\n"
+          },
+          "sort_basic_dups": {
+            "match": true,
+            "rc": {
+              "x86": 0,
+              "arm64": 0,
+              "rv64": 0
+            },
+            "stdout_len": 38,
+            "stdout_sample": "apple\napple\nbanana\nbanana\ncherry\ndate\n"
+          },
+          "sort_unique_rev": {
+            "match": true,
+            "rc": {
+              "x86": 0,
+              "arm64": 0,
+              "rv64": 0
+            },
+            "stdout_len": 26,
+            "stdout_sample": "delta\ncharlie\nbravo\nalpha\n"
+          },
+          "sort_numeric": {
+            "match": true,
+            "rc": {
+              "x86": 0,
+              "arm64": 0,
+              "rv64": 0
+            },
+            "stdout_len": 1310,
+            "stdout_sample": "-4962\n-4946\n-4860\n-4848\n-4780\n-4761\n-4749\n-4701\n-4684\n-4652\n-4625\n-4606\n-4601\n-4"
+          },
+          "sort_large_2000": {
+            "match": true,
+            "rc": {
+              "x86": 0,
+              "arm64": 0,
+              "rv64": 0
+            },
+            "stdout_len": 26000,
+            "stdout_sample": "item_0000_11\nitem_0000_14\nitem_0000_26\nitem_0000_29\nitem_0000_51\nitem_0000_65\nit"
+          }
+        }
+      }
+    },
+    "ascension_equinox_isa_neutral_streaming_and_real_i386": {
+      "status": "PASS",
+      "isa_neutral_cache": "Added `IsaProfile` (`isa_name`, `addr_width_bits`, `endianness`, `min_insn_align`, `abi_key`) and `velocity_region_cache_key_for_isa` in `chimera-codegen/src/region.rs` + `cranelift_backend.rs`, verified by unit test `isa_profile_isolates_region_cache_keys`.",
+      "formats_added": [
+        "BinaryFormat::Elf32X86 (EM_386)",
+        "BinaryFormat::Pe32X86 (COFF_MACHINE_X86, 4-byte IAT patching)"
+      ],
+      "i386_features_verified": [
+        "cdecl calling convention",
+        "stdcall calling convention (ret imm16 stack cleanup)",
+        "fastcall calling convention (ECX/EDX + ret imm16)",
+        "indirect 32-bit function-pointer callbacks",
+        "checked 32-bit memory & zero-extension",
+        "32-bit TLS via int 0x80 SYS_set_thread_area (243) + mov gs, ax + gs:[off] load/store",
+        "Linux i386 int 0x80 syscall bridge (linux_raw_i386)"
+      ],
+      "i386_elf32_oracle_run": {
+        "source": "tests/supernova_m5/i386_m5_suite.c",
+        "source_sha256": "32d87eafe5c4d6b8a70990b5c71dde1bf9dd1e641cb2ed801bd441678e770693",
+        "elf32_sha256": "21c78963c054187ff629c7c15380828a5ba0a6fdc9f64841a5b2a3e7c4ed342d",
+        "oracle_qemu_i386": {
+          "rc": 0,
+          "stdout": "I386_M5 cdecl=00037f2c std=00000208 fast=0000029f cb=0000e00c tls=13a82497"
+        },
+        "native_arm64_streaming": {
+          "rc": 0,
+          "stdout": "I386_M5 cdecl=00037f2c std=00000208 fast=0000029f cb=0000e00c tls=13a82497"
+        },
+        "native_rv64gc_streaming": {
+          "rc": 0,
+          "stdout": "I386_M5 cdecl=00037f2c std=00000208 fast=0000029f cb=0000e00c tls=13a82497"
+        },
+        "three_way_bit_exact": true
+      }
+    },
+    "regressions": {
+      "six_direction_aot": {
+        "x86_64_to_aarch64": {
+          "rc": 55,
+          "expected_rc": 55,
+          "match": true
+        },
+        "x86_64_to_riscv64": {
+          "rc": 55,
+          "expected_rc": 55,
+          "match": true
+        },
+        "aarch64_to_x86_64": {
+          "rc": 55,
+          "expected_rc": 55,
+          "match": true
+        },
+        "aarch64_to_riscv64": {
+          "rc": 55,
+          "expected_rc": 55,
+          "match": true
+        },
+        "riscv64_to_x86_64": {
+          "rc": 55,
+          "expected_rc": 55,
+          "match": true
+        },
+        "riscv64_to_aarch64": {
+          "rc": 55,
+          "expected_rc": 55,
+          "match": true
+        }
+      },
+      "m4_cpp_cross_dso_arm64": {
+        "oracle_x86_64": {
+          "rc": 0,
+          "stdout": "ATLAS_CPP_M4 tag=0x4200 ok=16941 caught=777 msg=m4_cross_dso_boom"
+        },
+        "native_arm64": {
+          "rc": 0,
+          "stdout": "ATLAS_CPP_M4 tag=0x4200 ok=16941 caught=777 msg=m4_cross_dso_boom"
+        },
+        "bit_exact": true
+      },
+      "m3_m4_d3d11_pe_arm64": {
+        "rc": 0,
+        "stdout": "SPECTRA_D3D11_E2E fl=0xb000 corner=(25,51,102,255) center=(125,66,63,255) fnv=0x74b2286da20414ed com=(2,1,0)",
+        "pass": true
+      }
+    }
+  },
+  "honest_sandbox_blockers_and_pending": {
+    "armv7_elf_and_android_jni_armeabi_v7a": "blocked_absent_toolchain: arm-linux-gnueabihf-gcc / arm-linux-gnueabi-gcc / Android NDK absent in offline sandbox; no fake semantics added.",
+    "pe32_mingw_e2e_oracle": "blocked_absent_toolchain: i686-w64-mingw32-gcc absent in offline sandbox; PE32 loader, 4-byte IAT patching, and stdcall/fastcall 32-bit lifting implemented and unit-tested.",
+    "nexus_mips_ppc_sleigh": "blocked_absent_specs_and_toolchains: mips/powerpc cross-compilers and Ghidra .sla/.slaspec files absent in offline sandbox; zero handwritten fake semantics or runtime interpretation added.",
+    "atlas_stock_7zz": "blocked_absent_binary: 7zz/7z not installed in offline sandbox.",
+    "spectra_physical_moto_g51_5g_dxvk": "pending_physical_device: offline sandbox has no Vulkan GPU or Android NDK; deployment manifest MOTO_G51_5G_DEPLOY.json preserved."
+  }
+}

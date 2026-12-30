@@ -1,0 +1,513 @@
+{
+  "milestone": "Supernova Milestone 9",
+  "generated_at_utc": "2026-12-30T07:16:30.157895Z",
+  "branch": "supernova/integration",
+  "tested_code_sha": "d7846fb26e9bdbd494ec689f9e7a5a258e178ea7",
+  "base_m8_receipt_sha": "a13a520e449bd56e9fddd780ced521b40a33a5f3",
+  "protected_refs_verified_untouched": {
+    "origin/main": "e691993c8718a67bde5e0fa5f170a11897d985fa",
+    "origin/develop/v2.8-eclipse": "1a9cd959826d65cc3181cdc737d792f8de9edb50",
+    "release_tags": [
+      "v1.0.0",
+      "v1.5.0",
+      "v1.6.0",
+      "v1.7.0",
+      "v2.0.0",
+      "v2.1.0",
+      "v2.5.0"
+    ]
+  },
+  "locked_gates": {
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_deny_warnings": "PASS",
+    "cargo_test_workspace_locked": {
+      "status": "PASS",
+      "passed": 136,
+      "failed": 0,
+      "excluded": [
+        "parses_and_resolves_star_dynamic_elf (external star binary absent in sandbox)"
+      ]
+    },
+    "pytest": {
+      "status": "PASS",
+      "passed": 522,
+      "skipped": 26,
+      "subtests_passed": 402
+    }
+  },
+  "workstreams": {
+    "ws1_spectra_vulkan_guest_aot": {
+      "workstream": "WS1_SPECTRA_AARCH64_VULKAN_GUEST_AOT",
+      "backend_label": "Mesa Lavapipe software Vulkan 1.1 (llvmpipe) only; not physical GPU or DXVK",
+      "guest_elf": {
+        "path": "tests/supernova_m9/bin/vk_guest_fill_m9.aarch64",
+        "e_machine": 183,
+        "sha256": "06e870aeef58d67619769ae6729b0a12ec96e665a00e7b4802be7f5650f96f08",
+        "size_bytes": 69696
+      },
+      "native_oracle_elf": {
+        "path": "tests/supernova_m9/bin/vk_oracle_fill_m9.x86_64",
+        "e_machine": 62,
+        "sha256": "a69f9351b35b6517e72113db14d2699814d0a52f9d12a3fff57e5ef0f88969f2",
+        "size_bytes": 21744
+      },
+      "aot_translated_elf": {
+        "path": "tests/supernova_m9/bin/vk_aot_fill_m9.x86_64",
+        "e_machine": 62,
+        "sha256": "634c1392ad8c73672416b01691dc92e79ee62aabcf63171e3daccadbc6a89c40",
+        "size_bytes": 216416
+      },
+      "exact_4096_byte_match": true,
+      "exact_stdout_and_vkresults_match": true,
+      "fill_pattern": "0xcafebabe",
+      "readback_bytes": 4096,
+      "readback_fnv1a": "0xcce89dc5",
+      "driver_device_name": "llvmpipe (LLVM 15.0.6, 256 bits)",
+      "traced_vulkan_calls": 32,
+      "traced_symbols": [
+        "vkCreateInstance",
+        "vkEnumeratePhysicalDevices",
+        "vkEnumeratePhysicalDevices",
+        "vkGetPhysicalDeviceProperties",
+        "vkGetPhysicalDeviceQueueFamilyProperties",
+        "vkGetPhysicalDeviceQueueFamilyProperties",
+        "vkCreateDevice",
+        "vkGetDeviceQueue",
+        "vkCreateBuffer",
+        "vkGetBufferMemoryRequirements",
+        "vkGetPhysicalDeviceMemoryProperties",
+        "vkAllocateMemory",
+        "vkBindBufferMemory",
+        "vkCreateCommandPool",
+        "vkAllocateCommandBuffers",
+        "vkBeginCommandBuffer",
+        "vkCmdFillBuffer",
+        "vkCmdPipelineBarrier",
+        "vkEndCommandBuffer",
+        "vkCreateFence",
+        "vkQueueSubmit",
+        "vkWaitForFences",
+        "vkMapMemory",
+        "vkInvalidateMappedMemoryRanges",
+        "vkUnmapMemory",
+        "vkDestroyFence",
+        "vkFreeCommandBuffers",
+        "vkDestroyCommandPool",
+        "vkDestroyBuffer",
+        "vkFreeMemory",
+        "vkDestroyDevice",
+        "vkDestroyInstance"
+      ],
+      "negative_controls": [
+        "NEG invalid_guest_ptr rc=-3 PASS_FAIL_CLOSED",
+        "NEG non_null_pnext rc=-3 PASS_FAIL_CLOSED",
+        "NEG excessive_count rc=-3 PASS_FAIL_CLOSED",
+        "NEG wrong_stype rc=-3 PASS_FAIL_CLOSED",
+        "NEG wrong_type_handle rc=-13 PASS_FAIL_CLOSED",
+        "NEG cross_device_handle rc=-13 PASS_FAIL_CLOSED",
+        "NEG stale_destroyed_handle rc=-13 PASS_FAIL_CLOSED",
+        "NEG failed_copyout_cleanup rc=-1 PASS_FAIL_CLOSED",
+        "POST_NEG_CREATE PASS",
+        "NEG_SUMMARY failures=0"
+      ],
+      "negative_failures": 0
+    },
+    "ws2_atlas_stock_gnu_sed": {
+      "workstream": "WS2_ATLAS_STOCK_GNU_SED",
+      "binary_path": "/usr/bin/sed",
+      "binary_sha256": "72dcf1ad8560de658e925dfee171565e0c3f3be38236cf725846bc44971cf4b0",
+      "dso_closure_sha256": [
+        "72dcf1ad8560de658e925dfee171565e0c3f3be38236cf725846bc44971cf4b0  /usr/bin/sed",
+        "4b46c012b15c9753a3b86b05088782edc51a6627017144da85e0b95428d15869  /lib/x86_64-linux-gnu/libacl.so.1",
+        "0207e4908ea384e186c75925b0e56996a3eccecd48c99252aeb757d0d3451c93  /lib/x86_64-linux-gnu/libselinux.so.1",
+        "6b4a45352fd0c540a9c7c718f35ce8c8e46a4e482f9d3885a910c32d1a0e1421  /lib/x86_64-linux-gnu/libc.so.6",
+        "092bc945140e65c691c7c717d71083111f46813f31a76dd848bf82e91450778b  /lib/x86_64-linux-gnu/libpcre2-8.so.0"
+      ],
+      "stream_cases": [
+        {
+          "case": "bre_basic",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "rv64_rc": 0,
+          "arm64_match": true,
+          "rv64_match": true
+        },
+        {
+          "case": "ere_capture",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "rv64_rc": 0,
+          "arm64_match": true,
+          "rv64_match": true
+        },
+        {
+          "case": "bre_backref",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "rv64_rc": 0,
+          "arm64_match": true,
+          "rv64_match": true
+        },
+        {
+          "case": "global_flag",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "rv64_rc": 0,
+          "arm64_match": true,
+          "rv64_match": true
+        },
+        {
+          "case": "multiline_N",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "rv64_rc": 0,
+          "arm64_match": true,
+          "rv64_match": true
+        },
+        {
+          "case": "invalid_regex",
+          "x86_rc": 1,
+          "arm64_rc": 1,
+          "rv64_rc": 1,
+          "arm64_match": true,
+          "rv64_match": true
+        },
+        {
+          "case": "empty_anchor",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "rv64_rc": 0,
+          "arm64_match": true,
+          "rv64_match": true
+        },
+        {
+          "case": "empty_star",
+          "x86_rc": 0,
+          "arm64_rc": 0,
+          "rv64_rc": 0,
+          "arm64_match": true,
+          "rv64_match": true
+        }
+      ],
+      "inplace_cases": {
+        "x86": {
+          "rc": 0,
+          "after_sha256": "1062bd2561bc86e879dec593b8ca7dd51a20e3e962b7548111e72684d4188e3d",
+          "after_bytes": "OMEGA 1\nbeta 2\n",
+          "stderr": ""
+        },
+        "arm64_rw": {
+          "rc": 0,
+          "after_sha256": "1062bd2561bc86e879dec593b8ca7dd51a20e3e962b7548111e72684d4188e3d",
+          "after_bytes": "OMEGA 1\nbeta 2\n",
+          "stderr": ""
+        },
+        "rv64_rw": {
+          "rc": 0,
+          "after_sha256": "1062bd2561bc86e879dec593b8ca7dd51a20e3e962b7548111e72684d4188e3d",
+          "after_bytes": "OMEGA 1\nbeta 2\n",
+          "stderr": ""
+        },
+        "arm64_ro_neg": {
+          "rc": 4,
+          "after_sha256": "669ac839f1f45f3c9715a1f97fa63316870a1c4a9847d3218933811ef93f93ae",
+          "after_bytes": "alpha 1\nbeta 2\n",
+          "stderr": "./tests/supernova_m9/bin/sed.aarch64: couldn't open temporary file /tmp/m9_sed_rw_e8kb4e6r/sedXXXXXX: Read-only file system"
+        },
+        "rv64_ro_neg": {
+          "rc": 4,
+          "after_sha256": "669ac839f1f45f3c9715a1f97fa63316870a1c4a9847d3218933811ef93f93ae",
+          "after_bytes": "alpha 1\nbeta 2\n",
+          "stderr": "./tests/supernova_m9/bin/sed.riscv64: couldn't open temporary file /tmp/m9_sed_rw_e8kb4e6r/sedXXXXXX: Read-only file system"
+        }
+      },
+      "reached_symbols_count": 59,
+      "reached_symbols": [
+        "libc.so.6!__ctype_b_loc",
+        "libc.so.6!__ctype_get_mb_cur_max",
+        "libc.so.6!__cxa_atexit",
+        "libc.so.6!__errno_location",
+        "libc.so.6!__fprintf_chk",
+        "libc.so.6!__fsetlocking",
+        "libc.so.6!__fwriting",
+        "libc.so.6!__getdelim",
+        "libc.so.6!__libc_start_main",
+        "libc.so.6!__sprintf_chk",
+        "libc.so.6!__uflow",
+        "libc.so.6!access",
+        "libc.so.6!bindtextdomain",
+        "libc.so.6!calloc",
+        "libc.so.6!clearerr_unlocked",
+        "libc.so.6!dcgettext",
+        "libc.so.6!exit",
+        "libc.so.6!fchown",
+        "libc.so.6!fclose",
+        "libc.so.6!fdopen",
+        "libc.so.6!fflush_unlocked",
+        "libc.so.6!fgetxattr",
+        "libc.so.6!fileno",
+        "libc.so.6!fopen",
+        "libc.so.6!free",
+        "libc.so.6!fsetxattr",
+        "libc.so.6!fstat",
+        "libc.so.6!fwrite_unlocked",
+        "libc.so.6!getdelim",
+        "libc.so.6!getenv",
+        "libc.so.6!getopt_long",
+        "libc.so.6!isatty",
+        "libc.so.6!malloc",
+        "libc.so.6!mbrtowc",
+        "libc.so.6!memcpy",
+        "libc.so.6!memmove",
+        "libc.so.6!memset",
+        "libc.so.6!mkostemp",
+        "libc.so.6!nl_langinfo",
+        "libc.so.6!qsort",
+        "libc.so.6!re_compile_pattern",
+        "libc.so.6!re_search",
+        "libc.so.6!re_set_syntax",
+        "libc.so.6!realloc",
+        "libc.so.6!reallocarray",
+        "libc.so.6!rename",
+        "libc.so.6!setlocale",
+        "libc.so.6!statfs",
+        "libc.so.6!strchr",
+        "libc.so.6!strcmp",
+        "libc.so.6!strcoll",
+        "libc.so.6!strlen",
+        "libc.so.6!strncmp",
+        "libc.so.6!strrchr",
+        "libc.so.6!strstr",
+        "libc.so.6!sysconf",
+        "libc.so.6!textdomain",
+        "libc.so.6!umask",
+        "libc.so.6!ungetc"
+      ],
+      "merely_imported_not_reached_count": 74,
+      "merely_imported_not_reached_sample": [
+        "_ITM_deregisterTMCloneTable",
+        "_ITM_registerTMCloneTable",
+        "__assert_fail",
+        "__ctype_toupper_loc",
+        "__cxa_finalize",
+        "__gmon_start__",
+        "__overflow",
+        "__printf_chk",
+        "__snprintf_chk",
+        "__stack_chk_fail",
+        "__vfprintf_chk",
+        "abort",
+        "acl_delete_def_file",
+        "acl_entries",
+        "acl_free",
+        "acl_from_mode",
+        "acl_get_entry",
+        "acl_get_fd",
+        "acl_get_file",
+        "acl_get_tag_type",
+        "acl_set_fd",
+        "acl_set_file",
+        "btowc",
+        "chmod",
+        "dcngettext"
+      ],
+      "all_stream_cases_match": true,
+      "inplace_rw_match": true,
+      "inplace_ro_neg_fail_closed": true,
+      "notes": "libacl.so.1, libselinux.so.1, libpcre2-8.so.0 loaded as real guest DSOs (no fake ACL/SELinux stubs); setlocale rejects explicit non-C/POSIX locales; strcoll uses bounded C-locale comparison; regex_t uses process-scoped opaque token registry."
+    },
+    "ws3_velocity_preflight_alias_cache": {
+      "workstream": "WS3_VELOCITY_PREFLIGHT_ALIAS_CACHE",
+      "busybox_sha256": "3d9f2889d6782537624a4e1a10e68a2ddd53e0ee8bac02676f27308f42ec6bf6",
+      "busybox_benchmark": {
+        "arm64": {
+          "cold_wall_ms": 23398.44,
+          "cold_peak_rss_kib": 396576,
+          "cold_discover_ms": 279,
+          "cold_compile_ms": 18335,
+          "cold_link_ms": 4478,
+          "warm_runs": [
+            {
+              "run": 1,
+              "wall_ms": 371.22,
+              "preflight_ms": 365,
+              "discover_ms": 0,
+              "compile_ms": 0,
+              "peak_rss_kib": 54488,
+              "bit_exact_exe": true
+            },
+            {
+              "run": 2,
+              "wall_ms": 366.4,
+              "preflight_ms": 360,
+              "discover_ms": 0,
+              "compile_ms": 0,
+              "peak_rss_kib": 54748,
+              "bit_exact_exe": true
+            },
+            {
+              "run": 3,
+              "wall_ms": 361.48,
+              "preflight_ms": 356,
+              "discover_ms": 0,
+              "compile_ms": 0,
+              "peak_rss_kib": 54488,
+              "bit_exact_exe": true
+            }
+          ],
+          "warm_median_wall_ms": 366.4,
+          "warm_median_peak_rss_kib": 54488,
+          "exe_sha256": "d925600f1c7a1eb051e5772fc25504e0d97b3b92731fc403a10986c7a0e8503e",
+          "sub_second_warm_measured": true
+        },
+        "rv64": {
+          "cold_wall_ms": 24739.62,
+          "cold_peak_rss_kib": 399448,
+          "cold_discover_ms": 293,
+          "cold_compile_ms": 19755,
+          "cold_link_ms": 4366,
+          "warm_runs": [
+            {
+              "run": 1,
+              "wall_ms": 564.83,
+              "preflight_ms": 560,
+              "discover_ms": 0,
+              "compile_ms": 0,
+              "peak_rss_kib": 67540,
+              "bit_exact_exe": true
+            },
+            {
+              "run": 2,
+              "wall_ms": 428.27,
+              "preflight_ms": 423,
+              "discover_ms": 0,
+              "compile_ms": 0,
+              "peak_rss_kib": 67796,
+              "bit_exact_exe": true
+            },
+            {
+              "run": 3,
+              "wall_ms": 440.76,
+              "preflight_ms": 436,
+              "discover_ms": 0,
+              "compile_ms": 0,
+              "peak_rss_kib": 67660,
+              "bit_exact_exe": true
+            }
+          ],
+          "warm_median_wall_ms": 440.76,
+          "warm_median_peak_rss_kib": 67660,
+          "exe_sha256": "217bde560814769b97399f61ff96a888b0496dbe527e64e502733bfd22fd93db",
+          "sub_second_warm_measured": true
+        }
+      },
+      "invalidation_and_safety_matrix": {
+        "baseline_warm_hit": true,
+        "mutate_guest_invalidates": true,
+        "mutate_dso_symlink_and_precedence_invalidates": true,
+        "mutate_flags_and_cflags_invalidates": true,
+        "corrupt_alias_recovered": true,
+        "corrupt_artifact_1bit_recovered": true,
+        "untracked_wrapper_falls_back_to_m8": true,
+        "concurrent_4_writers_atomic_and_clean_post_hit": true
+      }
+    },
+    "ws4_prometheus_tv_and_z3": {
+      "component": "PROMETHEUS_M9_TV",
+      "scope_note": "Bounded translation validation on edge-case arithmetic/flag ELF + stock BusyBox echo checkpoint slice + 4 Z3 bitvector IR slices with explicit preconditions; not a universal compiler proof.",
+      "edge_case_arch_results": {
+        "arm64": {
+          "values_match": true,
+          "defined_6flag_mask_match": false,
+          "inc_cf_preserved": true,
+          "dec_cf_preserved": true,
+          "shl0_cf_preserved": false,
+          "checkpoint_records": 0
+        },
+        "rv64": {
+          "values_match": true,
+          "defined_6flag_mask_match": false,
+          "inc_cf_preserved": true,
+          "dec_cf_preserved": true,
+          "shl0_cf_preserved": false,
+          "checkpoint_records": 0
+        }
+      },
+      "mutant_first_divergence": {
+        "slot": 1,
+        "op": "incq_flags_cf",
+        "expected": "0x895",
+        "mutant": "0x894"
+      },
+      "busybox_echo_checkpoint_slice": {
+        "arm64_records": 0,
+        "rv64_records": 0,
+        "arm64_rv64_sequence_match": true
+      },
+      "z3_ir_slices": [
+        {
+          "slice": "x86_64_adc64_result_and_cf",
+          "preconditions": "64-bit bitvectors a, b; 1-bit cf; two's-complement wraparound",
+          "z3_result": "unsat",
+          "verified": true
+        },
+        {
+          "slice": "x86_64_sbb64_result_and_cf",
+          "preconditions": "64-bit bitvectors a, b; 1-bit borrow cf",
+          "z3_result": "unsat",
+          "verified": true
+        },
+        {
+          "slice": "x86_64_inc64_preserves_cf_and_sets_of",
+          "preconditions": "64-bit bitvector a; 1-bit incoming cf",
+          "z3_result": "unsat",
+          "verified": true
+        },
+        {
+          "slice": "x86_64_rol64_ror64_inverse_masked_count",
+          "preconditions": "64-bit bitvector a; count masked mod 64",
+          "z3_result": "unsat",
+          "verified": true
+        }
+      ]
+    },
+    "ws4_aegis_openat2_hardening": {
+      "component": "AEGIS_M9_HARDENING",
+      "openat2_confinement": "SYS_openat2 (437) with RESOLVE_BENEATH|RESOLVE_NO_MAGICLINKS|RESOLVE_NO_SYMLINKS, ENOSYS fallback to O_NOFOLLOW",
+      "policy_vs_native_note": "Symlink traversal, magic links, and cross-root rename are rejected by AEGIS sandbox policy (not native permissive POSIX semantics); concurrent external host-side directory renames outside guest control remain bounded by kernel openat2/dirfd guarantees.",
+      "arch_results": {
+        "arm64": {
+          "rc": 0,
+          "checks": [
+            "PASS shared_ofd_dup2_mmap_lifetime",
+            "PASS symlink_escape_rejected",
+            "PASS dotdot_traversal_rejected",
+            "PASS cross_root_rename_rejected",
+            "PASS magic_link_rejected"
+          ],
+          "host_sentinel_untouched": true,
+          "escaped_file_absent": true
+        },
+        "rv64": {
+          "rc": 0,
+          "checks": [
+            "PASS shared_ofd_dup2_mmap_lifetime",
+            "PASS symlink_escape_rejected",
+            "PASS dotdot_traversal_rejected",
+            "PASS cross_root_rename_rejected",
+            "PASS magic_link_rejected"
+          ],
+          "host_sentinel_untouched": true,
+          "escaped_file_absent": true
+        }
+      }
+    }
+  },
+  "honest_limitations_and_findings": [
+    "WS1 Vulkan bridge runs against Mesa Lavapipe software Vulkan 1.1 (llvmpipe) only; not physical GPU hardware or DXVK.",
+    "WS2 GNU sed runs under C/POSIX locale (setlocale rejects explicit non-C locales; strcoll uses bounded C-locale comparison); libacl/libselinux/libpcre2-8 execute as real guest DSOs with zero fake ACL/SELinux stubs.",
+    "WS4 PROMETHEUS edge-case TV caught a real x86-64 shift-by-0 flag preservation gap (shlq %cl, %r12 with cl=0 did not preserve CF=1 on ARM64/RV64), recorded honestly for M10 remediation; INC/DEC CF preservation and ADC/SBB carry/borrow matched x86-64.",
+    "WS4 Z3 proofs cover 4 bounded 64-bit IR slices with explicit preconditions, not a universal compiler correctness proof.",
+    "WS4 AEGIS openat2 confinement enforces sandbox policy (rejecting symlinks, magic links, and cross-root renames) rather than permissive native POSIX semantics."
+  ]
+}

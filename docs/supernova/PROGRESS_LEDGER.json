@@ -58,6 +58,17 @@
         "Stock BusyBox fresh-process benchmarks (ARM64 18.84s/342.4 MiB -> 4.66s/313.1 MiB; RV64 20.07s/354.0 MiB -> 4.97s/304.0 MiB) + 17/20 independent workloads PASS (3 genuinely blocked recorded)",
         "Hardened host-native x86-64 Mesa Lavapipe offscreen Vulkan probe (4096/4096 pixels, FNV1A=0xdf48cf684e74c325)"
       ]
+    },
+    {
+      "milestone": "M9",
+      "status": "COMPLETED",
+      "tested_code_sha": "d7846fb26e9bdbd494ec689f9e7a5a258e178ea7",
+      "highlights": [
+        "SPECTRA: First AArch64 guest ELF (e_machine=183) AOT -> x86-64 host (e_machine=62) real Vulkan 1.1 calls to Mesa Lavapipe (32 traced calls, 4096/4096 exact bytes match native x86-64 oracle, 8/8 fail-closed negative controls, AArch64 ADRP << 12 bug fixed)",
+        "ATLAS: Untouched stock GNU /usr/bin/sed (72dcf1ad...) with real DSO closure (libacl/libselinux/libpcre2-8), process-scoped opaque regex_t registry, bounded C-locale strcoll: 8/8 stream cases + RW -i + RO negative match native x86-64 on ARM64 & RV64 (59 reached vs 74 merely imported symbols)",
+        "VELOCITY: Exact-input preflight alias cache: stock BusyBox warm median 366.4 ms ARM64 / 440.8 ms RV64 (measured sub-second, bit-exact, 54.5-67.7 MiB RSS) + 8/8 invalidation/corruption/wrapper/concurrency checks",
+        "PROMETHEUS & AEGIS: SYS_openat2 (RESOLVE_BENEATH|NO_MAGICLINKS|NO_SYMLINKS) confinement + 5/5 escape/OFD/mmap tests on ARM64 & RV64 + 4 Z3 IR slices + edge-case TV (caught shift-by-0 CF gap)"
+      ]
     }
   ],
   "milestone_2": {

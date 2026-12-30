@@ -237,6 +237,30 @@ void chimera_rt_fault(int64_t code, uint64_t pc, const char *msg) {
     let seg_count = program.segments.len();
     writeln!(c, "#define CHIMERA_SEG_COUNT {seg_count}").unwrap();
     writeln!(c, "static ChimeraSeg chimera_segs[{}];", seg_count.max(1)).unwrap();
+    writeln!(
+        c,
+        "uint32_t chimera_rt_seg_count(void) {{ return (uint32_t)CHIMERA_SEG_COUNT; }}"
+    )
+    .unwrap();
+    writeln!(c, "int chimera_rt_seg_info(uint32_t idx, uint64_t *vaddr_out, uint64_t *memsz_out, uint32_t *flags_out) {{").unwrap();
+    writeln!(c, "    if (idx >= (uint32_t)CHIMERA_SEG_COUNT) return 0;").unwrap();
+    writeln!(
+        c,
+        "    if (vaddr_out) *vaddr_out = chimera_segs[idx].vaddr;"
+    )
+    .unwrap();
+    writeln!(
+        c,
+        "    if (memsz_out) *memsz_out = chimera_segs[idx].memsz;"
+    )
+    .unwrap();
+    writeln!(
+        c,
+        "    if (flags_out) *flags_out = chimera_segs[idx].flags;"
+    )
+    .unwrap();
+    writeln!(c, "    return 1;").unwrap();
+    writeln!(c, "}}").unwrap();
 
     if let Some(stack) = &program.stack {
         writeln!(c, "#define CHIMERA_HAS_STACK 1").unwrap();

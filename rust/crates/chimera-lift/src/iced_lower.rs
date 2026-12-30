@@ -932,6 +932,8 @@ pub fn try_lower_iced(
     match mnem {
         Mnemonic::Nop
         | Mnemonic::Endbr64
+        | Mnemonic::Rdsspq
+        | Mnemonic::Rdsspd
         | Mnemonic::Endbr32
         | Mnemonic::Cld
         | Mnemonic::Fninit

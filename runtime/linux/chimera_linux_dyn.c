@@ -158,6 +158,8 @@ static ChimeraCondEntry   g_cond_table[CHIMERA_MAX_SYNC];
 static ChimeraTlsKey      g_tls_keys[CHIMERA_MAX_TLS_KEYS];
 static _Thread_local uint64_t g_tls_values[CHIMERA_MAX_TLS_KEYS];
 static _Thread_local uint32_t g_tls_gens[CHIMERA_MAX_TLS_KEYS];
+#define CHIMERA_MAX_DYN_TLS_MODS 64U
+static _Thread_local uint64_t g_dyn_tls_blocks[CHIMERA_MAX_DYN_TLS_MODS];
 
 static uint64_t chimera_tls_errno_va(ChimeraVm *vm) {
     if (!g_tls_errno_registered) {
@@ -441,6 +443,16 @@ int chimera_linux_populate_import(ChimeraVm *vm, uint64_t guest_va, const char *
     } else if (strcmp(symbol, "optarg") == 0) {
         g_guest_optarg_va = guest_va;
         chimera_rt_store(vm, guest_va, 8, 0ULL, pc);
+        return 1;
+    } else if (strcmp(symbol, "__libc_single_threaded") == 0) {
+        static uint8_t g_single_threaded = 0;
+        static int g_single_threaded_reg = 0;
+        if (!g_single_threaded_reg) {
+            (void)chimera_rt_register_host_region(vm, (uint64_t)(uintptr_t)&g_single_threaded,
+                sizeof(g_single_threaded), CHIMERA_PF_R | CHIMERA_PF_W, 0x1112U);
+            g_single_threaded_reg = 1;
+        }
+        chimera_rt_store(vm, guest_va, 8, (uint64_t)(uintptr_t)&g_single_threaded, pc);
         return 1;
     } else {
         return 0;
@@ -2104,6 +2116,155 @@ static int dispatch_libc_or_libm(
             chimera_rt_store(vm, g_guest_optarg_va, 8, oa_va, pc);
         }
         sysv_set_ret_u64(vm, (uint64_t)(int64_t)rc);
+        return 1;
+    }
+    if (strcmp(sym, "__tls_get_addr") == 0) {
+        uint64_t ti_module = chimera_rt_load(vm, a0, 8, pc);
+        uint64_t ti_offset = chimera_rt_load(vm, a0 + 8ULL, 8, pc);
+        if (ti_module >= CHIMERA_MAX_DYN_TLS_MODS) {
+            chimera_rt_fault(125, pc, "__tls_get_addr module id out of range");
+            return 1;
+        }
+        if (g_dyn_tls_blocks[ti_module] == 0) {
+            uint64_t blk = chimera_rt_alloc_arena(vm, 4096ULL, 64ULL);
+            uint8_t *hp = chimera_rt_host_ptr(vm, blk, 4096ULL, 1, pc);
+            if (hp) memset(hp, 0, 4096U);
+            g_dyn_tls_blocks[ti_module] = blk;
+        }
+        sysv_set_ret_u64(vm, g_dyn_tls_blocks[ti_module] + ti_offset);
+        return 1;
+    }
+    if (strcmp(sym, "_dl_find_object") == 0) {
+        uint64_t target_addr = a0;
+        uint64_t result_va = a1;
+        uint32_t nsegs = chimera_rt_seg_count();
+        int found = 0;
+        for (uint32_t i = 0; i < nsegs; i++) {
+            uint64_t sv = 0, sm = 0;
+            uint32_t sf = 0;
+            if (!chimera_rt_seg_info(i, &sv, &sm, &sf) || sm < 64ULL) continue;
+            uint8_t *hdr = chimera_rt_host_ptr(vm, sv, 64ULL, 0, pc);
+            if (!hdr) continue;
+            if (hdr[0] != 0x7f || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F' || hdr[4] != 2) continue;
+            uint64_t e_phoff = 0;
+            uint16_t e_phentsize = 0, e_phnum = 0;
+            memcpy(&e_phoff, hdr + 32, 8);
+            memcpy(&e_phentsize, hdr + 54, 2);
+            memcpy(&e_phnum, hdr + 56, 2);
+            if (e_phnum == 0 || e_phentsize != 56 || e_phoff + (uint64_t)e_phnum * 56ULL > sm) continue;
+            uint64_t min_raw_load = UINT64_MAX;
+            uint64_t max_raw_load = 0;
+            uint64_t raw_eh_va = 0;
+            int has_eh = 0;
+            for (uint16_t p_idx = 0; p_idx < e_phnum; p_idx++) {
+                uint8_t *ph = chimera_rt_host_ptr(vm, sv + e_phoff + (uint64_t)p_idx * 56ULL, 56ULL, 0, pc);
+                if (!ph) break;
+                uint32_t p_type = 0;
+                uint64_t p_vaddr = 0, p_memsz = 0;
+                memcpy(&p_type, ph, 4);
+                memcpy(&p_vaddr, ph + 16, 8);
+                memcpy(&p_memsz, ph + 40, 8);
+                if (p_type == 1U) {
+                    if (p_vaddr < min_raw_load) min_raw_load = p_vaddr;
+                    if (p_vaddr + p_memsz > max_raw_load) max_raw_load = p_vaddr + p_memsz;
+                } else if (p_type == 0x6474e550U) {
+                    raw_eh_va = p_vaddr;
+                    has_eh = 1;
+                }
+            }
+            if (min_raw_load == UINT64_MAX) continue;
+            uint64_t bias = sv - min_raw_load;
+            uint64_t map_start = bias + min_raw_load;
+            uint64_t map_end = bias + max_raw_load;
+            if (target_addr >= map_start && target_addr < map_end) {
+                uint8_t *rbuf = chimera_rt_host_ptr(vm, result_va, 64ULL, 1, pc);
+                if (rbuf) {
+                    memset(rbuf, 0, 64U);
+                    uint64_t eh_va = has_eh ? (bias + raw_eh_va) : 0ULL;
+                    memcpy(rbuf + 8,  &map_start, 8);
+                    memcpy(rbuf + 16, &map_end, 8);
+                    memcpy(rbuf + 32, &eh_va, 8);
+                }
+                found = 1;
+                break;
+            }
+        }
+        sysv_set_ret_u64(vm, found ? 0ULL : (uint64_t)(int64_t)-1);
+        return 1;
+    }
+    if (strcmp(sym, "dl_iterate_phdr") == 0) {
+        uint64_t cb_pc = a0;
+        uint64_t user_data = a1;
+        uint32_t nsegs = chimera_rt_seg_count();
+        uint64_t info_va = chimera_rt_alloc_arena(vm, 64ULL, 16ULL);
+        uint64_t empty_name_va = chimera_rt_alloc_arena(vm, 16ULL, 8ULL);
+        chimera_rt_store(vm, empty_name_va, 1, 0, pc);
+        int64_t last_rc = 0;
+        uint64_t mod_id = 0;
+        for (uint32_t i = 0; i < nsegs; i++) {
+            uint64_t sv = 0, sm = 0;
+            uint32_t sf = 0;
+            if (!chimera_rt_seg_info(i, &sv, &sm, &sf) || sm < 64ULL) continue;
+            uint8_t *hdr = chimera_rt_host_ptr(vm, sv, 64ULL, 0, pc);
+            if (!hdr) continue;
+            if (hdr[0] != 0x7f || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F') continue;
+            if (hdr[4] != 2) continue; /* ELFCLASS64 */
+            uint64_t e_phoff = 0;
+            uint16_t e_phentsize = 0, e_phnum = 0;
+            memcpy(&e_phoff, hdr + 32, 8);
+            memcpy(&e_phentsize, hdr + 54, 2);
+            memcpy(&e_phnum, hdr + 56, 2);
+            if (e_phnum == 0 || e_phentsize != 56) continue;
+            if (e_phoff + (uint64_t)e_phnum * 56ULL > sm) continue;
+            /* Determine load bias: seg_vaddr - first PT_LOAD p_vaddr */
+            uint64_t min_load_va = UINT64_MAX;
+            for (uint16_t p = 0; p < e_phnum; p++) {
+                uint8_t *ph = chimera_rt_host_ptr(vm, sv + e_phoff + (uint64_t)p * 56ULL, 56ULL, 0, pc);
+                if (!ph) break;
+                uint32_t p_type = 0;
+                uint64_t p_vaddr = 0;
+                memcpy(&p_type, ph, 4);
+                memcpy(&p_vaddr, ph + 16, 8);
+                if (p_type == 1U && p_vaddr < min_load_va) min_load_va = p_vaddr;
+            }
+            uint64_t dlpi_addr = (min_load_va == UINT64_MAX) ? sv : (sv - min_load_va);
+            mod_id++;
+            /* Populate struct dl_phdr_info (x86-64 glibc layout, 64 bytes) */
+            uint8_t *ibuf = chimera_rt_host_ptr(vm, info_va, 64ULL, 1, pc);
+            if (!ibuf) break;
+            memset(ibuf, 0, 64U);
+            uint64_t dlpi_phdr = sv + e_phoff;
+            memcpy(ibuf + 0,  &dlpi_addr, 8);
+            memcpy(ibuf + 8,  &empty_name_va, 8);
+            memcpy(ibuf + 16, &dlpi_phdr, 8);
+            memcpy(ibuf + 24, &e_phnum, 2);
+            memcpy(ibuf + 32, &mod_id, 8);
+            memcpy(ibuf + 48, &mod_id, 8);
+            uint64_t cb_args[3] = { info_va, 64ULL, user_data };
+            last_rc = chimera_guest_call_sysv(vm, cb_pc, 3, cb_args);
+
+            if (last_rc != 0) break;
+        }
+        sysv_set_ret_u64(vm, (uint64_t)last_rc);
+        return 1;
+    }
+    if (strcmp(sym, "__cxa_thread_atexit_impl") == 0) {
+        sysv_set_ret_u64(vm, 0ULL);
+        return 1;
+    }
+    if (strcmp(sym, "secure_getenv") == 0) {
+        char key[256];
+        chimera_rt_copy_cstr(vm, a0, key, sizeof(key), pc);
+        const char *val = getenv(key);
+        if (!val) {
+            sysv_set_ret_u64(vm, 0ULL);
+        } else {
+            size_t n = strlen(val) + 1;
+            uint64_t gv = chimera_rt_alloc_arena(vm, n, 8);
+            uint8_t *hp = chimera_rt_host_ptr(vm, gv, n, 1, pc);
+            if (hp) memcpy(hp, val, n);
+            sysv_set_ret_u64(vm, gv);
+        }
         return 1;
     }
     if (strcmp(sym, "__stack_chk_fail") == 0 || strcmp(sym, "abort") == 0) {

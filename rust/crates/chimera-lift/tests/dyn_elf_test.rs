@@ -508,3 +508,39 @@ fn rejects_invalid_and_non_dynamic_elf() {
         Err(DynElfError::NotDynamic)
     ));
 }
+
+#[test]
+fn atlas_m4_resolves_real_cpp_libstdcxx_verdef_unique_and_eh_frame() {
+    let libstdcxx = Path::new("/usr/lib/x86_64-linux-gnu/libstdc++.so.6");
+    if !libstdcxx.exists() {
+        return;
+    }
+    let bytes = std::fs::read(libstdcxx).expect("read libstdc++.so.6");
+    let info = parse_dyn_elf(&bytes).expect("parse libstdc++.so.6");
+    assert!(
+        info.eh_frame_hdr.is_some(),
+        "libstdc++.so.6 must expose PT_GNU_EH_FRAME"
+    );
+    assert!(
+        info.tls_template.is_some(),
+        "libstdc++.so.6 must expose PT_TLS"
+    );
+    let has_verdef_sym = info.syms.iter().any(|s| {
+        s.is_defined()
+            && s.version
+                .as_deref()
+                .is_some_and(|v| v.starts_with("GLIBCXX_"))
+    });
+    assert!(
+        has_verdef_sym,
+        "DT_VERDEF must populate GLIBCXX_* versions on defined exports"
+    );
+    let has_gnu_unique = info
+        .syms
+        .iter()
+        .any(|s| s.bind == chimera_lift::dyn_elf::STB_GNU_UNIQUE && s.is_exported());
+    assert!(
+        has_gnu_unique,
+        "STB_GNU_UNIQUE C++ guard/facet exports must be recognized"
+    );
+}

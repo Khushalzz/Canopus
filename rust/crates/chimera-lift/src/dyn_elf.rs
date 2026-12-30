@@ -1990,7 +1990,11 @@ pub fn resolve_dyn_closure(
         smap.insert(va, key);
         stubs.push(ExternalStub {
             stub_va: va,
-            abi: if root_is_aarch64 { StubAbi::Aapcs64 } else { StubAbi::Sysv },
+            abi: if root_is_aarch64 {
+                StubAbi::Aapcs64
+            } else {
+                StubAbi::Sysv
+            },
             library: lib,
             symbol: sym.name.clone(),
             arg_count,
@@ -2148,7 +2152,8 @@ pub fn resolve_dyn_closure(
                         });
                     }
                 }
-                R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT | R_X86_64_64 | R_AARCH64_GLOB_DAT | R_AARCH64_JUMP_SLOT | R_AARCH64_ABS64 => {
+                R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT | R_X86_64_64 | R_AARCH64_GLOB_DAT
+                | R_AARCH64_JUMP_SLOT | R_AARCH64_ABS64 => {
                     if rel.sym_idx == 0 {
                         let val = rel.addend as u64;
                         ensure_writable_and_write(
@@ -2183,7 +2188,9 @@ pub fn resolve_dyn_closure(
                         }
                         0
                     } else if !bridged_libraries.is_empty() {
-                        if (rel.r_type == R_X86_64_GLOB_DAT || rel.r_type == R_AARCH64_GLOB_DAT) && sym.sym_type == 1 {
+                        if (rel.r_type == R_X86_64_GLOB_DAT || rel.r_type == R_AARCH64_GLOB_DAT)
+                            && sym.sym_type == 1
+                        {
                             let lib = infer_bridged_library(&sym, &bridged_libraries);
                             guest_imports.push(GuestGlobalImport {
                                 guest_va: reloc_va,
@@ -2199,7 +2206,9 @@ pub fn resolve_dyn_closure(
                             )?;
                             continue;
                         }
-                        if (rel.r_type == R_X86_64_64 || rel.r_type == R_AARCH64_ABS64) && rel.addend != 0 {
+                        if (rel.r_type == R_X86_64_64 || rel.r_type == R_AARCH64_ABS64)
+                            && rel.addend != 0
+                        {
                             return Err(DynElfError::UnsupportedRelocation {
                                 module: mod_name,
                                 r_type: rel.r_type,
@@ -2222,7 +2231,9 @@ pub fn resolve_dyn_closure(
                         });
                     };
 
-                    let final_val = if (rel.r_type == R_X86_64_64 || rel.r_type == R_AARCH64_ABS64) && target_va != 0 {
+                    let final_val = if (rel.r_type == R_X86_64_64 || rel.r_type == R_AARCH64_ABS64)
+                        && target_va != 0
+                    {
                         target_va.wrapping_add(rel.addend as u64)
                     } else {
                         target_va
@@ -2452,7 +2463,11 @@ pub fn resolve_dyn_closure(
     }
 
     let image = LoadedImage {
-        format: if root_is_aarch64 { BinaryFormat::Elf64Aarch64 } else { BinaryFormat::Elf64X86_64 },
+        format: if root_is_aarch64 {
+            BinaryFormat::Elf64Aarch64
+        } else {
+            BinaryFormat::Elf64X86_64
+        },
         entry_pc: modules[0].info.entry_pc,
         image_base: modules[0].min_va,
         segments: merged_segments,

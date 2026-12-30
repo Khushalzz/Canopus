@@ -70,5 +70,25 @@
       "VELOCITY: implemented bounded per-region ObjectModule disk-spilled .o cache, fixed full-content region hashing for selective invalidation, added @objs.rsp linker response files and VelocityTelemetry; scaled 50k->100k->200k->350k basic blocks (350k cold 5.84s / warm 0.89s / 1-block selective 0.82s at 467.75 MiB peak RSS, 13x below 6 GiB budget)"
     ],
     "receipt": "docs/supernova/M3_VERIFICATION_RECEIPT.json"
+  },
+  "milestone_4": {
+    "status": "completed",
+    "base_commit": "4943235",
+    "tested_code_sha": "6bed279f7b09b58b244907585fb1990d80787d68",
+    "branches_merged": [
+      "supernova/m4-velocity-streaming",
+      "supernova/m4-atlas-cpp-dso",
+      "supernova/m4-spectra-vulkan"
+    ],
+    "summary": {
+      "velocity_busybox_arm64_cold_rss_kib": 349424,
+      "velocity_busybox_arm64_warm_rss_kib": 79712,
+      "velocity_busybox_rv64_cold_rss_kib": 362672,
+      "velocity_busybox_rv64_warm_rss_kib": 82664,
+      "velocity_busybox_applets": "10/11 bit-exact on ARM64 and RV64GC; sort explicitly blocked fail-closed rc=125 at 0x5600ba",
+      "atlas_cpp_cross_dso": "3-way bit-exact (x86-64, ARM64 89.6 MiB RSS, RV64GC 92.6 MiB RSS)",
+      "spectra_d3d11_arm64": "28-call JSONL trace with backend=headless_sw_rasterizer, fnv=0x74b2286da20414ed; Moto G51 5G physical GPU pending",
+      "gates": "rust=130 passed/0 failed, pytest=522 passed, z3=5/5, 6/6 cross-ISA AOT"
+    }
   }
 }

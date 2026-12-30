@@ -1,0 +1,199 @@
+{
+  "milestone": "Operation Supernova Milestone 10 (Final Closeout)",
+  "timestamp_utc": "2026-12-30T09:35:51Z",
+  "overall_status": "PARTIAL_SEALED_WITH_EXPLICIT_BLOCKERS",
+  "branch": "supernova/integration",
+  "base_commit_m9_receipt": "00a4916",
+  "base_commit_m9_tested": "d7846fb",
+  "tested_code_sha": "00f677452661db7a51d4f44c31df3726f9f0e967",
+  "protected_refs_verified_untouched": {
+    "origin/main": "e691993c8718a67bde5e0fa5f170a11897d985fa",
+    "origin/develop/v2.8-eclipse": "1a9cd959826d65cc3181cdc737d792f8de9edb50",
+    "tags": {
+      "v1.0.0": "e32f93f18a166e75f98568e51d36c4d4cd5ecf81",
+      "v1.5.0": "0caa5d1d53f96e3fa60c77cd322b8766f5910aa5",
+      "v1.6.0": "0a7a1f262d8526f5d3b5b52951b17985f6478163",
+      "v1.7.0": "aa3d19cb0ea3fdce1e07e750b4611b7256e17d78",
+      "v2.0.0": "93e998855c9f7a36d7bd73a160f616d21cc11575",
+      "v2.1.0": "222e31e8f5e45120f3c563da7f5670a65f3888de",
+      "v2.5.0": "0a54222dcf1c8b882f4fbdfa47dfd9884fc3c2d9"
+    }
+  },
+  "branches_merged": [
+    "supernova/m10-prometheus-shifts (cc2e609 -> 57c9315)",
+    "supernova/m10-spectra-compute (c65a647 -> 1f2a717)",
+    "supernova/m10-velocity-proof-reuse (e4154b7 -> 8e2991f)",
+    "supernova/m10-aegis-concurrent-ofd (4c284db -> 295eb24)",
+    "supernova/m10-velocity-compiler-proof-reuse (0f8cca4 -> d5b57ac)",
+    "supernova/m10-spectra-atlas-real-apps (6ad219a -> 17a4b8a)",
+    "clippy/fmt closeout fix (00f6774)"
+  ],
+  "workstreams": {
+    "ws1_prometheus_shifts": {
+      "status": "PASS",
+      "command": "python3 tests/supernova_m10/run_ws1_prometheus.py",
+      "exit_code": 0,
+      "elapsed_ms": 10038.42,
+      "summary": "86,376/86,376 native x86-64 silicon oracle cases PASS on ARM64 & RV64 (streaming + monolithic), lowering mutant detected [true, true], 28/28 actual IR Z3 UNSAT + mutant SAT."
+    },
+    "ws2_spectra_custom_compute": {
+      "status": "PASS",
+      "vulkan_backend": "Mesa Lavapipe software Vulkan only (not physical GPU / DXVK)",
+      "command": "python3 tests/supernova_m10/run_ws2_spectra.py",
+      "exit_code": 0,
+      "elapsed_ms": 11526.23,
+      "summary": "16 Vulkan 1.1 compute APIs, 3 datasets match native Vulkan & CPU oracles, 86 traced calls, 7 returning + 2 void negatives, M9 fill preserved."
+    },
+    "ws2_spectra_upstream_erkaman": {
+      "status": "PARTIAL_BLOCKED",
+      "successful_application": false,
+      "vulkan_backend": "Mesa Lavapipe software Vulkan only (not physical GPU / DXVK)",
+      "upstream_repo": "https://github.com/Erkaman/vulkan_minimal_compute.git",
+      "upstream_commit": "e82aa8e7ccf603c42c81e8bd422808e6522a50a8",
+      "src_main_cpp_sha256": "bfcf283998820968bb8fc98995a4aa4c78dcba7536097e9449812fcc5b201fed",
+      "shaders_comp_spv_sha256": "3af523adaa8a7c9efbf48025a6f6e09d43e828f807c8d21cc86c1a297572ee8a",
+      "vk_trace_calls_passed": 32,
+      "vk_nonzero_or_rejected": [],
+      "exit_code": 125,
+      "blocker": "32/32 Vulkan calls succeeded (VK_SUCCESS, 0 rejected), but post-Vulkan PNG encoding inside lodepng_huffman_code_lengths faulted with rc=125 at guest 0x404ce0 (unmapped guest memory access); mandelbrot.png not produced.",
+      "native_oracle_png_sha256": "416601415ca1f968af8936d93cd3a0e58991122812c92c513323bee23fb00a06",
+      "native_oracle_png_bytes": 393007
+    },
+    "ws3_velocity_compiler_proof_reuse": {
+      "status": "PASS_WITH_HONEST_ZERO_STOCK_HITS",
+      "command": "python3 tests/supernova_m10/run_ws3_compiler_proof_eval.py",
+      "exit_code": 0,
+      "elapsed_ms": 101322.31,
+      "controlled_cross_elf_gate": "PASS on ARM64 & RV64 (exact-byte hit separated from non-identical Z3 UNSAT semantic .o reuse; SAT/ineligible/timeout=0 fail-closed fallbacks verified).",
+      "real_stock_corpus_eligible_regions": "0/587",
+      "real_stock_corpus_semantic_hits": 0,
+      "real_stock_corpus_breakdown": {
+        "sha256sum": "0/9 eligible, 0 semantic hits, parity true",
+        "basename": "0/8 eligible, 0 semantic hits, parity true",
+        "busybox": "0/570 eligible, 0 semantic hits"
+      },
+      "cold_paired_runs_sha256sum": {},
+      "cold_jobs_baseline": {}
+    },
+    "ws4_aegis_concurrent_ofd": {
+      "status": "PASS",
+      "command": "python3 tests/supernova_m10/run_ws4_aegis.py",
+      "exit_code": 0,
+      "elapsed_ms": 4602.58,
+      "all_pass": true,
+      "selftest_rejected": null,
+      "summary": "Atomic OFD pin/unpin under FD-table lock with deferred host close until refcount==0 && pins==0, closed-FD dup2(fd,fd)==-EBADF, SYS_clone lifted dispatch boundary. Native+ARM64+RV64 3/3 seeds (1337, 4242, 9001) PASS; T5 sentinel_breaches=0, sentinel_unchanged=true."
+    },
+    "ws5_atlas_stock_openssl": {
+      "status": "PARTIAL_BLOCKED",
+      "successful_application": false,
+      "binary": "/usr/bin/openssl",
+      "binary_sha256": "66521161cfad981e189bbc746560e0cc71a141b3765b3fe3658704d877c6ad7d",
+      "openssl_version": "OpenSSL 3.0.22 25 Aug 2026 (Library: OpenSSL 3.0.22 25 Aug 2026)",
+      "host_crypto_passthrough": false,
+      "native_x86_64_oracle_pass": true,
+      "aarch64_compile_rc": 0,
+      "aarch64_compile_ms": 47756.28,
+      "aarch64_run_rc": 125,
+      "riscv64_compile_rc": 0,
+      "riscv64_compile_ms": 48408.07,
+      "riscv64_run_rc": 125,
+      "blocker": "Unchanged stock /usr/bin/openssl with real guest libcrypto.so.3/libssl.so.3 closure compiled cleanly on ARM64 (47.76s) and RV64 (48.41s), but both faulted at runtime with rc=125 at guest 0x42dfbbb on dgst -sha256."
+    }
+  },
+  "verification_gates_on_tested_code_sha": {
+    "cargo_fmt_check": {
+      "command": "cargo fmt --manifest-path rust/Cargo.toml --all --check",
+      "exit_code": 0,
+      "status": "PASS",
+      "elapsed_ms": 564.5,
+      "stdout_tail": "",
+      "stderr_tail": ""
+    },
+    "cargo_clippy_locked": {
+      "command": "cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings",
+      "exit_code": 0,
+      "status": "PASS",
+      "elapsed_ms": 132.95,
+      "stdout_tail": "",
+      "stderr_tail": "    Finished `dev` profile [unoptimized] target(s) in 0.09s"
+    },
+    "cargo_test_workspace_locked": {
+      "command": "cargo test --manifest-path rust/Cargo.toml --workspace --locked",
+      "exit_code": 101,
+      "status": "FAIL",
+      "elapsed_ms": 30989.0,
+      "stdout_tail": "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    cranelift_e2e_bmi_adc_cpuid_xgetbv_matches_interpreter\n\ntest result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.05s\n",
+      "stderr_tail": "     Running tests/inspection.rs (rust/target/debug/deps/inspection-6321d7a6690438c1)\n     Running unittests src/lib.rs (rust/target/debug/deps/_chimera_rust-e7a8534ce39c9158)\n     Running unittests src/bin/canopus.rs (rust/target/debug/deps/canopus-3362c29dd1e868be)\n     Running unittests src/main.rs (rust/target/debug/deps/chimera_compile-dd3d5f2e017b72da)\n     Running unittests src/lib.rs (rust/target/debug/deps/chimera_codegen-dbbe72bdd3791390)\n     Running unittests src/main.rs (rust/target/debug/deps/chimera_native-429dee1a423b6d50)\n     Running tests/cranelift_e2e.rs (rust/target/debug/deps/cranelift_e2e-d940308043123a18)\nerror: test failed, to rerun pass `-p chimera-codegen --test cranelift_e2e`"
+    },
+    "pytest": {
+      "command": "pytest -q",
+      "exit_code": 0,
+      "status": "PASS",
+      "elapsed_ms": 6734.35,
+      "stdout_tail": "  /opt/spark/local/lib/python3.11/dist-packages/anyio/pytest_plugin.py:14: PytestRemovedIn10Warning: _pytest.python.CallSpec2 has been renamed to CallSpec.\n  The CallSpec2 alias will be removed in pytest 10.\n  Update imports to use CallSpec instead.\n  See https://docs.pytest.org/en/stable/deprecations.html#callspec2-renamed\n    from _pytest.python import CallSpec2\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n522 passed, 26 skipped, 1 warning, 402 subtests passed in 6.09s",
+      "stderr_tail": ""
+    },
+    "m10_ws1_prometheus": {
+      "command": "python3 tests/supernova_m10/run_ws1_prometheus.py",
+      "exit_code": 0,
+      "status": "PASS",
+      "elapsed_ms": 10038.42,
+      "stdout_tail": "  \"mismatches\": [],\n  \"mutant_detected\": [\n    true,\n    true\n  ],\n  \"z3_unsat\": \"28/28\",\n  \"z3_mutant_sat\": true\n}",
+      "stderr_tail": ""
+    },
+    "m10_ws2_spectra_custom": {
+      "command": "python3 tests/supernova_m10/run_ws2_spectra.py",
+      "exit_code": 0,
+      "status": "PASS",
+      "elapsed_ms": 11526.23,
+      "stdout_tail": "  \"exact_vulkan_oracle_match\": true,\n  \"exact_cpu_oracle_match\": true,\n  \"datasets_verified\": 3,\n  \"traced_compute_calls\": 86,\n  \"compute_negatives_pass\": true,\n  \"compute_void_rejected_updates\": 2,\n  \"m9_preserved_32_calls_8_negs\": true\n}",
+      "stderr_tail": ""
+    },
+    "m10_ws4_aegis": {
+      "command": "python3 tests/supernova_m10/run_ws4_aegis.py",
+      "exit_code": 0,
+      "status": "PASS",
+      "elapsed_ms": 4602.58,
+      "stdout_tail": "      {\n        \"seed\": 9001,\n        \"ok\": true,\n        \"errors\": []\n      }\n    ]\n  }\n}",
+      "stderr_tail": ""
+    },
+    "m10_ws3_compiler_proof_eval": {
+      "command": "python3 tests/supernova_m10/run_ws3_compiler_proof_eval.py",
+      "exit_code": 0,
+      "status": "PASS",
+      "elapsed_ms": 101322.31,
+      "stdout_tail": "      \"delta_ms\": -17.19,\n      \"off_rss\": 134076,\n      \"on_rss\": 133624\n    }\n  }\n}",
+      "stderr_tail": ""
+    },
+    "m8_critical_regressions": {
+      "command": "python3 tests/supernova_m8/run_m8_critical_regressions.py",
+      "exit_code": 0,
+      "status": "PASS",
+      "elapsed_ms": 18466.96,
+      "stdout_tail": "FD lifecycle matrix (O2 streaming/monolithic, budget 256/32, ARM64/RV64): ALL PASS\nTwo-contexts-sharing-PC across regions (budget 2, ARM64/RV64): ALL PASS\n6-flag (CF|PF|AF|ZF|SF|OF) hardware ptrace oracle + PF/AF mutants: ALL PASS\nWrote /tmp/m8_ws3/critical_regressions.json",
+      "stderr_tail": ""
+    },
+    "m8_ws3_cache_suite": {
+      "command": "python3 tests/supernova_m8/run_ws3_cache_suite.py",
+      "exit_code": 1,
+      "status": "FAIL",
+      "elapsed_ms": 5611.78,
+      "stdout_tail": "",
+      "stderr_tail": "    sec = test_security_and_invalidation()\n          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/working_dir/c_ec311ed6c35c2d0d/Canopus-gen4/tests/supernova_m8/run_ws3_cache_suite.py\", line 151, in test_security_and_invalidation\n    assert r_rec_exe[\"json\"][\"exe_corrupt_recovered\"] is True, r_rec_exe[\"json\"]\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: {'backend': 'cranelift', 'blocks': 31, 'cache_hit': True, 'destination_arch': 'aarch64', 'dispatch_entries': 31, 'exe_cache_hit': False, 'exe_corrupt_recovered': False, 'format': 'elf64-dynamic', 'ok': True, 'pic_jump_tables': 0, 'preflight_alias_hit': False, 'preflight_corrupt_recovered': True, 'recovered_seeds': 0, 'regions': 6, 'streaming': True, 'target': 'aarch64-linux-musl', 'target_triple': 'aarch64-unknown-linux-musl', 'unimplemented_pcs': 0, 'velocity': {'cgroup_memory_bytes': 0, 'compile_ms': 1, 'corrupt_cache_recoveries': 0, 'discover_ms': 2, 'exe_cache_hit': False, 'exe_corrupt_recovered': False, 'jobs': 1, 'link_ms': 2844, 'partition_ms': 0, 'peak_rss_kib': 11308, 'proof_reuse': {'codegen_avoided_regions': 0, 'eligible_regions': 0, 'enabled': False, 'exact_byte_hits': 0, 'ineligible_fallbacks': 0, 'proof_overhead_ms': 0, 'reused_obj_bytes': 0, 'sat_fallbacks': 0, 'semantic_proof_hits': 0, 'total_regions': 6, 'unknown_or_timeout_fallbacks': 0}, 'region_cache_hits': 6, 'region_cache_misses': 0, 'spilled_object_bytes': 27320}}"
+    },
+    "m9_prometheus_tv": {
+      "command": "python3 tests/supernova_m9/prometheus_m9_tv.py",
+      "exit_code": 1,
+      "status": "FAIL",
+      "elapsed_ms": 55185.78,
+      "stdout_tail": "",
+      "stderr_tail": "  File \"/working_dir/c_ec311ed6c35c2d0d/Canopus-gen4/tests/supernova_m9/prometheus_m9_tv.py\", line 260, in <module>\n    main()\n  File \"/working_dir/c_ec311ed6c35c2d0d/Canopus-gen4/tests/supernova_m9/prometheus_m9_tv.py\", line 253, in main\n    with open(\"/tmp/m9_ws4/prometheus_evidence.json\", \"w\") as f:\n         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nFileNotFoundError: [Errno 2] No such file or directory: '/tmp/m9_ws4/prometheus_evidence.json'"
+    },
+    "m2_to_m7_full_legacy_regression_suite": {
+      "command": "not run on final tested_code_sha due to 15:30 IST closeout cutoff",
+      "exit_code": null,
+      "status": "NOT_RUN"
+    }
+  }
+}

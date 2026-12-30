@@ -161,5 +161,28 @@
       "ws3_velocity_crypto_cache": "Pure-Rust FIPS 180-4 SHA-256 (NIST empty/abc/1M-a + 55/56/63/64/65-byte incremental vectors), 0700/0600 private cache, zero-TOCTOU read-verify-stage/install, 1-bit .o & .bin corruption recovery, concurrent writers, 1-region mutation, cflag/runtime/linker invalidation, checkpoint instrumentation isolation ALL PASS; warm medians: sha256sum 59.9ms ARM64 / 62.1ms RV64, busybox 1749.9ms ARM64 / 2173.6ms RV64",
       "gates_and_regressions": "fmt/clippy/136 rust tests (1 excluded: parses_and_resolves_star_dynamic_elf)/522 pytest/Z3 5.5.0 + BusyBox 20/20 + SSE4.2 14,539 + M2-M7 regressions ALL PASS"
     }
+  },
+  "milestone_10": {
+    "status": "partial_sealed_with_explicit_blockers",
+    "base_commit": "00a4916",
+    "tested_code_sha": "00f677452661db7a51d4f44c31df3726f9f0e967",
+    "branches_merged": [
+      "supernova/m10-prometheus-shifts (cc2e609 -> 57c9315)",
+      "supernova/m10-spectra-compute (c65a647 -> 1f2a717)",
+      "supernova/m10-velocity-proof-reuse (e4154b7 -> 8e2991f)",
+      "supernova/m10-aegis-concurrent-ofd (4c284db -> 295eb24)",
+      "supernova/m10-velocity-compiler-proof-reuse (0f8cca4 -> d5b57ac)",
+      "supernova/m10-spectra-atlas-real-apps (6ad219a -> 17a4b8a)",
+      "clippy/fmt closeout fix (00f6774)"
+    ],
+    "receipt": "docs/supernova/M10_VERIFICATION_RECEIPT.json",
+    "summary": {
+      "ws1_prometheus": "PASS \u2014 86,376/86,376 silicon oracle PASS ARM64/RV64 streaming+monolithic, mutant caught, 28/28 IR Z3 UNSAT + mutant SAT",
+      "ws2_spectra": "Custom compute PASS (16 Vulkan 1.1 APIs, 86 calls, 3 datasets match native Lavapipe+CPU); upstream Erkaman/vulkan_minimal_compute PARTIAL_BLOCKED (32/32 Vulkan VK_SUCCESS, post-Vulkan lodepng rc=125 at 0x404ce0, no PNG)",
+      "ws3_velocity": "Compiler-integrated --proof-reuse-cache PASS on controlled cross-ELF gate (ARM64/RV64); honest 0/587 eligible and 0 semantic hits on stock sha256sum/basename/busybox corpus",
+      "ws4_aegis": "PASS \u2014 atomic OFD pin/deferred-close + closed dup2 EBADF + SYS_clone lifted boundary, 3/3 seeds Native/ARM64/RV64, sentinel unchanged",
+      "ws5_atlas_openssl": "PARTIAL_BLOCKED \u2014 stock /usr/bin/openssl 3.0.22 AOT compiles on ARM64 & RV64 (no host crypto passthrough), runtime rc=125 at 0x42dfbbb",
+      "gates_on_tested_sha": "cargo fmt PASS, cargo clippy -D warnings PASS, pytest PASS, m8_critical_regressions PASS, m10 WS1/WS2-custom/WS3/WS4 PASS; cargo test workspace FAIL (1 test: cranelift_e2e_bmi_adc_cpuid_xgetbv_matches_interpreter rc 125 vs 20), m8_ws3_cache_suite FAIL, m9_prometheus_tv FAIL; M2-M7 legacy suite NOT_RUN before cutoff"
+    }
   }
 }

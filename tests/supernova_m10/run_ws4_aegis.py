@@ -210,6 +210,7 @@ def main():
                 (scratch / "seed.txt").write_text(f"{seed}\n")
                 if is_aegis:
                     (scratch / "sentinel_path.txt").write_text(str(sentinel) + "\n")
+                    os.symlink(str(sentinel), str(scratch / "escape_link"))
 
                 env = os.environ.copy()
                 if is_aegis:

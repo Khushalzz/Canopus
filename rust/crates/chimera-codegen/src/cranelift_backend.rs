@@ -959,7 +959,9 @@ pub fn compile_native_object(
                 if block_map.insert(ir_blk.key.clone(), clb).is_some() {
                     return Err(format!("duplicate IR block key {:?}", ir_blk.key));
                 }
-                if ir_blk.key.context.is_empty() {
+                if let Some(&did) = key_dispatch_ids.get(&ir_blk.key) {
+                    pc_dispatch_list.push((did, clb));
+                } else if ir_blk.key.context.is_empty() {
                     pc_dispatch_list.push((ir_blk.key.pc, clb));
                 }
             }
@@ -3935,8 +3937,9 @@ where
                         call_args.push(b.ins().iconst(types::I64, 0));
                     }
                 }
+                let next_did = key_dispatch_ids.get(next).copied().unwrap_or(next.pc);
                 call_args.push(b.ins().iconst(types::I64, pc as i64));
-                call_args.push(b.ins().iconst(types::I64, next.pc as i64));
+                call_args.push(b.ins().iconst(types::I64, next_did as i64));
                 let call = b.ins().call(fn_syscall, &call_args);
                 let rv = b.inst_results(call)[0];
                 let ridx = *reg_map

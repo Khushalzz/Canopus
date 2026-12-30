@@ -2306,12 +2306,15 @@ uint64_t chimera_rt_x87(ChimeraVm *vm, int32_t op, uint64_t addr, int32_t msz, i
 #define AEGIS_MAX_OFDS 64
 typedef struct {
     int      host_fd;      /* > 0 when active, 0 when free */
-    int      refcount;
+    int      refcount;     /* guest FD-table references */
+    uint32_t pins;         /* in-flight host I/O pins */
+    uint64_t gen;          /* monotonic OFD generation */
     uint32_t status_flags; /* guest O_* status flags */
     uint8_t  can_read;
     uint8_t  can_write;
     uint8_t  in_rw;
 } AegisOfd;
+static uint64_t g_aegis_ofd_gen_seq = 1;
 typedef struct {
     int     ofd_idx;       /* >= 0 when active, -1 when free */
     uint8_t cloexec;       /* per-FD FD_CLOEXEC */
@@ -2360,6 +2363,41 @@ static void aegis_vfs_init_once(void) {
     pthread_mutex_unlock(&g_chimera_mem_lock);
 }
 
+static int aegis_pin_ofd(uint64_t gfd, AegisOfd *out, int *oid_out, uint64_t *gen_out, uint8_t *cloexec_out) {
+    if (gfd < 3 || gfd >= (uint64_t)(3 + AEGIS_MAX_FDS)) return 0;
+    pthread_mutex_lock(&g_chimera_mem_lock);
+    aegis_fdtab_init_locked();
+    int oid = g_aegis_fdtab[gfd - 3].ofd_idx;
+    if (oid >= 0 && oid < AEGIS_MAX_OFDS && g_aegis_ofds[oid].host_fd > 0) {
+        g_aegis_ofds[oid].pins++;
+        if (out) *out = g_aegis_ofds[oid];
+        if (oid_out) *oid_out = oid;
+        if (gen_out) *gen_out = g_aegis_ofds[oid].gen;
+        if (cloexec_out) *cloexec_out = g_aegis_fdtab[gfd - 3].cloexec;
+        pthread_mutex_unlock(&g_chimera_mem_lock);
+        return 1;
+    }
+    pthread_mutex_unlock(&g_chimera_mem_lock);
+    return 0;
+}
+
+static void aegis_unpin_ofd(int oid, uint64_t gen) {
+    if (oid < 0 || oid >= AEGIS_MAX_OFDS) return;
+    int h_to_close = -1;
+    pthread_mutex_lock(&g_chimera_mem_lock);
+    if (g_aegis_ofds[oid].gen == gen && g_aegis_ofds[oid].pins > 0) {
+        g_aegis_ofds[oid].pins--;
+        if (g_aegis_ofds[oid].refcount <= 0 && g_aegis_ofds[oid].pins == 0 && g_aegis_ofds[oid].host_fd > 0) {
+            h_to_close = g_aegis_ofds[oid].host_fd;
+            uint64_t keep_gen = g_aegis_ofds[oid].gen;
+            memset(&g_aegis_ofds[oid], 0, sizeof(g_aegis_ofds[oid]));
+            g_aegis_ofds[oid].gen = keep_gen;
+        }
+    }
+    pthread_mutex_unlock(&g_chimera_mem_lock);
+    if (h_to_close > 0) close(h_to_close);
+}
+
 static int aegis_get_ofd(uint64_t gfd, AegisOfd *out, uint8_t *cloexec_out) {
     if (gfd < 3 || gfd >= (uint64_t)(3 + AEGIS_MAX_FDS)) return 0;
     pthread_mutex_lock(&g_chimera_mem_lock);
@@ -2388,7 +2426,7 @@ static int aegis_alloc_fd_cap(int hfd, uint8_t in_rw, uint8_t can_read, uint8_t 
     aegis_fdtab_init_locked();
     int oid = -1;
     for (int i = 0; i < AEGIS_MAX_OFDS; i++) {
-        if (g_aegis_ofds[i].host_fd == 0) { oid = i; break; }
+        if (g_aegis_ofds[i].host_fd == 0 && g_aegis_ofds[i].pins == 0) { oid = i; break; }
     }
     int slot = -1;
     for (int i = 0; i < AEGIS_MAX_FDS; i++) {
@@ -2400,6 +2438,8 @@ static int aegis_alloc_fd_cap(int hfd, uint8_t in_rw, uint8_t can_read, uint8_t 
     }
     g_aegis_ofds[oid].host_fd = hfd;
     g_aegis_ofds[oid].refcount = 1;
+    g_aegis_ofds[oid].pins = 0;
+    g_aegis_ofds[oid].gen = ++g_aegis_ofd_gen_seq;
     g_aegis_ofds[oid].status_flags = status_flags;
     g_aegis_ofds[oid].can_read = can_read;
     g_aegis_ofds[oid].can_write = can_write;
@@ -2421,9 +2461,11 @@ static int aegis_close_fd(uint64_t gfd) {
             g_aegis_fdtab[gfd - 3].cloexec = 0;
             g_aegis_ofds[oid].refcount--;
             int h_to_close = -1;
-            if (g_aegis_ofds[oid].refcount <= 0) {
+            if (g_aegis_ofds[oid].refcount <= 0 && g_aegis_ofds[oid].pins == 0) {
                 h_to_close = g_aegis_ofds[oid].host_fd;
+                uint64_t keep_gen = g_aegis_ofds[oid].gen;
                 memset(&g_aegis_ofds[oid], 0, sizeof(g_aegis_ofds[oid]));
+                g_aegis_ofds[oid].gen = keep_gen;
             }
             pthread_mutex_unlock(&g_chimera_mem_lock);
             if (h_to_close > 0) close(h_to_close);
@@ -2438,7 +2480,6 @@ static int64_t aegis_dup_fd(uint64_t old_gfd, int64_t target_gfd, int min_gfd, u
     if (old_gfd < 3 || old_gfd >= (uint64_t)(3 + AEGIS_MAX_FDS)) return -9;
     if (exact_target) {
         if (target_gfd < 3 || target_gfd >= (int64_t)(3 + AEGIS_MAX_FDS)) return -9;
-        if ((uint64_t)target_gfd == old_gfd) return is_dup3 ? -22 : target_gfd;
     }
     int close_host_fd = -1;
     pthread_mutex_lock(&g_chimera_mem_lock);
@@ -2448,15 +2489,21 @@ static int64_t aegis_dup_fd(uint64_t old_gfd, int64_t target_gfd, int min_gfd, u
         pthread_mutex_unlock(&g_chimera_mem_lock);
         return -9;
     }
+    if (exact_target && (uint64_t)target_gfd == old_gfd) {
+        pthread_mutex_unlock(&g_chimera_mem_lock);
+        return is_dup3 ? -22 : target_gfd;
+    }
     int dst_slot = -1;
     if (exact_target) {
         dst_slot = (int)(target_gfd - 3);
         int prev_oid = g_aegis_fdtab[dst_slot].ofd_idx;
         if (prev_oid >= 0 && prev_oid < AEGIS_MAX_OFDS && g_aegis_ofds[prev_oid].host_fd > 0) {
             g_aegis_ofds[prev_oid].refcount--;
-            if (g_aegis_ofds[prev_oid].refcount <= 0) {
+            if (g_aegis_ofds[prev_oid].refcount <= 0 && g_aegis_ofds[prev_oid].pins == 0) {
                 close_host_fd = g_aegis_ofds[prev_oid].host_fd;
+                uint64_t keep_gen = g_aegis_ofds[prev_oid].gen;
                 memset(&g_aegis_ofds[prev_oid], 0, sizeof(g_aegis_ofds[prev_oid]));
+                g_aegis_ofds[prev_oid].gen = keep_gen;
             }
         }
     } else {
@@ -3182,50 +3229,71 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
     chimera_rt_checkpoint_check(vm, pc, svc_id);
     switch (svc_id) {
         case 1: { /* write(fd, buf, len) */
-            int hfd = chimera_host_fd(vm, a0);
-            if (hfd < 0 || hfd == 0) return -9;
-            if (a0 >= 3) {
+            int hfd = -1, pin_oid = -1;
+            uint64_t pin_gen = 0;
+            if (a0 <= 2) {
+                if (a0 == 0) return -9;
+                hfd = (int)a0;
+            } else {
                 AegisOfd ofd;
-                if (!aegis_get_ofd(a0, &ofd, NULL) || !ofd.can_write) return -9;
+                if (!aegis_pin_ofd(a0, &ofd, &pin_oid, &pin_gen, NULL)) return -9;
+                if (!ofd.can_write) { aegis_unpin_ofd(pin_oid, pin_gen); return -9; }
+                hfd = ofd.host_fd;
             }
-            if (a2 == 0) return 0;
-            if (a2 > 0x400000ULL || vm->output_bytes + a2 > 0x10000000ULL) return -12;
+            if (a2 == 0) { if (pin_oid >= 0) aegis_unpin_ofd(pin_oid, pin_gen); return 0; }
+            if (a2 > 0x400000ULL || vm->output_bytes + a2 > 0x10000000ULL) {
+                if (pin_oid >= 0) aegis_unpin_ofd(pin_oid, pin_gen);
+                return -12;
+            }
             uint8_t *p = chimera_map_checked(vm, a1, a2, 0, pc);
             ssize_t w = write(hfd, p, (size_t)a2);
-            if (w < 0) return -(int64_t)errno;
+            int saved_errno = errno;
+            if (pin_oid >= 0) aegis_unpin_ofd(pin_oid, pin_gen);
+            if (w < 0) return -(int64_t)saved_errno;
             vm->output_bytes += (uint64_t)w;
             return (int64_t)w;
         }
         case 2: { /* read(fd, buf, len) */
-            int hfd = chimera_host_fd(vm, a0);
-            if (hfd < 0 || hfd == 1 || hfd == 2) return -9;
-            if (a0 >= 3) {
+            int hfd = -1, pin_oid = -1;
+            uint64_t pin_gen = 0;
+            if (a0 <= 2) {
+                if (a0 != 0) return -9;
+                hfd = 0;
+            } else {
                 AegisOfd ofd;
-                if (!aegis_get_ofd(a0, &ofd, NULL) || !ofd.can_read) return -9;
+                if (!aegis_pin_ofd(a0, &ofd, &pin_oid, &pin_gen, NULL)) return -9;
+                if (!ofd.can_read) { aegis_unpin_ofd(pin_oid, pin_gen); return -9; }
+                hfd = ofd.host_fd;
             }
-            if (a2 == 0) return 0;
+            if (a2 == 0) { if (pin_oid >= 0) aegis_unpin_ofd(pin_oid, pin_gen); return 0; }
             uint8_t *p = chimera_map_checked(vm, a1, a2, 1, pc);
             ssize_t r = read(hfd, p, (size_t)a2);
-            return r < 0 ? -(int64_t)errno : (int64_t)r;
+            int saved_errno = errno;
+            if (pin_oid >= 0) aegis_unpin_ofd(pin_oid, pin_gen);
+            return r < 0 ? -(int64_t)saved_errno : (int64_t)r;
         }
         case 3: { /* mmap(addr=a0, len=a1, prot=a2, flags=a3, fd=a4, off=a5) */
             if (a1 == 0 || a1 > CHIMERA_ARENA_SIZE) return -22;
             uint64_t sz = (a1 + 4095ULL) & ~4095ULL;
             if (a3 != 0 && (a3 & 0x20ULL) == 0) {
-                /* File-backed mmap: enforce AEGIS OFD capabilities */
+                /* File-backed mmap: enforce AEGIS OFD capabilities with atomic pin */
                 int32_t gfd = (int32_t)a4;
                 if (gfd < 3) return -9;
                 AegisOfd ofd;
-                if (!aegis_get_ofd((uint64_t)gfd, &ofd, NULL)) return -9;
-                if (!ofd.can_read) return -13;
-                if ((a3 & 0x01ULL) && (a2 & 0x02ULL) && !ofd.can_write) return -13; /* MAP_SHARED+PROT_WRITE on RO OFD */
-                if ((a5 & 4095ULL) != 0) return -22;
+                int pin_oid = -1;
+                uint64_t pin_gen = 0;
+                if (!aegis_pin_ofd((uint64_t)gfd, &ofd, &pin_oid, &pin_gen, NULL)) return -9;
+                if (!ofd.can_read) { aegis_unpin_ofd(pin_oid, pin_gen); return -13; }
+                if ((a3 & 0x01ULL) && (a2 & 0x02ULL) && !ofd.can_write) { aegis_unpin_ofd(pin_oid, pin_gen); return -13; }
+                if ((a5 & 4095ULL) != 0) { aegis_unpin_ofd(pin_oid, pin_gen); return -22; }
                 uint64_t res = chimera_rt_alloc_arena(vm, sz, 4096);
-                if (res == 0) return -12;
+                if (res == 0) { aegis_unpin_ofd(pin_oid, pin_gen); return -12; }
                 uint8_t *dst = chimera_map_checked(vm, res, sz, 1, pc);
                 memset(dst, 0, (size_t)sz);
                 ssize_t nr = pread(ofd.host_fd, dst, (size_t)a1, (off_t)a5);
-                if (nr < 0) return -(int64_t)errno;
+                int saved_errno = errno;
+                aegis_unpin_ofd(pin_oid, pin_gen);
+                if (nr < 0) return -(int64_t)saved_errno;
                 aegis_mprotect_range(vm, res, sz, a2 & 7ULL);
                 return (int64_t)res;
             }
@@ -3406,22 +3474,33 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
                 case 228: return chimera_rt_syscall(vm, 20, a1, a2, 0, 0, 0, 0, 0, pc, next_pc); /* clock_gettime */
                 case 17: { /* pread64(fd, buf, count, offset) */
                     AegisOfd ofd;
-                    if (!aegis_get_ofd(a1, &ofd, NULL) || !ofd.can_read) return -9;
-                    if (a3 == 0) return 0;
-                    if (a3 > 0x1000000ULL) return -22;
+                    int pin_oid = -1;
+                    uint64_t pin_gen = 0;
+                    if (!aegis_pin_ofd(a1, &ofd, &pin_oid, &pin_gen, NULL)) return -9;
+                    if (!ofd.can_read) { aegis_unpin_ofd(pin_oid, pin_gen); return -9; }
+                    if (a3 == 0) { aegis_unpin_ofd(pin_oid, pin_gen); return 0; }
+                    if (a3 > 0x1000000ULL) { aegis_unpin_ofd(pin_oid, pin_gen); return -22; }
                     uint8_t *dst = chimera_map_checked(vm, a2, a3, 1, pc);
                     ssize_t r = pread(ofd.host_fd, dst, (size_t)a3, (off_t)a4);
-                    return (r < 0) ? -(int64_t)errno : (int64_t)r;
+                    int saved_errno = errno;
+                    aegis_unpin_ofd(pin_oid, pin_gen);
+                    return (r < 0) ? -(int64_t)saved_errno : (int64_t)r;
                 }
                 case 18: { /* pwrite64(fd, buf, count, offset) */
                     AegisOfd ofd;
-                    if (!aegis_get_ofd(a1, &ofd, NULL) || !ofd.can_write) return -9;
-                    if (a3 == 0) return 0;
-                    if (a3 > 0x1000000ULL) return -22;
+                    int pin_oid = -1;
+                    uint64_t pin_gen = 0;
+                    if (!aegis_pin_ofd(a1, &ofd, &pin_oid, &pin_gen, NULL)) return -9;
+                    if (!ofd.can_write) { aegis_unpin_ofd(pin_oid, pin_gen); return -9; }
+                    if (a3 == 0) { aegis_unpin_ofd(pin_oid, pin_gen); return 0; }
+                    if (a3 > 0x1000000ULL) { aegis_unpin_ofd(pin_oid, pin_gen); return -22; }
                     uint8_t *src = chimera_map_checked(vm, a2, a3, 0, pc);
                     ssize_t w = pwrite(ofd.host_fd, src, (size_t)a3, (off_t)a4);
-                    return (w < 0) ? -(int64_t)errno : (int64_t)w;
+                    int saved_errno = errno;
+                    aegis_unpin_ofd(pin_oid, pin_gen);
+                    return (w < 0) ? -(int64_t)saved_errno : (int64_t)w;
                 }
+                case 24: sched_yield(); return 0; /* sched_yield */
                 case 21: return chimera_rt_vfs_access(vm, -100, a1, (int)(a2 & 7ULL), pc); /* access */
                 case 32: return aegis_dup_fd(a1, -1, 3, 0, 0, 0); /* dup */
                 case 33: return aegis_dup_fd(a1, (int64_t)a2, 3, 0, 1, 0); /* dup2 */
@@ -3450,9 +3529,14 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
                 }
                 case 77: { /* ftruncate(fd, length) */
                     AegisOfd ofd;
-                    if (!aegis_get_ofd(a1, &ofd, NULL) || !ofd.can_write) return -9;
+                    int pin_oid = -1;
+                    uint64_t pin_gen = 0;
+                    if (!aegis_pin_ofd(a1, &ofd, &pin_oid, &pin_gen, NULL)) return -9;
+                    if (!ofd.can_write) { aegis_unpin_ofd(pin_oid, pin_gen); return -9; }
                     int rc = ftruncate(ofd.host_fd, (off_t)a2);
-                    return (rc < 0) ? -(int64_t)errno : 0;
+                    int saved_errno = errno;
+                    aegis_unpin_ofd(pin_oid, pin_gen);
+                    return (rc < 0) ? -(int64_t)saved_errno : 0;
                 }
                 case 269: return chimera_rt_vfs_access(vm, (int64_t)a1, a2, (int)(a3 & 7ULL), pc); /* faccessat */
                 case 292: { /* dup3(oldfd, newfd, flags) */
@@ -3472,10 +3556,14 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
                 case 80: return aegis_do_chdir(vm, a1, pc); /* chdir */
                 case 81: { /* fchdir(fd) */
                     AegisOfd ofd;
-                    if (!aegis_get_ofd(a1, &ofd, NULL)) return -9;
-                    if (!ofd.in_rw) return -13;
+                    int pin_oid = -1;
+                    uint64_t pin_gen = 0;
+                    if (!aegis_pin_ofd(a1, &ofd, &pin_oid, &pin_gen, NULL)) return -9;
+                    if (!ofd.in_rw) { aegis_unpin_ofd(pin_oid, pin_gen); return -13; }
                     int nfd = fcntl(ofd.host_fd, F_DUPFD_CLOEXEC, 3);
-                    if (nfd < 0) return -(int64_t)errno;
+                    int saved_errno = errno;
+                    aegis_unpin_ofd(pin_oid, pin_gen);
+                    if (nfd < 0) return -(int64_t)saved_errno;
                     pthread_mutex_lock(&g_chimera_mem_lock);
                     if (g_aegis_cwd_fd >= 0) close(g_aegis_cwd_fd);
                     g_aegis_cwd_fd = nfd;

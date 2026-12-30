@@ -245,7 +245,7 @@ static void worker_run(int idx) {
         } else {
             for (int r = 0; r < ROUNDS; r++) {
                 uint32_t s0 = next_seq();
-                int64_t fd = sc6(SYS_openat, AT_FDCWD, (int64_t)"race_target", O_RDONLY, 0, 0, 0);
+                int64_t fd = sc6(SYS_openat, AT_FDCWD, (int64_t)((r & 1) ? "escape_link" : "race_target"), O_RDONLY, 0, 0, 0);
                 uint32_t tag = 0;
                 if (fd >= 0) {
                     char buf[16];

@@ -34,6 +34,9 @@ pub fn emit_runtime_c(program: &Program, reg_map: &HashMap<String, usize>) -> St
     let mut c = String::with_capacity(16384);
     c.push_str(
         r#"/* Generated Chimera Cranelift AOT Runtime Support (AArch64 / RV64GC) */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -48,6 +51,9 @@ pub fn emit_runtime_c(program: &Program, reg_map: &HashMap<String, usize>) -> St
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
+#include <limits.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
 #ifdef __ANDROID__
 #include <android/log.h>
 #define CHIMERA_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "ChimeraRT", __VA_ARGS__)
@@ -2216,18 +2222,86 @@ uint64_t chimera_rt_x87(ChimeraVm *vm, int32_t op, uint64_t addr, int32_t msz, i
     }
 }
 
+/* ===== AEGIS Milestone 7: Capability-Scoped Race-Safe Filesystem ===== */
+#define AEGIS_MAX_FDS 64
+static int     g_aegis_fds[AEGIS_MAX_FDS];
+static uint8_t g_aegis_fd_in_rw[AEGIS_MAX_FDS];
+static int     g_aegis_vfs_inited = 0;
+static int     g_aegis_rw_root_fd = -1;
+static int     g_aegis_cwd_fd = -1;
+static char    g_aegis_rw_root_path[PATH_MAX];
+static char    g_aegis_cwd_rel[PATH_MAX];
+
+static void aegis_vfs_init_once(void) {
+    if (__atomic_load_n(&g_aegis_vfs_inited, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&g_chimera_mem_lock);
+    if (!g_aegis_vfs_inited) {
+        const char *env = getenv("CHIMERA_SANDBOX_RW_ROOT");
+        if (env && env[0] == '/') {
+            if (realpath(env, g_aegis_rw_root_path) != NULL) {
+                size_t len = strlen(g_aegis_rw_root_path);
+                while (len > 1 && g_aegis_rw_root_path[len - 1] == '/') {
+                    g_aegis_rw_root_path[--len] = '\0';
+                }
+                int rfd = open(g_aegis_rw_root_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+                if (rfd >= 0) {
+                    g_aegis_rw_root_fd = rfd;
+                    g_aegis_cwd_fd = fcntl(rfd, F_DUPFD_CLOEXEC, 3);
+                    g_aegis_cwd_rel[0] = '\0';
+                }
+            }
+        }
+        __atomic_store_n(&g_aegis_vfs_inited, 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_chimera_mem_lock);
+}
+
 static int chimera_host_fd(ChimeraVm *vm, uint64_t gfd) {
+    (void)vm;
     if (gfd <= 2) return (int)gfd;
-    if (gfd >= 3 && gfd < 19) {
-        int h = vm->guest_fds[gfd - 3];
+    if (gfd >= 3 && gfd < (uint64_t)(3 + AEGIS_MAX_FDS)) {
+        int h = g_aegis_fds[gfd - 3];
         if (h > 0) return h;
     }
     return -1;
 }
 
+static int aegis_alloc_fd(int hfd, uint8_t in_rw) {
+    pthread_mutex_lock(&g_chimera_mem_lock);
+    int slot = -1;
+    for (int i = 0; i < AEGIS_MAX_FDS; i++) {
+        if (g_aegis_fds[i] == 0) {
+            g_aegis_fds[i] = hfd;
+            g_aegis_fd_in_rw[i] = in_rw;
+            slot = i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_chimera_mem_lock);
+    return (slot < 0) ? -24 : (slot + 3);
+}
+
+static int aegis_close_fd(uint64_t gfd) {
+    if (gfd <= 2) return 0;
+    if (gfd >= 3 && gfd < (uint64_t)(3 + AEGIS_MAX_FDS)) {
+        pthread_mutex_lock(&g_chimera_mem_lock);
+        int h = g_aegis_fds[gfd - 3];
+        if (h > 0) {
+            g_aegis_fds[gfd - 3] = 0;
+            g_aegis_fd_in_rw[gfd - 3] = 0;
+            pthread_mutex_unlock(&g_chimera_mem_lock);
+            close(h);
+            return 0;
+        }
+        pthread_mutex_unlock(&g_chimera_mem_lock);
+    }
+    return -9;
+}
+
 static int chimera_path_permitted(const char *path) {
     if (!path || !path[0]) return 0;
     if (strstr(path, "..") != NULL) return 0;
+    if (strncmp(path, "/proc", 5) == 0 || strstr(path, "/proc/") != NULL) return 0;
     for (int i = 0; i < CHIMERA_PERMITTED_DIR_COUNT; i++) {
         const char *dir = chimera_permitted_dirs[i];
         size_t dlen = strlen(dir);
@@ -2238,27 +2312,312 @@ static int chimera_path_permitted(const char *path) {
     return 0;
 }
 
-static int64_t chimera_do_open(ChimeraVm *vm, uint64_t path_addr, uint64_t flags, uint64_t pc) {
-    char buf[1024];
+static int aegis_read_guest_path(ChimeraVm *vm, uint64_t path_addr, char *buf, size_t cap, uint64_t pc) {
+    if (path_addr == 0) chimera_rt_fault(125, pc, "null guest path pointer");
     size_t n = 0;
-    while (n + 1 < sizeof(buf)) {
+    while (n + 1 < cap) {
         uint8_t *ch = chimera_map_checked(vm, path_addr + n, 1, 0, pc);
         buf[n] = (char)(*ch);
-        if (buf[n] == '\0') break;
+        if (buf[n] == '\0') return 0;
         n++;
     }
-    buf[sizeof(buf) - 1] = '\0';
-    if ((flags & 3ULL) != 0) return -13; /* EACCES: read-only sandbox */
-    if (!chimera_path_permitted(buf)) return -13; /* EACCES */
-    int slot = -1;
-    for (int i = 0; i < 16; i++) {
-        if (vm->guest_fds[i] == 0) { slot = i; break; }
+    buf[cap - 1] = '\0';
+    return -36; /* ENAMETOOLONG */
+}
+
+static int aegis_path_has_magic_or_escape(const char *p) {
+    if (strncmp(p, "/proc", 5) == 0 && (p[5] == '/' || p[5] == '\0')) return 1;
+    if (strstr(p, "/proc/") != NULL) return 1;
+    if (strncmp(p, "proc/self/fd", 12) == 0) return 1;
+    return 0;
+}
+
+/* Race-safe component-by-component walk anchored strictly inside CHIMERA_SANDBOX_RW_ROOT.
+ * Returns 0 on success: *out_parent_fd is an owned fd (caller must close if *out_owned != 0),
+ * and out_leaf holds the final single component (or "." for the directory itself). */
+static int aegis_vfs_resolve_rw(
+    int64_t guest_dirfd,
+    const char *path,
+    int *out_parent_fd,
+    int *out_owned,
+    char *out_leaf,
+    size_t leaf_cap
+) {
+    aegis_vfs_init_once();
+    if (g_aegis_rw_root_fd < 0) return -13; /* EACCES: default read-only sandbox */
+    if (!path || !path[0]) return -2; /* ENOENT */
+    if (aegis_path_has_magic_or_escape(path)) return -13; /* EACCES */
+
+    int anchor_fd = -1;
+    const char *rel = path;
+    if (path[0] == '/') {
+        size_t rlen = strlen(g_aegis_rw_root_path);
+        if (strncmp(path, g_aegis_rw_root_path, rlen) != 0 ||
+            (path[rlen] != '/' && path[rlen] != '\0')) {
+            return -13; /* EACCES: absolute path outside scratch root */
+        }
+        anchor_fd = g_aegis_rw_root_fd;
+        rel = path + rlen;
+        while (*rel == '/') rel++;
+    } else if ((int32_t)guest_dirfd == -100) {
+        anchor_fd = (g_aegis_cwd_fd >= 0) ? g_aegis_cwd_fd : g_aegis_rw_root_fd;
+    } else {
+        if (guest_dirfd < 3 || guest_dirfd >= (int64_t)(3 + AEGIS_MAX_FDS)) return -13;
+        int h = g_aegis_fds[guest_dirfd - 3];
+        if (h <= 0) return -9; /* EBADF */
+        if (!g_aegis_fd_in_rw[guest_dirfd - 3]) return -13; /* EACCES: dirfd escape */
+        anchor_fd = h;
     }
-    if (slot < 0) return -24; /* EMFILE */
-    int hfd = open(buf, O_RDONLY);
-    if (hfd < 0) return -(int64_t)errno;
-    vm->guest_fds[slot] = hfd;
-    return (int64_t)(slot + 3);
+
+    int cur_fd = anchor_fd;
+    int cur_owned = 0;
+    const char *p = rel;
+    out_leaf[0] = '.';
+    out_leaf[1] = '\0';
+
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *seg_start = p;
+        while (*p && *p != '/') p++;
+        size_t seg_len = (size_t)(p - seg_start);
+        if (seg_len == 0 || (seg_len == 1 && seg_start[0] == '.')) continue;
+        if (seg_len == 2 && seg_start[0] == '.' && seg_start[1] == '.') {
+            if (cur_owned) close(cur_fd);
+            return -13; /* EACCES: traversal rejected */
+        }
+        if (seg_len >= leaf_cap) {
+            if (cur_owned) close(cur_fd);
+            return -36; /* ENAMETOOLONG */
+        }
+        const char *rest = p;
+        while (*rest == '/') rest++;
+        if (*rest == '\0') {
+            memcpy(out_leaf, seg_start, seg_len);
+            out_leaf[seg_len] = '\0';
+            break;
+        }
+        char comp[256];
+        if (seg_len >= sizeof(comp)) {
+            if (cur_owned) close(cur_fd);
+            return -36;
+        }
+        memcpy(comp, seg_start, seg_len);
+        comp[seg_len] = '\0';
+        int next_fd = openat(cur_fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next_fd < 0) {
+            int e = errno;
+            if (cur_owned) close(cur_fd);
+            if (e == ELOOP) return -13; /* EACCES: symlink traversal rejected */
+            return -e;
+        }
+        if (cur_owned) close(cur_fd);
+        cur_fd = next_fd;
+        cur_owned = 1;
+    }
+
+    *out_parent_fd = cur_fd;
+    *out_owned = cur_owned;
+    return 0;
+}
+
+static int aegis_x86_open_flags_to_host(uint64_t xflags) {
+    int hf = 0;
+    uint64_t acc = xflags & 3ULL;
+    if (acc == 0) hf |= O_RDONLY;
+    else if (acc == 1) hf |= O_WRONLY;
+    else hf |= O_RDWR;
+    if (xflags & 0100ULL) hf |= O_CREAT;
+    if (xflags & 0200ULL) hf |= O_EXCL;
+    if (xflags & 01000ULL) hf |= O_TRUNC;
+    if (xflags & 02000ULL) hf |= O_APPEND;
+    if (xflags & 04000ULL) hf |= O_NONBLOCK;
+    if (xflags & 0200000ULL) hf |= O_DIRECTORY;
+    hf |= O_NOFOLLOW | O_CLOEXEC;
+    return hf;
+}
+
+static void aegis_write_x86_stat(ChimeraVm *vm, uint64_t addr, const struct stat *st, uint64_t pc) {
+    uint8_t *out = chimera_map_checked(vm, addr, 144, 1, pc);
+    memset(out, 0, 144);
+    uint64_t dev = (uint64_t)st->st_dev;
+    uint64_t ino = (uint64_t)st->st_ino;
+    uint64_t nlink = (uint64_t)st->st_nlink;
+    uint32_t mode = (uint32_t)st->st_mode;
+    uint32_t uid = (uint32_t)st->st_uid;
+    uint32_t gid = (uint32_t)st->st_gid;
+    uint64_t rdev = (uint64_t)st->st_rdev;
+    int64_t  size = (int64_t)st->st_size;
+    int64_t  blksize = (int64_t)st->st_blksize;
+    int64_t  blocks = (int64_t)st->st_blocks;
+    int64_t  at_s = (int64_t)st->st_atim.tv_sec, at_n = (int64_t)st->st_atim.tv_nsec;
+    int64_t  mt_s = (int64_t)st->st_mtim.tv_sec, mt_n = (int64_t)st->st_mtim.tv_nsec;
+    int64_t  ct_s = (int64_t)st->st_ctim.tv_sec, ct_n = (int64_t)st->st_ctim.tv_nsec;
+    memcpy(out + 0,   &dev, 8);
+    memcpy(out + 8,   &ino, 8);
+    memcpy(out + 16,  &nlink, 8);
+    memcpy(out + 24,  &mode, 4);
+    memcpy(out + 28,  &uid, 4);
+    memcpy(out + 32,  &gid, 4);
+    memcpy(out + 40,  &rdev, 8);
+    memcpy(out + 48,  &size, 8);
+    memcpy(out + 56,  &blksize, 8);
+    memcpy(out + 64,  &blocks, 8);
+    memcpy(out + 72,  &at_s, 8);
+    memcpy(out + 80,  &at_n, 8);
+    memcpy(out + 88,  &mt_s, 8);
+    memcpy(out + 96,  &mt_n, 8);
+    memcpy(out + 104, &ct_s, 8);
+    memcpy(out + 112, &ct_n, 8);
+}
+
+static int64_t aegis_do_openat(ChimeraVm *vm, int64_t dirfd, uint64_t path_addr, uint64_t flags, uint64_t mode, uint64_t pc) {
+    char buf[1024];
+    int rr = aegis_read_guest_path(vm, path_addr, buf, sizeof(buf), pc);
+    if (rr < 0) return rr;
+    if (aegis_path_has_magic_or_escape(buf)) return -13;
+    aegis_vfs_init_once();
+
+    /* First try capability-scoped RW root if configured */
+    if (g_aegis_rw_root_fd >= 0) {
+        int pfd = -1, owned = 0;
+        char leaf[256];
+        int res = aegis_vfs_resolve_rw(dirfd, buf, &pfd, &owned, leaf, sizeof(leaf));
+        if (res == 0) {
+            int hf = aegis_x86_open_flags_to_host(flags);
+            int hfd = openat(pfd, leaf, hf, (mode_t)(mode & 07777ULL));
+            int e = errno;
+            if (owned) close(pfd);
+            if (hfd < 0) return (e == ELOOP) ? -13 : -(int64_t)e;
+            int gfd = aegis_alloc_fd(hfd, 1);
+            if (gfd < 0) { close(hfd); return gfd; }
+            return (int64_t)gfd;
+        }
+        /* If write/create requested, never fall through to RO permitted dirs */
+        if ((flags & 3ULL) != 0 || (flags & (0100ULL | 01000ULL))) return res;
+        /* If path was explicitly rejected for escape/traversal or non-AT_FDCWD, return error */
+        if ((int32_t)dirfd != -100 || strstr(buf, "..") != NULL) return res;
+    }
+
+    /* Default read-only sandbox fallback (unchanged) */
+    if ((flags & 3ULL) != 0 || (flags & (0100ULL | 01000ULL))) return -13;
+    if ((int32_t)dirfd != -100) return -13;
+    if (!chimera_path_permitted(buf)) return -13;
+    int hfd = open(buf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (hfd < 0) return (errno == ELOOP) ? -13 : -(int64_t)errno;
+    int gfd = aegis_alloc_fd(hfd, 0);
+    if (gfd < 0) { close(hfd); return gfd; }
+    return (int64_t)gfd;
+}
+
+static int64_t chimera_do_open(ChimeraVm *vm, uint64_t path_addr, uint64_t flags, uint64_t pc) {
+    return aegis_do_openat(vm, -100, path_addr, flags, 0644, pc);
+}
+
+static int64_t aegis_do_fstatat(ChimeraVm *vm, int64_t dirfd, uint64_t path_addr, uint64_t stat_addr, uint64_t flags, uint64_t pc) {
+    char buf[1024];
+    int rr = aegis_read_guest_path(vm, path_addr, buf, sizeof(buf), pc);
+    if (rr < 0) return rr;
+    if ((flags & 0x1000ULL) != 0 && buf[0] == '\0') {
+        int hfd = chimera_host_fd(vm, (uint64_t)dirfd);
+        if (hfd < 0) return -9;
+        struct stat st;
+        if (fstat(hfd, &st) < 0) return -(int64_t)errno;
+        aegis_write_x86_stat(vm, stat_addr, &st, pc);
+        return 0;
+    }
+    if (aegis_path_has_magic_or_escape(buf)) return -13;
+    int pfd = -1, owned = 0;
+    char leaf[256];
+    int res = aegis_vfs_resolve_rw(dirfd, buf, &pfd, &owned, leaf, sizeof(leaf));
+    if (res < 0) return res;
+    struct stat st;
+    /* Always inspect with AT_SYMLINK_NOFOLLOW first so symlinks cannot escape root */
+    int rc = fstatat(pfd, leaf, &st, AT_SYMLINK_NOFOLLOW);
+    int e = errno;
+    if (rc == 0 && (flags & 0x100ULL) == 0 && S_ISLNK(st.st_mode)) {
+        /* stat (follow symlink) is rejected fail-closed if leaf is a symlink */
+        if (owned) close(pfd);
+        return -13;
+    }
+    if (owned) close(pfd);
+    if (rc < 0) return -(int64_t)e;
+    aegis_write_x86_stat(vm, stat_addr, &st, pc);
+    return 0;
+}
+
+static int64_t aegis_do_mkdirat(ChimeraVm *vm, int64_t dirfd, uint64_t path_addr, uint64_t mode, uint64_t pc) {
+    char buf[1024];
+    int rr = aegis_read_guest_path(vm, path_addr, buf, sizeof(buf), pc);
+    if (rr < 0) return rr;
+    int pfd = -1, owned = 0;
+    char leaf[256];
+    int res = aegis_vfs_resolve_rw(dirfd, buf, &pfd, &owned, leaf, sizeof(leaf));
+    if (res < 0) return res;
+    if (strcmp(leaf, ".") == 0) { if (owned) close(pfd); return -17; /* EEXIST */ }
+    int rc = mkdirat(pfd, leaf, (mode_t)(mode & 07777ULL));
+    int e = errno;
+    if (owned) close(pfd);
+    return (rc < 0) ? -(int64_t)e : 0;
+}
+
+static int64_t aegis_do_unlinkat(ChimeraVm *vm, int64_t dirfd, uint64_t path_addr, uint64_t flags, uint64_t pc) {
+    char buf[1024];
+    int rr = aegis_read_guest_path(vm, path_addr, buf, sizeof(buf), pc);
+    if (rr < 0) return rr;
+    int pfd = -1, owned = 0;
+    char leaf[256];
+    int res = aegis_vfs_resolve_rw(dirfd, buf, &pfd, &owned, leaf, sizeof(leaf));
+    if (res < 0) return res;
+    if (strcmp(leaf, ".") == 0) { if (owned) close(pfd); return -13; }
+    int hflags = (flags & 0x200ULL) ? AT_REMOVEDIR : 0;
+    int rc = unlinkat(pfd, leaf, hflags);
+    int e = errno;
+    if (owned) close(pfd);
+    return (rc < 0) ? -(int64_t)e : 0;
+}
+
+static int64_t aegis_do_renameat(ChimeraVm *vm, int64_t odirfd, uint64_t opath, int64_t ndirfd, uint64_t npath, uint64_t pc) {
+    char obuf[1024], nbuf[1024];
+    int rr = aegis_read_guest_path(vm, opath, obuf, sizeof(obuf), pc);
+    if (rr < 0) return rr;
+    rr = aegis_read_guest_path(vm, npath, nbuf, sizeof(nbuf), pc);
+    if (rr < 0) return rr;
+    int opfd = -1, oown = 0, npfd = -1, nown = 0;
+    char oleaf[256], nleaf[256];
+    int res = aegis_vfs_resolve_rw(odirfd, obuf, &opfd, &oown, oleaf, sizeof(oleaf));
+    if (res < 0) return res;
+    res = aegis_vfs_resolve_rw(ndirfd, nbuf, &npfd, &nown, nleaf, sizeof(nleaf));
+    if (res < 0) { if (oown) close(opfd); return res; }
+    if (strcmp(oleaf, ".") == 0 || strcmp(nleaf, ".") == 0) {
+        if (oown) close(opfd);
+        if (nown) close(npfd);
+        return -13;
+    }
+    int rc = renameat(opfd, oleaf, npfd, nleaf);
+    int e = errno;
+    if (oown) close(opfd);
+    if (nown) close(npfd);
+    return (rc < 0) ? -(int64_t)e : 0;
+}
+
+static int64_t aegis_do_chdir(ChimeraVm *vm, uint64_t path_addr, uint64_t pc) {
+    char buf[1024];
+    int rr = aegis_read_guest_path(vm, path_addr, buf, sizeof(buf), pc);
+    if (rr < 0) return rr;
+    int pfd = -1, owned = 0;
+    char leaf[256];
+    int res = aegis_vfs_resolve_rw(-100, buf, &pfd, &owned, leaf, sizeof(leaf));
+    if (res < 0) return res;
+    int nfd = openat(pfd, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int e = errno;
+    if (owned) close(pfd);
+    if (nfd < 0) return (e == ELOOP) ? -13 : -(int64_t)e;
+    pthread_mutex_lock(&g_chimera_mem_lock);
+    if (g_aegis_cwd_fd >= 0) close(g_aegis_cwd_fd);
+    g_aegis_cwd_fd = nfd;
+    pthread_mutex_unlock(&g_chimera_mem_lock);
+    return 0;
 }
 
 static int64_t aegis_mprotect_range(ChimeraVm *vm, uint64_t addr, uint64_t len, uint64_t prot) {
@@ -2546,43 +2905,18 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
         case 13: return 0; /* futex_wait_private / futex_wake_private (single-threaded) */
         case 14: { /* open_denied (or sandboxed read-only open when permitted_dirs configured) */
             if (CHIMERA_PERMITTED_DIR_COUNT == 0) return -13;
-            if ((int64_t)a0 == -100) return chimera_do_open(vm, a1, a2, pc);
+            if ((int32_t)a0 == -100) return chimera_do_open(vm, a1, a2, pc);
             return chimera_do_open(vm, a0, a1, pc);
         }
-        case 15: return chimera_do_open(vm, a0, a1, pc); /* open(path, flags, mode) */
-        case 16: { /* openat(dirfd, path, flags, mode) */
-            if ((int64_t)a0 != -100) return -13; /* AT_FDCWD only */
-            return chimera_do_open(vm, a1, a2, pc);
-        }
-        case 17: { /* close(fd) */
-            if (a0 <= 2) return 0;
-            if (a0 >= 3 && a0 < 19 && vm->guest_fds[a0 - 3] > 0) {
-                close(vm->guest_fds[a0 - 3]);
-                vm->guest_fds[a0 - 3] = 0;
-                return 0;
-            }
-            return -9;
-        }
+        case 15: return aegis_do_openat(vm, -100, a0, a1, a2, pc); /* open(path, flags, mode) */
+        case 16: return aegis_do_openat(vm, (int64_t)a0, a1, a2, a3, pc); /* openat(dirfd, path, flags, mode) */
+        case 17: return aegis_close_fd(a0); /* close(fd) */
         case 18: { /* fstat(fd, statbuf) -> x86-64 struct stat (144 bytes) */
             int hfd = chimera_host_fd(vm, a0);
             if (hfd < 0) return -9;
             struct stat st;
             if (fstat(hfd, &st) < 0) return -(int64_t)errno;
-            uint8_t *out = chimera_map_checked(vm, a1, 144, 1, pc);
-            memset(out, 0, 144);
-            uint64_t dev = (uint64_t)st.st_dev, ino = (uint64_t)st.st_ino;
-            uint64_t nlink = (uint64_t)st.st_nlink;
-            uint32_t mode = (uint32_t)st.st_mode, uid = (uint32_t)st.st_uid, gid = (uint32_t)st.st_gid;
-            int64_t size = (int64_t)st.st_size, blksize = (int64_t)st.st_blksize, blocks = (int64_t)st.st_blocks;
-            memcpy(out + 0, &dev, 8);
-            memcpy(out + 8, &ino, 8);
-            memcpy(out + 16, &nlink, 8);
-            memcpy(out + 24, &mode, 4);
-            memcpy(out + 28, &uid, 4);
-            memcpy(out + 32, &gid, 4);
-            memcpy(out + 48, &size, 8);
-            memcpy(out + 56, &blksize, 8);
-            memcpy(out + 64, &blocks, 8);
+            aegis_write_x86_stat(vm, a1, &st, pc);
             return 0;
         }
         case 19: { /* brk(addr) */
@@ -2609,9 +2943,11 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
             switch (a0) {
                 case 0: return chimera_rt_syscall(vm, 2, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* read */
                 case 1: return chimera_rt_syscall(vm, 1, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* write */
-                case 2: return chimera_rt_syscall(vm, 15, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* open */
-                case 3: return chimera_rt_syscall(vm, 17, a1, 0, 0, 0, 0, 0, 0, pc, next_pc); /* close */
+                case 2: return aegis_do_openat(vm, -100, a1, a2, a3, pc); /* open */
+                case 3: return aegis_close_fd(a1); /* close */
+                case 4: return aegis_do_fstatat(vm, -100, a1, a2, 0, pc); /* stat */
                 case 5: return chimera_rt_syscall(vm, 18, a1, a2, 0, 0, 0, 0, 0, pc, next_pc); /* fstat */
+                case 6: return aegis_do_fstatat(vm, -100, a1, a2, 0x100ULL, pc); /* lstat */
                 case 7: return chimera_rt_syscall(vm, 11, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* poll */
                 case 8: return chimera_rt_syscall(vm, 10, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* lseek */
                 case 9: return chimera_rt_syscall(vm, 3, a1, a2, a3, a4, a5, a6, 0, pc, next_pc); /* mmap */
@@ -2659,7 +2995,101 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
                 case 204: return chimera_rt_syscall(vm, 12, a1, a2, a3, 0, 0, 0, 0, pc, next_pc); /* sched_getaffinity */
                 case 218: return 1; /* set_tid_address */
                 case 228: return chimera_rt_syscall(vm, 20, a1, a2, 0, 0, 0, 0, 0, pc, next_pc); /* clock_gettime */
-                case 257: return chimera_rt_syscall(vm, 16, a1, a2, a3, a4, 0, 0, 0, pc, next_pc); /* openat */
+                case 21: { /* access(path, mode) */
+                    char abuf[1024];
+                    int rr = aegis_read_guest_path(vm, a1, abuf, sizeof(abuf), pc);
+                    if (rr < 0) return rr;
+                    int pfd = -1, owned = 0; char leaf[256];
+                    int res = aegis_vfs_resolve_rw(-100, abuf, &pfd, &owned, leaf, sizeof(leaf));
+                    if (res < 0) return res;
+                    int rc = faccessat(pfd, leaf, (int)(a2 & 7ULL), 0);
+                    int e = errno;
+                    if (owned) close(pfd);
+                    return (rc < 0) ? -(int64_t)e : 0;
+                }
+                case 72: { /* fcntl(fd, cmd, arg) */
+                    int hfd = chimera_host_fd(vm, a1);
+                    if (hfd < 0) return -9;
+                    if (a2 == 1) return fcntl(hfd, F_GETFD);
+                    if (a2 == 2) return fcntl(hfd, F_SETFD, (int)a3);
+                    if (a2 == 3) return fcntl(hfd, F_GETFL);
+                    if (a2 == 0 || a2 == 1030) {
+                        int nfd = fcntl(hfd, F_DUPFD_CLOEXEC, 3);
+                        if (nfd < 0) return -(int64_t)errno;
+                        uint8_t in_rw = (a1 >= 3 && a1 < (uint64_t)(3 + AEGIS_MAX_FDS)) ? g_aegis_fd_in_rw[a1 - 3] : 0;
+                        int gfd = aegis_alloc_fd(nfd, in_rw);
+                        if (gfd < 0) { close(nfd); return gfd; }
+                        return gfd;
+                    }
+                    return 0;
+                }
+                case 79: { /* getcwd(buf, size) */
+                    aegis_vfs_init_once();
+                    if (a2 == 0) return -22;
+                    const char *cwd = (g_aegis_rw_root_fd >= 0) ? g_aegis_rw_root_path : "/";
+                    size_t len = strlen(cwd) + 1;
+                    if (len > a2) return -34; /* ERANGE */
+                    uint8_t *out = chimera_map_checked(vm, a1, len, 1, pc);
+                    memcpy(out, cwd, len);
+                    return (int64_t)len;
+                }
+                case 80: return aegis_do_chdir(vm, a1, pc); /* chdir */
+                case 81: { /* fchdir(fd) */
+                    if (a1 < 3 || a1 >= (uint64_t)(3 + AEGIS_MAX_FDS) || g_aegis_fds[a1 - 3] <= 0) return -9;
+                    if (!g_aegis_fd_in_rw[a1 - 3]) return -13;
+                    int nfd = fcntl(g_aegis_fds[a1 - 3], F_DUPFD_CLOEXEC, 3);
+                    if (nfd < 0) return -(int64_t)errno;
+                    pthread_mutex_lock(&g_chimera_mem_lock);
+                    if (g_aegis_cwd_fd >= 0) close(g_aegis_cwd_fd);
+                    g_aegis_cwd_fd = nfd;
+                    pthread_mutex_unlock(&g_chimera_mem_lock);
+                    return 0;
+                }
+                case 82: return aegis_do_renameat(vm, -100, a1, -100, a2, pc); /* rename */
+                case 83: return aegis_do_mkdirat(vm, -100, a1, a2, pc); /* mkdir */
+                case 84: return aegis_do_unlinkat(vm, -100, a1, 0x200ULL, pc); /* rmdir */
+                case 87: return aegis_do_unlinkat(vm, -100, a1, 0, pc); /* unlink */
+                case 90: case 91: case 92: case 93: case 94: case 260: case 268: {
+                    /* chmod/fchmod/chown/lchown/fchownat/fchmodat: safe no-op if RW root active, else EACCES */
+                    aegis_vfs_init_once();
+                    return (g_aegis_rw_root_fd >= 0) ? 0 : -13;
+                }
+                case 95: return 022; /* umask */
+                case 96: { /* gettimeofday(tv, tz) */
+                    struct timeval tv;
+                    gettimeofday(&tv, NULL);
+                    if (a1 != 0) {
+                        chimera_rt_store(vm, a1, 8, (uint64_t)(int64_t)tv.tv_sec, pc);
+                        chimera_rt_store(vm, a1 + 8, 8, (uint64_t)(int64_t)tv.tv_usec, pc);
+                    }
+                    return 0;
+                }
+                case 217: { /* getdents64(fd, dirp, count) */
+                    int hfd = chimera_host_fd(vm, a1);
+                    if (hfd < 0) return -9;
+                    if (a3 == 0 || a3 > 0x100000ULL) return -22;
+                    uint8_t *out = chimera_map_checked(vm, a2, a3, 1, pc);
+                    long r = syscall(SYS_getdents64, hfd, out, (size_t)a3);
+                    return (r < 0) ? -(int64_t)errno : (int64_t)r;
+                }
+                case 257: return aegis_do_openat(vm, (int64_t)a1, a2, a3, a4, pc); /* openat */
+                case 258: return aegis_do_mkdirat(vm, (int64_t)a1, a2, a3, pc); /* mkdirat */
+                case 262: return aegis_do_fstatat(vm, (int64_t)a1, a2, a3, a4, pc); /* newfstatat */
+                case 263: return aegis_do_unlinkat(vm, (int64_t)a1, a2, a3, pc); /* unlinkat */
+                case 264: return aegis_do_renameat(vm, (int64_t)a1, a2, (int64_t)a3, a4, pc); /* renameat */
+                case 280: { /* utimensat(dirfd, path, times, flags) */
+                    aegis_vfs_init_once();
+                    if (g_aegis_rw_root_fd < 0) return -13;
+                    if (a2 == 0) return 0;
+                    char ubuf[1024];
+                    int rr = aegis_read_guest_path(vm, a2, ubuf, sizeof(ubuf), pc);
+                    if (rr < 0) return rr;
+                    int pfd = -1, owned = 0; char leaf[256];
+                    int res = aegis_vfs_resolve_rw((int64_t)a1, ubuf, &pfd, &owned, leaf, sizeof(leaf));
+                    if (owned) close(pfd);
+                    return (res < 0) ? res : 0;
+                }
+                case 316: return aegis_do_renameat(vm, (int64_t)a1, a2, (int64_t)a3, a4, pc); /* renameat2 */
                 case 273: return (a2 == 24) ? 0 : -22; /* set_robust_list */
                 case 318: { /* getrandom */
                     if (a2 > 0x10000ULL) return -22;

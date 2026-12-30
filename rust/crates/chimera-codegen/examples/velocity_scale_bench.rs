@@ -136,6 +136,7 @@ fn main() {
         opt_level: "none",
         region_budget,
         cache_dir: Some(cache_dir.clone()),
+        guest_isa: Default::default(),
     };
 
     // 1. Cold build (all regions compiled and spilled to disk)

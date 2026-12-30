@@ -187,6 +187,25 @@ pub fn velocity_region_cache_key(
     region_id: usize,
     content_hash: u64,
 ) -> String {
+    velocity_region_cache_key_for_isa(
+        &crate::region::IsaProfile::x86_64_linux(),
+        target_triple,
+        opt_level,
+        region_id,
+        content_hash,
+    )
+}
+
+/// ISA-neutral per-region object cache key folding guest ISA profile (name, address width,
+/// endianness, min instruction alignment, ABI key), target triple, opt level, IR schema
+/// version, runtime ABI version, region ID, and canonical region content hash.
+pub fn velocity_region_cache_key_for_isa(
+    guest_isa: &crate::region::IsaProfile,
+    target_triple: &str,
+    opt_level: &str,
+    region_id: usize,
+    content_hash: u64,
+) -> String {
     let fnv_mix = |seed: u64, parts: &[&[u8]]| -> u64 {
         let mut h = seed;
         for part in parts {
@@ -199,11 +218,13 @@ pub fn velocity_region_cache_key(
         }
         h
     };
+    let isa_tag = guest_isa.cache_tag();
     let id_bytes = (region_id as u64).to_le_bytes();
     let hash_bytes = content_hash.to_le_bytes();
     let h1 = fnv_mix(
         0xcbf2_9ce4_8422_2325,
         &[
+            isa_tag.as_bytes(),
             target_triple.as_bytes(),
             opt_level.as_bytes(),
             VELOCITY_IR_SCHEMA_VERSION.as_bytes(),
@@ -221,6 +242,7 @@ pub fn velocity_region_cache_key(
             VELOCITY_IR_SCHEMA_VERSION.as_bytes(),
             opt_level.as_bytes(),
             target_triple.as_bytes(),
+            isa_tag.as_bytes(),
         ],
     );
     format!("vreg_{region_id:05}_{h1:016x}_{h2:016x}")
@@ -244,6 +266,8 @@ pub struct CraneliftConfig {
     /// bounded `ObjectModule`, spilled immediately to `<dir>/velocity_regions/<key>.o`, and reused
     /// across incremental rebuilds.
     pub cache_dir: Option<PathBuf>,
+    /// Guest ISA profile folded into per-region cache keys (ASCENSION ISA-neutral streaming).
+    pub guest_isa: crate::region::IsaProfile,
 }
 
 impl Default for CraneliftConfig {
@@ -254,6 +278,7 @@ impl Default for CraneliftConfig {
             opt_level: "speed",
             region_budget: 256,
             cache_dir: None,
+            guest_isa: crate::region::IsaProfile::default(),
         }
     }
 }
@@ -481,6 +506,7 @@ fn syscall_id(service: &str) -> Option<u64> {
         "clock_gettime" => Some(20),
         "linux_raw" => Some(21),
         "linux_raw_generic" => Some(22),
+        "linux_raw_i386" => Some(23),
         _ => None,
     }
 }
@@ -798,7 +824,8 @@ pub fn compile_native_object(
             // to O(region_budget) regardless of total program basic-block count.
             let pid = std::process::id();
             for region in &plan.regions {
-                let key = velocity_region_cache_key(
+                let key = velocity_region_cache_key_for_isa(
+                    &cfg.guest_isa,
                     triple_str,
                     cfg.opt_level,
                     region.id,
@@ -1323,7 +1350,13 @@ where
         let lifted_blocks = lift_region(region)?;
         let content_hash = hash_region_blocks(&lifted_blocks);
         region_hashes.push(content_hash);
-        let key = velocity_region_cache_key(triple_str, cfg.opt_level, region.id, content_hash);
+        let key = velocity_region_cache_key_for_isa(
+            &cfg.guest_isa,
+            triple_str,
+            cfg.opt_level,
+            region.id,
+            content_hash,
+        );
         let obj_path = rdir.join(format!("{key}.o"));
         if let Ok(meta) = fs::metadata(&obj_path) {
             if meta.is_file() && meta.len() > 64 {

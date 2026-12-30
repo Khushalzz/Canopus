@@ -2365,6 +2365,65 @@ int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t
                 default: return -38; /* ENOSYS: fail closed, never exit silently */
             }
         }
+        case 23: { /* linux_raw_i386(nr=a0, ebx=a1, ecx=a2, edx=a3, esi=a4, edi=a5, ebp=a6) */
+            switch (a0 & 0xffffffffULL) {
+                case 1: _exit((int)(a1 & 0xffULL)); /* exit */
+                case 3: return chimera_rt_syscall(vm, 2, a1 & 0xffffffffULL, a2 & 0xffffffffULL, a3 & 0xffffffffULL, 0, 0, 0, 0, pc, next_pc); /* read */
+                case 4: return chimera_rt_syscall(vm, 1, a1 & 0xffffffffULL, a2 & 0xffffffffULL, a3 & 0xffffffffULL, 0, 0, 0, 0, pc, next_pc); /* write */
+                case 6: return chimera_rt_syscall(vm, 15, a1 & 0xffffffffULL, 0, 0, 0, 0, 0, 0, pc, next_pc); /* close */
+                case 20: return 1; /* getpid */
+                case 45: return chimera_rt_syscall(vm, 19, a1 & 0xffffffffULL, 0, 0, 0, 0, 0, 0, pc, next_pc); /* brk */
+                case 91: return aegis_munmap_range(vm, a1 & 0xffffffffULL, a2 & 0xffffffffULL); /* munmap */
+                case 125: return aegis_mprotect_range(vm, a1 & 0xffffffffULL, a2 & 0xffffffffULL, a3 & 0xffffffffULL); /* mprotect */
+                case 146: { /* writev (32-bit iovec: 4-byte base + 4-byte len) */
+                    uint64_t fd = a1 & 0xffffffffULL;
+                    uint64_t iov = a2 & 0xffffffffULL;
+                    uint64_t cnt = a3 & 0xffffffffULL;
+                    if (fd != 1 && fd != 2) return -9;
+                    if (cnt > 64) return -22;
+                    int64_t total = 0;
+                    for (uint64_t i = 0; i < cnt; i++) {
+                        uint64_t base = chimera_rt_load(vm, iov + i * 8, 4, pc);
+                        uint64_t len  = chimera_rt_load(vm, iov + i * 8 + 4, 4, pc);
+                        if (len == 0) continue;
+                        if (len > 0x400000ULL || vm->output_bytes + len > 0x400000ULL) return -12;
+                        uint8_t *p = chimera_map_checked(vm, base, len, 0, pc);
+                        ssize_t w = write((int)fd, p, (size_t)len);
+                        if (w < 0) return -(int64_t)errno;
+                        vm->output_bytes += (uint64_t)w;
+                        total += (int64_t)w;
+                    }
+                    return total;
+                }
+                case 192: return chimera_rt_syscall(vm, 3, a1 & 0xffffffffULL, a2 & 0xffffffffULL, a3 & 0xffffffffULL, a4 & 0xffffffffULL, a5 & 0xffffffffULL, (a6 & 0xffffffffULL) << 12, 0, pc, next_pc); /* mmap2 */
+                case 224: return (int64_t)(vm->tid ? vm->tid : 1U); /* gettid */
+                case 243: { /* set_thread_area(struct user_desc *u_info) */
+                    uint64_t uptr = a1 & 0xffffffffULL;
+                    if (uptr == 0) return -14;
+                    uint32_t entry_num = (uint32_t)chimera_rt_load(vm, uptr, 4, pc);
+                    uint32_t base_addr = (uint32_t)chimera_rt_load(vm, uptr + 4, 4, pc);
+                    if (entry_num == 0xffffffffU) {
+                        chimera_rt_store(vm, uptr, 4, 6ULL, pc);
+                    }
+                    vm->gs_base = (uint64_t)base_addr;
+                    return 0;
+                }
+                case 252: _exit((int)(a1 & 0xffULL)); /* exit_group */
+                case 258: return (int64_t)(vm->tid ? vm->tid : 1U); /* set_tid_address */
+                case 355: { /* getrandom */
+                    uint64_t buf = a1 & 0xffffffffULL;
+                    uint64_t len = a2 & 0xffffffffULL;
+                    if (len == 0) return 0;
+                    if (len > 4096) len = 4096;
+                    uint8_t *p = chimera_map_checked(vm, buf, len, 1, pc);
+                    for (uint64_t i = 0; i < len; i++) {
+                        p[i] = (uint8_t)((0x5aU + i * 37U) & 0xffU);
+                    }
+                    return (int64_t)len;
+                }
+                default: return -38;
+            }
+        }
         default:
             chimera_rt_fault(124, pc, "service");
             return -38;

@@ -113,10 +113,10 @@
       "gates": "rust=130 passed/0 failed, pytest=522 passed, z3=5/5, 6/6 cross-ISA AOT"
     }
   },
-  "latest_milestone": "M7",
-  "latest_tested_code_commit": "626536e137ed8afb419898c134b4d0a508460898",
-  "current_milestone": "Milestone 7",
-  "latest_tested_sha": "626536e",
+  "latest_milestone": "M8",
+  "latest_tested_code_commit": "ff1b814e8e1c77cb2aaac6f8e1366de7ebb56cb7",
+  "current_milestone": "Milestone 8",
+  "latest_tested_sha": "ff1b814",
   "milestone_7": {
     "status": "completed",
     "base_commit": "dfe17b8570bc3f1825efb81f0dedc8c54c46eeeb",
@@ -132,6 +132,23 @@
       "prometheus_atlas": "Unchanged /usr/bin/sha256sum 3-way bit-exact; /usr/bin/sed diagnosed & 4 libc stubs added; RTLD_LOCAL/GLOBAL + concurrent per-thread plugin DTV TLS 3-way PASS; opt-in CHIMERA_CHECKPOINT_SYSCALLS/PCS verified",
       "velocity_jobs": "ARM64 --jobs 2: 1.82x cold speedup (2.25x compile) at 379.50 MiB RSS; RV64 --jobs 2: 1.74x cold speedup (2.16x compile) at 401.39 MiB RSS; parity/corrupt-recovery/concurrent/selective-invalidation all PASS",
       "gates": "fmt/clippy/133 rust tests/522 pytest/Z3 5.5.0 + all M2-M6 regressions PASS"
+    }
+  },
+  "milestone_8": {
+    "status": "completed",
+    "base_commit": "9f8ec87e45d4a65e798c53f9d4bf9d96f0099117",
+    "tested_code_sha": "ff1b814e8e1c77cb2aaac6f8e1366de7ebb56cb7",
+    "branches_merged": [
+      "supernova/m8-prometheus-tv",
+      "supernova/m8-aegis-fd-lifecycle",
+      "supernova/m8-velocity-exe-cache"
+    ],
+    "receipt": "docs/supernova/M8_VERIFICATION_RECEIPT.json",
+    "summary": {
+      "ws1_prometheus_tv": "Real x86-64 ptrace oracle 30/30 BB checkpoints 0-div + 1-bit reg/flag mutants caught + Z3 5.5.0 IR slice unsat x3 / mutant sat; PF & AF fixed in lifter/iced_lower and verified 6-flag (CF|PF|AF|ZF|SF|OF) 0-div vs hardware ptrace oracle (AF explicitly undefined on logic ops) + PF/AF 1-bit mutants caught",
+      "ws2_aegis_fd_and_sed": "Shared-OFD FD lifecycle (dup/dup2/dup3/F_DUPFD_CLOEXEC/pread/pwrite/ftruncate/RO mmap reject/VFS access) PASS across -O2 streaming (budget 256 & 32) and monolithic on ARM64/RV64 + host sentinel unchanged; bijective multi-context PC dispatch fix verified with two contexts sharing same PC across --region-budget 2; untouched /usr/bin/sed compiled with hashed real DSOs and first unbridged strcoll@plt honestly deferred to M9",
+      "ws3_velocity_crypto_cache": "Pure-Rust FIPS 180-4 SHA-256 (NIST empty/abc/1M-a + 55/56/63/64/65-byte incremental vectors), 0700/0600 private cache, zero-TOCTOU read-verify-stage/install, 1-bit .o & .bin corruption recovery, concurrent writers, 1-region mutation, cflag/runtime/linker invalidation, checkpoint instrumentation isolation ALL PASS; warm medians: sha256sum 59.9ms ARM64 / 62.1ms RV64, busybox 1749.9ms ARM64 / 2173.6ms RV64",
+      "gates_and_regressions": "fmt/clippy/136 rust tests (1 excluded: parses_and_resolves_star_dynamic_elf)/522 pytest/Z3 5.5.0 + BusyBox 20/20 + SSE4.2 14,539 + M2-M7 regressions ALL PASS"
     }
   }
 }

@@ -1,0 +1,729 @@
+{
+  "milestone": "Supernova Milestone 8",
+  "generated_at_utc": "2026-12-30T05:39:29.043442+00:00",
+  "base_commit": "9f8ec87e45d4a65e798c53f9d4bf9d96f0099117",
+  "tested_code_sha": "ff1b814e8e1c77cb2aaac6f8e1366de7ebb56cb7",
+  "branches_merged": [
+    "supernova/m8-prometheus-tv",
+    "supernova/m8-aegis-fd-lifecycle",
+    "supernova/m8-velocity-exe-cache"
+  ],
+  "protected_refs_verified_untouched": {
+    "origin/main": "e691993c8718a67bde5e0fa5f170a11897d985fa",
+    "origin/develop/v2.8-eclipse": "1a9cd959826d65cc3181cdc737d792f8de9edb50",
+    "release_tags": [
+      "v1.0.0",
+      "v1.5.0",
+      "v1.6.0",
+      "v1.7.0",
+      "v2.0.0",
+      "v2.1.0",
+      "v2.5.0"
+    ]
+  },
+  "locked_gates": {
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_locked_D_warnings": "PASS",
+    "cargo_test_workspace_locked": {
+      "passed": 136,
+      "failed": 0,
+      "excluded_tests": [
+        {
+          "name": "parses_and_resolves_star_dynamic_elf",
+          "reason": "Optional external 'star' ELF binary not installed in sandbox environment"
+        }
+      ]
+    },
+    "pytest": "522 passed, 26 skipped, 402 subtests passed",
+    "z3_version": "5.5.0"
+  },
+  "ws1_prometheus_tv": {
+    "ptrace_tv_report": {
+      "oracle_checkpoints": 30,
+      "arm64_checkpoints": 30,
+      "rv64_checkpoints": 30,
+      "arm64_divergence": null,
+      "rv64_divergence": null,
+      "arm64_status": "PASS",
+      "rv64_status": "PASS",
+      "mutant_1bit_reg_detection": {
+        "injected_seq": 3,
+        "injected_reg": "rax",
+        "detected": true,
+        "divergence": {
+          "label": "mutant_1bit_reg",
+          "seq": 3,
+          "pc": "0x401007",
+          "kind": "reg_mismatch",
+          "register": "rax",
+          "defined_mask": "0xffffffffffffffff",
+          "oracle_val": "0x0",
+          "candidate_val": "0x1",
+          "xor_bits": "0x1"
+        }
+      },
+      "mutant_1bit_flag_detection": {
+        "injected_seq": 0,
+        "injected_flag_bit": "0x1",
+        "detected": true,
+        "divergence": {
+          "label": "mutant_1bit_flag",
+          "seq": 0,
+          "pc": "0x4010b9",
+          "kind": "flag_mismatch",
+          "flag_def_mask": "0x8c1",
+          "oracle_rflags": "0x0",
+          "candidate_rflags": "0x1",
+          "xor_bits": "0x1"
+        }
+      },
+      "minimal_replay_hint": "CHIMERA_CHECKPOINT_PCS=0x401007 CHIMERA_CHECKPOINT_MEM=<va:len> qemu-aarch64 -L /usr/aarch64-linux-gnu <bin>"
+    },
+    "z3_ir_slice_equiv": {
+      "z3_version": "5.5.0",
+      "scope": "bounded_real_lifted_ir_slices_not_global_proof",
+      "assumptions": [
+        "64-bit defined input registers (rdi, rsi) with no undefined-bit traps",
+        "Pure ALU/shift/flag/branch basic blocks (no memory aliasing)",
+        "Bounded to real emitted Chimera IR blocks 0x401007, 0x40102b, 0x40101b of tv_kernel_m8.x86"
+      ],
+      "checked_real_ir_slices": [
+        {
+          "pc": "0x401007",
+          "alu_ops": 5,
+          "checked": [
+            "rax",
+            "rsi",
+            "rdi",
+            "SF",
+            "ZF",
+            "CF"
+          ],
+          "z3_result": "unsat"
+        },
+        {
+          "pc": "0x40102b",
+          "alu_ops": 2,
+          "checked": [
+            "rax"
+          ],
+          "z3_result": "unsat"
+        },
+        {
+          "pc": "0x40101b",
+          "alu_ops": 3,
+          "checked": [
+            "rax"
+          ],
+          "z3_result": "unsat"
+        }
+      ],
+      "mutant_1bit_check": {
+        "pc": "0x40102b",
+        "mutation": "xor rax, 1",
+        "z3_result": "sat",
+        "counterexample": {
+          "rdi": "0x0",
+          "rsi": "0x0"
+        }
+      }
+    },
+    "pf_af_6flag_hardware_ptrace": {
+      "pcs": [
+        "0x401000",
+        "0x40100d",
+        "0x40101a",
+        "0x401027",
+        "0x40102c",
+        "0x401038",
+        "0x40103d"
+      ],
+      "architectures": {
+        "arm64": {
+          "checkpoints_matched": 7,
+          "full6_flag_divergences": 0,
+          "pf_1bit_mutant_detected": true,
+          "af_1bit_mutant_detected": true
+        },
+        "rv64": {
+          "checkpoints_matched": 7,
+          "full6_flag_divergences": 0,
+          "pf_1bit_mutant_detected": true,
+          "af_1bit_mutant_detected": true
+        }
+      },
+      "pass": true
+    },
+    "scope_note": "Verified on controlled freestanding x86-64 ELF kernels against real native hardware PTRACE_TRACEME + PTRACE_SINGLESTEP oracle (all 6 flags CF|PF|AF|ZF|SF|OF matched when defined; AF explicitly marked undefined on logic ops AND/OR/XOR/TEST) plus bounded Z3 bitvector equivalence on selected IR slices; not a global whole-ISA formal proof."
+  },
+  "ws2_aegis_fd_and_sed": {
+    "fd_lifecycle_ws2": {
+      "results": {
+        "x86": {
+          "rc": 0,
+          "stdout": "SHARED=CD,4 CLX=1,0,0,1,1 DUP=12,13,-22,1 SURV=EF PREAD=AB STAY=6 FTR=0 RO=-9,-9,-22,-13 MM=I ACC=0,-2,-2,0",
+          "stderr": "",
+          "sentinel_sha_before": "2347a74c02b832fd2026da873efe0059ca029deb924c8daf4b1c4840aa723a5c",
+          "sentinel_sha_after": "2347a74c02b832fd2026da873efe0059ca029deb924c8daf4b1c4840aa723a5c",
+          "sentinel_unchanged": true,
+          "data_txt": "XYCDEF"
+        },
+        "arm64": {
+          "rc": 0,
+          "stdout": "SHARED=CD,4 CLX=1,0,0,1,1 DUP=12,13,-22,1 SURV=EF PREAD=AB STAY=6 FTR=0 RO=-9,-9,-9,-13 MM=I ACC=0,-2,-13,-13",
+          "stderr": "",
+          "sentinel_sha_before": "2347a74c02b832fd2026da873efe0059ca029deb924c8daf4b1c4840aa723a5c",
+          "sentinel_sha_after": "2347a74c02b832fd2026da873efe0059ca029deb924c8daf4b1c4840aa723a5c",
+          "sentinel_unchanged": true,
+          "data_txt": "XYCDEF"
+        },
+        "rv64": {
+          "rc": 0,
+          "stdout": "SHARED=CD,4 CLX=1,0,0,1,1 DUP=12,13,-22,1 SURV=EF PREAD=AB STAY=6 FTR=0 RO=-9,-9,-9,-13 MM=I ACC=0,-2,-13,-13",
+          "stderr": "",
+          "sentinel_sha_before": "2347a74c02b832fd2026da873efe0059ca029deb924c8daf4b1c4840aa723a5c",
+          "sentinel_sha_after": "2347a74c02b832fd2026da873efe0059ca029deb924c8daf4b1c4840aa723a5c",
+          "sentinel_unchanged": true,
+          "data_txt": "XYCDEF"
+        }
+      },
+      "ro_default_neg": {
+        "rc": 0,
+        "stdout": "SHARED=,-9 CLX=-9,-9,-9,-9,-9 DUP=-9,-9,-22,0 SURV= PREAD= STAY=-9 FTR=-9 RO=-9,-9,-9,-9 MM=? ACC=-13,-13,-13,-13",
+        "data_created": false,
+        "sentinel_unchanged": true
+      },
+      "arm64_vs_rv64_exact": true,
+      "data_txt_3way_exact": true
+    },
+    "fd_lifecycle_matrix_O2": {
+      "matrix": [
+        {
+          "mode": "streaming_default_256",
+          "arch": "arm64",
+          "rw_rc": 0,
+          "data_txt": "XYCDEF",
+          "ro_rejected": true,
+          "pass": true
+        },
+        {
+          "mode": "streaming_default_256",
+          "arch": "rv64",
+          "rw_rc": 0,
+          "data_txt": "XYCDEF",
+          "ro_rejected": true,
+          "pass": true
+        },
+        {
+          "mode": "streaming_small_32",
+          "arch": "arm64",
+          "rw_rc": 0,
+          "data_txt": "XYCDEF",
+          "ro_rejected": true,
+          "pass": true
+        },
+        {
+          "mode": "streaming_small_32",
+          "arch": "rv64",
+          "rw_rc": 0,
+          "data_txt": "XYCDEF",
+          "ro_rejected": true,
+          "pass": true
+        },
+        {
+          "mode": "monolithic",
+          "arch": "arm64",
+          "rw_rc": 0,
+          "data_txt": "XYCDEF",
+          "ro_rejected": true,
+          "pass": true
+        },
+        {
+          "mode": "monolithic",
+          "arch": "rv64",
+          "rw_rc": 0,
+          "data_txt": "XYCDEF",
+          "ro_rejected": true,
+          "pass": true
+        }
+      ],
+      "host_sentinel_unchanged": true,
+      "host_sentinel_sha256": "d4d4aa6fbb1a483d5f4ba4ede67a8779a2fc09345f6644a738ca119c77f92574",
+      "pass": true
+    },
+    "two_contexts_sharing_pc": {
+      "native_exit": 104,
+      "runs": [
+        {
+          "mode": "streaming_budget_2",
+          "arch": "arm64",
+          "regions": 2,
+          "blocks": 6,
+          "exit_code": 104,
+          "pass": true
+        },
+        {
+          "mode": "streaming_budget_2",
+          "arch": "rv64",
+          "regions": 2,
+          "blocks": 6,
+          "exit_code": 104,
+          "pass": true
+        },
+        {
+          "mode": "monolithic_budget_2",
+          "arch": "arm64",
+          "regions": 2,
+          "blocks": 6,
+          "exit_code": 104,
+          "pass": true
+        },
+        {
+          "mode": "monolithic_budget_2",
+          "arch": "rv64",
+          "regions": 2,
+          "blocks": 6,
+          "exit_code": 104,
+          "pass": true
+        }
+      ],
+      "pass": true
+    },
+    "untouched_gnu_sed": {
+      "cases": {
+        "basic_sub": {
+          "pass": false,
+          "outputs": {
+            "x86": {
+              "rc": 0,
+              "stdout": "FOO bar FOO\nbaz FOO\n",
+              "stderr": ""
+            },
+            "arm64": {
+              "rc": 125,
+              "stdout": "",
+              "stderr": "CHIMERA: guest fault (125) at 0x403760\n"
+            },
+            "rv64": {
+              "rc": 125,
+              "stdout": "",
+              "stderr": "CHIMERA: guest fault (125) at 0x403760\n"
+            }
+          }
+        },
+        "ere_regex": {
+          "pass": false,
+          "outputs": {
+            "x86": {
+              "rc": 0,
+              "stdout": "123:alpha beta\n456:foo\n",
+              "stderr": ""
+            },
+            "arm64": {
+              "rc": 125,
+              "stdout": "",
+              "stderr": "CHIMERA: guest fault (125) at 0x403760\n"
+            },
+            "rv64": {
+              "rc": 125,
+              "stdout": "",
+              "stderr": "CHIMERA: guest fault (125) at 0x403760\n"
+            }
+          }
+        },
+        "multiline_N": {
+          "pass": false,
+          "outputs": {
+            "x86": {
+              "rc": 0,
+              "stdout": "line1 | line2\nline3 | line4\n",
+              "stderr": ""
+            },
+            "arm64": {
+              "rc": 125,
+              "stdout": "",
+              "stderr": "CHIMERA: guest fault (125) at 0x403760\n"
+            },
+            "rv64": {
+              "rc": 125,
+              "stdout": "",
+              "stderr": "CHIMERA: guest fault (125) at 0x403760\n"
+            }
+          }
+        },
+        "addr_delete": {
+          "pass": false,
+          "outputs": {
+            "x86": {
+              "rc": 0,
+              "stdout": "L1\nL4\n",
+              "stderr": ""
+            },
+            "arm64": {
+              "rc": 125,
+              "stdout": "",
+              "stderr": "CHIMERA: guest fault (125) at 0x403760\n"
+            },
+            "rv64": {
+              "rc": 125,
+              "stdout": "",
+              "stderr": "CHIMERA: guest fault (125) at 0x403760\n"
+            }
+          }
+        },
+        "file_input": {
+          "pass": false,
+          "outputs": {
+            "x86": {
+              "rc": 0,
+              "stdout": "foo bar baz\nfoo 456 foo\n",
+              "stderr": ""
+            },
+            "arm64": {
+              "rc": 125,
+              "stdout": "",
+              "stderr": "CHIMERA: guest fault (125) at 0x403760\n"
+            },
+            "rv64": {
+              "rc": 125,
+              "stdout": "",
+              "stderr": "CHIMERA: guest fault (125) at 0x403760\n"
+            }
+          }
+        }
+      },
+      "passed": 0,
+      "total": 5
+    },
+    "deferred_to_m9": "Full GNU regex/sed execution (first unbridged symbol strcoll@plt among 51 unbridged glibc/regex/ACL/SELinux symbols) and Vulkan/DXVK GPU execution deferred honestly to M9 without fake stubs."
+  },
+  "ws3_velocity_crypto_cache": {
+    "security_and_invalidation": {
+      "permissions": {
+        "cache_dir_octal": "0o700",
+        "exe_dir_octal": "0o700",
+        "exe_file_octal": "0o600",
+        "pass": true
+      },
+      "corrupt_exe_1bit": {
+        "flipped_offset": 544648,
+        "exe_corrupt_recovered": true,
+        "exe_cache_hit": false,
+        "pass": true
+      },
+      "corrupt_region_obj_1bit": {
+        "target_obj": "vreg_00000_0d41468beec7c60a28138e21bf780689.o",
+        "flipped_offset": 2956,
+        "corrupt_cache_recoveries": 1,
+        "region_cache_misses": 1,
+        "pass": true
+      },
+      "concurrent_writers": {
+        "writer1_rc": 0,
+        "writer2_rc": 0,
+        "followup_exe_hit": true,
+        "outputs_match_behavior": true,
+        "pass": true
+      },
+      "one_region_mutation": {
+        "region_cache_hits": 5,
+        "region_cache_misses": 1,
+        "exe_cache_hit": false,
+        "output": "RES=244",
+        "pass": true
+      },
+      "invalidation_matrix": {
+        "cflag_miss": true,
+        "runtime_c_change_miss": true,
+        "linker_wrapper_miss": true,
+        "pass": true
+      },
+      "instrumentation_isolation": {
+        "ckpt_build_region_hits": 0,
+        "ckpt_build_exe_hit": false,
+        "ckpt_lines_emitted": 15,
+        "normal_rebuild_exe_hit": true,
+        "normal_emits_no_ckpt": true,
+        "pass": true
+      }
+    },
+    "benchmarks": [
+      {
+        "binary": "/usr/bin/sha256sum",
+        "sha256": "6cd7c6bfc81d645ba13b927e31651a1466092a28ed0bd2632e82f8b27882b25e",
+        "arch": "arm64",
+        "blocks": 1615,
+        "regions": 9,
+        "cold": {
+          "wall_ms": 2740.94,
+          "rss_kib": 92536,
+          "discover_ms": 11,
+          "partition_ms": 0,
+          "compile_ms": 508,
+          "link_ms": 2207
+        },
+        "warm_runs": [
+          {
+            "wall_ms": 65.96,
+            "rss_kib": 15660,
+            "exe_cache_hit": true,
+            "discover_ms": 11,
+            "partition_ms": 0,
+            "compile_ms": 25,
+            "link_ms": 20
+          },
+          {
+            "wall_ms": 66.68,
+            "rss_kib": 15696,
+            "exe_cache_hit": true,
+            "discover_ms": 10,
+            "partition_ms": 0,
+            "compile_ms": 25,
+            "link_ms": 20
+          },
+          {
+            "wall_ms": 68.86,
+            "rss_kib": 15528,
+            "exe_cache_hit": true,
+            "discover_ms": 11,
+            "partition_ms": 0,
+            "compile_ms": 27,
+            "link_ms": 20
+          }
+        ],
+        "warm_median": {
+          "wall_ms": 66.68,
+          "rss_kib": 15660,
+          "discover_ms": 11,
+          "partition_ms": 0,
+          "compile_ms": 25,
+          "link_ms": 20
+        },
+        "smoke_ok": true
+      },
+      {
+        "binary": "/usr/bin/busybox",
+        "sha256": "3d9f2889d6782537624a4e1a10e68a2ddd53e0ee8bac02676f27308f42ec6bf6",
+        "arch": "arm64",
+        "blocks": 108284,
+        "regions": 570,
+        "cold": {
+          "wall_ms": 22405.85,
+          "rss_kib": 396396,
+          "discover_ms": 282,
+          "partition_ms": 118,
+          "compile_ms": 17171,
+          "link_ms": 4661
+        },
+        "warm_runs": [
+          {
+            "wall_ms": 2189.97,
+            "rss_kib": 135768,
+            "exe_cache_hit": true,
+            "discover_ms": 289,
+            "partition_ms": 146,
+            "compile_ms": 1179,
+            "link_ms": 389
+          },
+          {
+            "wall_ms": 2546.62,
+            "rss_kib": 136064,
+            "exe_cache_hit": true,
+            "discover_ms": 297,
+            "partition_ms": 162,
+            "compile_ms": 1160,
+            "link_ms": 744
+          },
+          {
+            "wall_ms": 2184.26,
+            "rss_kib": 135820,
+            "exe_cache_hit": true,
+            "discover_ms": 287,
+            "partition_ms": 137,
+            "compile_ms": 1188,
+            "link_ms": 395
+          }
+        ],
+        "warm_median": {
+          "wall_ms": 2189.97,
+          "rss_kib": 135820,
+          "discover_ms": 289,
+          "partition_ms": 146,
+          "compile_ms": 1179,
+          "link_ms": 395
+        },
+        "smoke_ok": true
+      },
+      {
+        "binary": "/usr/bin/sha256sum",
+        "sha256": "6cd7c6bfc81d645ba13b927e31651a1466092a28ed0bd2632e82f8b27882b25e",
+        "arch": "rv64",
+        "blocks": 1615,
+        "regions": 9,
+        "cold": {
+          "wall_ms": 2660.35,
+          "rss_kib": 97012,
+          "discover_ms": 14,
+          "partition_ms": 1,
+          "compile_ms": 587,
+          "link_ms": 2046
+        },
+        "warm_runs": [
+          {
+            "wall_ms": 62.44,
+            "rss_kib": 15792,
+            "exe_cache_hit": true,
+            "discover_ms": 11,
+            "partition_ms": 0,
+            "compile_ms": 27,
+            "link_ms": 16
+          },
+          {
+            "wall_ms": 66.7,
+            "rss_kib": 16052,
+            "exe_cache_hit": true,
+            "discover_ms": 9,
+            "partition_ms": 0,
+            "compile_ms": 26,
+            "link_ms": 22
+          },
+          {
+            "wall_ms": 77.82,
+            "rss_kib": 15836,
+            "exe_cache_hit": true,
+            "discover_ms": 14,
+            "partition_ms": 0,
+            "compile_ms": 35,
+            "link_ms": 18
+          }
+        ],
+        "warm_median": {
+          "wall_ms": 66.7,
+          "rss_kib": 15836,
+          "discover_ms": 11,
+          "partition_ms": 0,
+          "compile_ms": 27,
+          "link_ms": 18
+        },
+        "smoke_ok": true
+      },
+      {
+        "binary": "/usr/bin/busybox",
+        "sha256": "3d9f2889d6782537624a4e1a10e68a2ddd53e0ee8bac02676f27308f42ec6bf6",
+        "arch": "rv64",
+        "blocks": 108284,
+        "regions": 570,
+        "cold": {
+          "wall_ms": 26007.81,
+          "rss_kib": 399352,
+          "discover_ms": 277,
+          "partition_ms": 124,
+          "compile_ms": 20980,
+          "link_ms": 4444
+        },
+        "warm_runs": [
+          {
+            "wall_ms": 2252.08,
+            "rss_kib": 151376,
+            "exe_cache_hit": true,
+            "discover_ms": 282,
+            "partition_ms": 141,
+            "compile_ms": 1181,
+            "link_ms": 475
+          },
+          {
+            "wall_ms": 2616.82,
+            "rss_kib": 151328,
+            "exe_cache_hit": true,
+            "discover_ms": 285,
+            "partition_ms": 133,
+            "compile_ms": 1548,
+            "link_ms": 473
+          },
+          {
+            "wall_ms": 2258.07,
+            "rss_kib": 151328,
+            "exe_cache_hit": true,
+            "discover_ms": 286,
+            "partition_ms": 132,
+            "compile_ms": 1181,
+            "link_ms": 484
+          }
+        ],
+        "warm_median": {
+          "wall_ms": 2258.07,
+          "rss_kib": 151328,
+          "discover_ms": 285,
+          "partition_ms": 133,
+          "compile_ms": 1181,
+          "link_ms": 475
+        },
+        "smoke_ok": true
+      }
+    ]
+  },
+  "regressions_m2_to_m7": {
+    "busybox_20": {
+      "passed": 20,
+      "total": 20,
+      "details": {
+        "echo": "PASS",
+        "seq": "PASS",
+        "tr": "PASS",
+        "wc": "PASS",
+        "head": "PASS",
+        "tail": "PASS",
+        "cut": "PASS",
+        "awk": "PASS",
+        "sha256sum": "PASS",
+        "sort_dup": "PASS",
+        "sort_num": "PASS",
+        "sort_rev": "PASS",
+        "grep": "PASS",
+        "sed": "PASS",
+        "printf": "PASS",
+        "expr": "PASS",
+        "basename": "PASS",
+        "dirname": "PASS",
+        "find": "PASS",
+        "tar_c_t_x": "PASS"
+      }
+    },
+    "sse42_14539": {
+      "x86_arm64_rv64_exact": true,
+      "summary_tail": "SSE42_ESTRI64_CASES=75 HASH=0x25ca2692f6e6c912"
+    },
+    "m2_m7": {
+      "m2_aegis_pthread": {
+        "rc": 0,
+        "pass": true
+      },
+      "m2_prometheus_x87": {
+        "rc": 0,
+        "pass": true
+      },
+      "m3_typed_ffi": {
+        "rc": 0,
+        "pass": true
+      },
+      "m4_cpp_cross_dso": {
+        "rc": 0,
+        "pass": true
+      },
+      "m5_i386_suite": {
+        "pass": true
+      },
+      "m6_i386_mt_aegis": {
+        "pass": true
+      },
+      "m7_rtld_local_global": {
+        "rc": 10,
+        "pass": true
+      },
+      "stock_sha256sum": {
+        "stdout": "08133535607e4d2e9bfcc83d02a181928a8c762cfddd8af763caa2867dbf6c83  -",
+        "pass": true
+      }
+    }
+  }
+}

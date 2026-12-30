@@ -1030,6 +1030,15 @@ pub fn compile_native_object(
                         }
                         region_blocks.push(ir_blk);
                     }
+                    for ir_blk in &region_blocks {
+                        if !ir_blk.key.context.is_empty() {
+                            if let Some(&clb) = local_block_map.get(&ir_blk.key) {
+                                local_pc_list.push((ir_blk.key.pc, clb));
+                            }
+                        }
+                    }
+                    // Stable sort preserves empty-context entries before context-cloned fallbacks,
+                    // so dedup_by_key always prefers the context.is_empty() block when present.
                     local_pc_list.sort_by_key(|(pc, _)| *pc);
                     local_pc_list.dedup_by_key(|(pc, _)| *pc);
 
@@ -1111,6 +1120,15 @@ pub fn compile_native_object(
                         }
                         region_blocks.push(ir_blk);
                     }
+                    for ir_blk in &region_blocks {
+                        if !ir_blk.key.context.is_empty() {
+                            if let Some(&clb) = local_block_map.get(&ir_blk.key) {
+                                local_pc_list.push((ir_blk.key.pc, clb));
+                            }
+                        }
+                    }
+                    // Stable sort preserves empty-context entries before context-cloned fallbacks,
+                    // so dedup_by_key always prefers the context.is_empty() block when present.
                     local_pc_list.sort_by_key(|(pc, _)| *pc);
                     local_pc_list.dedup_by_key(|(pc, _)| *pc);
 
@@ -1568,6 +1586,13 @@ where
                     local_pc_list.push((ir_blk.key.pc, clb));
                 }
                 region_refs.push(ir_blk);
+            }
+            for ir_blk in &region_refs {
+                if !ir_blk.key.context.is_empty() {
+                    if let Some(&clb) = local_block_map.get(&ir_blk.key) {
+                        local_pc_list.push((ir_blk.key.pc, clb));
+                    }
+                }
             }
             local_pc_list.sort_by_key(|(pc, _)| *pc);
             local_pc_list.dedup_by_key(|(pc, _)| *pc);

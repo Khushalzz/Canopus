@@ -58,6 +58,8 @@ fn run() -> Result<(), String> {
     let mut emit_ir: Option<PathBuf> = None;
     let mut emit_obj: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;
+    let mut proof_reuse_cache: Option<PathBuf> = None;
+    let mut proof_reuse_timeout_ms: u64 = 2000;
     let mut cache_hit = false;
     let mut emit_asm: Option<PathBuf> = None;
     let mut allow_traps = false;
@@ -191,6 +193,19 @@ fn run() -> Result<(), String> {
                 cache_dir = Some(PathBuf::from(
                     args.next().ok_or("missing --cache-dir value")?,
                 ));
+            }
+            "--proof-reuse-cache" => {
+                proof_reuse_cache = Some(PathBuf::from(
+                    args.next().ok_or("missing --proof-reuse-cache value")?,
+                ));
+            }
+            "--proof-reuse-timeout-ms" => {
+                let raw = args
+                    .next()
+                    .ok_or("missing --proof-reuse-timeout-ms value")?;
+                proof_reuse_timeout_ms = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --proof-reuse-timeout-ms value: {raw}"))?;
             }
             "--emit-obj" => {
                 emit_obj = Some(PathBuf::from(
@@ -638,6 +653,28 @@ fn run() -> Result<(), String> {
         shell.initial_fs_base = initial_fs_base;
         shell.plugin_modules = plugin_modules.clone();
 
+        let proof_reuse_verifier = if proof_reuse_cache.is_some() {
+            if let Ok(p) = env::var("CHIMERA_Z3_LEAF_VERIFIER") {
+                Some(PathBuf::from(p))
+            } else {
+                let mut found = None;
+                let cwd_cand = PathBuf::from("tools/z3_leaf_equiv.py");
+                if cwd_cand.exists() {
+                    found = Some(cwd_cand);
+                } else if let Ok(exe) = env::current_exe() {
+                    for anc in exe.ancestors() {
+                        let c = anc.join("tools/z3_leaf_equiv.py");
+                        if c.exists() {
+                            found = Some(c);
+                            break;
+                        }
+                    }
+                }
+                found
+            }
+        } else {
+            None
+        };
         let cl_cfg = CraneliftConfig {
             android,
             target: native_target,
@@ -646,6 +683,9 @@ fn run() -> Result<(), String> {
             cache_dir: cache_dir.clone(),
             guest_isa: guest_isa_profile.clone(),
             jobs,
+            proof_reuse_cache: proof_reuse_cache.clone(),
+            proof_reuse_timeout_ms,
+            proof_reuse_verifier,
         };
         let artifact =
             compile_streaming_native_object(&shell, &plan, &all_keys, &cl_cfg, |region| {
@@ -783,6 +823,19 @@ fn run() -> Result<(), String> {
                         "spilled_object_bytes": v.spilled_object_bytes,
                         "peak_rss_kib": chimera_codegen::read_peak_rss_kib(),
                         "cgroup_memory_bytes": chimera_codegen::read_cgroup_memory_bytes(),
+                        "proof_reuse": {
+                            "enabled": proof_reuse_cache.is_some(),
+                            "total_regions": artifact.region_count,
+                            "eligible_regions": v.proof_eligible_regions,
+                            "exact_byte_hits": v.proof_exact_byte_hits,
+                            "semantic_proof_hits": v.proof_semantic_hits,
+                            "sat_fallbacks": v.proof_sat_fallbacks,
+                            "unknown_or_timeout_fallbacks": v.proof_unknown_or_timeout_fallbacks,
+                            "ineligible_fallbacks": v.proof_ineligible_fallbacks,
+                            "proof_overhead_ms": v.proof_overhead_ms,
+                            "reused_obj_bytes": v.proof_reused_obj_bytes,
+                            "codegen_avoided_regions": v.proof_codegen_avoided_regions,
+                        },
                     },
                     "dispatch_entries": all_keys.len(),
                     "recovered_seeds": recovered_seed_count,
@@ -856,6 +909,7 @@ fn run() -> Result<(), String> {
                 cache_dir: cache_dir.clone(),
                 guest_isa: guest_isa_profile.clone(),
                 jobs,
+                ..Default::default()
             };
             let lift_mode_str = match lift_mode {
                 LiftMode::Recursive => "recursive",

@@ -149,6 +149,24 @@ pub struct VelocityTelemetry {
     pub corrupt_cache_recoveries: usize,
     /// Effective parallel worker count (`--jobs`, default 1).
     pub jobs: usize,
+    /// Proof-gated reuse: total pure relocation-free leaf regions eligible for SMT checking.
+    pub proof_eligible_regions: usize,
+    /// Proof-gated reuse: exact canonical-IR/byte hits (no Z3 needed).
+    pub proof_exact_byte_hits: usize,
+    /// Proof-gated reuse: non-identical regions proven UNSAT by Z3 whose target `.o` was reused.
+    pub proof_semantic_hits: usize,
+    /// Proof-gated reuse: candidates rejected by Z3 SAT.
+    pub proof_sat_fallbacks: usize,
+    /// Proof-gated reuse: candidates rejected by Z3 unknown/timeout/error.
+    pub proof_unknown_or_timeout_fallbacks: usize,
+    /// Proof-gated reuse: ineligible regions (mem/call/syscall/multi-block/stack/PC).
+    pub proof_ineligible_fallbacks: usize,
+    /// Proof-gated reuse: cumulative Z3 proof verification wall time (ms).
+    pub proof_overhead_ms: u64,
+    /// Proof-gated reuse: total target `.o` bytes reused via exact or semantic hits.
+    pub proof_reused_obj_bytes: u64,
+    /// Proof-gated reuse: regions where Cranelift codegen was avoided via reuse.
+    pub proof_codegen_avoided_regions: usize,
 }
 
 /// Read process peak RSS (`VmHWM` in KiB) from `/proc/self/status`.
@@ -533,6 +551,12 @@ pub struct CraneliftConfig {
     pub guest_isa: crate::region::IsaProfile,
     /// Bounded parallel region compilation workers (`--jobs N`, default `1`, clamped to `1..=16`).
     pub jobs: usize,
+    /// Optional directory for opt-in Z3 proof-gated cross-ELF pure-leaf `.o` reuse (`--proof-reuse-cache`).
+    pub proof_reuse_cache: Option<PathBuf>,
+    /// Z3 per-pair equivalence proof timeout in ms (`--proof-reuse-timeout-ms`, default 2000).
+    pub proof_reuse_timeout_ms: u64,
+    /// Path to standalone Z3 verifier script (`tools/z3_leaf_equiv.py`).
+    pub proof_reuse_verifier: Option<PathBuf>,
 }
 
 impl Default for CraneliftConfig {
@@ -545,6 +569,9 @@ impl Default for CraneliftConfig {
             cache_dir: None,
             guest_isa: crate::region::IsaProfile::default(),
             jobs: 1,
+            proof_reuse_cache: None,
+            proof_reuse_timeout_ms: 2000,
+            proof_reuse_verifier: None,
         }
     }
 }
@@ -1522,6 +1549,7 @@ pub fn compile_native_object(
         cgroup_memory_bytes: read_cgroup_memory_bytes(),
         corrupt_cache_recoveries: 0,
         jobs: 1,
+        ..Default::default()
     };
 
     let runtime_c = emit_runtime_c(program, &reg_map);
@@ -1633,27 +1661,15 @@ where
     region_sig.params.push(AbiParam::new(types::I64));
     region_sig.returns.push(AbiParam::new(types::I64));
 
-    let mut pc_to_region_fn: Vec<(u64, FuncId)> = Vec::with_capacity(all_keys.len());
-    for region in &plan.regions {
-        let sym = format!("chimera_region_{}", region.id);
-        let fid = module
-            .declare_function(&sym, Linkage::Import, &region_sig)
-            .map_err(|e| format!("declare {sym}: {e}"))?;
-        for &bidx in &region.block_indices {
-            if let Some(k) = all_keys.get(bidx) {
-                if let Some(&did) = key_dispatch_ids.get(k) {
-                    pc_to_region_fn.push((did, fid));
-                }
-            }
-        }
-    }
-    pc_to_region_fn.sort_by_key(|(pc, _)| *pc);
-    pc_to_region_fn.dedup_by_key(|(pc, _)| *pc);
-
     let semantic_abi_hash = velocity_semantic_abi_hash(shell);
     let effective_jobs = cfg.jobs.clamp(1, 16);
+    let proof_cache_root = cfg.proof_reuse_cache.clone();
+    let proof_timeout_ms = cfg.proof_reuse_timeout_ms;
+    let proof_verifier = cfg.proof_reuse_verifier.clone();
+
     struct RegionOutcome {
         idx: usize,
+        symbol_name: String,
         content_hash: u64,
         region_key: String,
         obj_sha256: String,
@@ -1661,6 +1677,14 @@ where
         obj_bytes: u64,
         cache_hit: bool,
         corrupt_recovered: bool,
+        proof_eligible: bool,
+        proof_exact_hit: bool,
+        proof_semantic_hit: bool,
+        proof_sat_fallbacks: usize,
+        proof_unknown_fallbacks: usize,
+        proof_ineligible: bool,
+        proof_overhead_ms: u64,
+        proof_reused_bytes: u64,
     }
 
     let process_one_region = |idx: usize,
@@ -1687,6 +1711,7 @@ where
             {
                 return Ok(RegionOutcome {
                     idx,
+                    symbol_name: format!("chimera_region_{}", region.id),
                     content_hash,
                     region_key: key,
                     obj_sha256: digest,
@@ -1694,11 +1719,170 @@ where
                     obj_bytes: valid_len,
                     cache_hit: true,
                     corrupt_recovered: false,
+                    proof_eligible: false,
+                    proof_exact_hit: false,
+                    proof_semantic_hit: false,
+                    proof_sat_fallbacks: 0,
+                    proof_unknown_fallbacks: 0,
+                    proof_ineligible: false,
+                    proof_overhead_ms: 0,
+                    proof_reused_bytes: 0,
                 });
             }
             corrupt_recovered = true;
         }
-        let sym = format!("chimera_region_{}", region.id);
+
+        // Opt-in proof-gated cross-ELF semantic reuse for pure relocation-free leaf regions.
+        let mut proof_eligible = false;
+        let mut proof_ineligible = false;
+        let mut proof_sat_fallbacks = 0usize;
+        let mut proof_unknown_fallbacks = 0usize;
+        let mut proof_overhead_ms = 0u64;
+        let mut proof_publish_info: Option<(PathBuf, String, String)> = None;
+        let mut sym = format!("chimera_region_{}", region.id);
+        let mut is_pure_leaf_direct = false;
+
+        if let Some(ref pdir) = proof_cache_root {
+            if lifted_blocks.len() == 1 {
+                if let Some((abi, canon_json)) = lifted_blocks[0].pure_leaf_canonical_json() {
+                    proof_eligible = true;
+                    let bucket_desc = format!(
+                        "{}|{}|{}|{}|{}|in:{:?}|out:{:?}|fout:{:?}",
+                        cfg.guest_isa.cache_tag(),
+                        triple_str,
+                        cfg.opt_level,
+                        VELOCITY_IR_SCHEMA_VERSION,
+                        VELOCITY_RUNTIME_ABI_VERSION,
+                        abi.live_in_regs,
+                        abi.live_out_regs,
+                        abi.defined_out_flags
+                    );
+                    let bucket_hash = crate::sha256::sha256_hex(bucket_desc.as_bytes());
+                    let entry_desc = format!("{}|{}", bucket_hash, canon_json);
+                    let entry_hash = crate::sha256::sha256_hex(entry_desc.as_bytes());
+                    let bucket_dir = pdir.join(&bucket_hash[..24]);
+                    let _ = fs::create_dir_all(&bucket_dir);
+
+                    // 1. Exact canonical-IR hit (separated from non-identical semantic hits)
+                    if let Some((staged, valid_len, digest)) = read_verified_cached_elf_obj(
+                        &bucket_dir,
+                        &entry_hash,
+                        expected_em,
+                        &staging_dir,
+                    ) {
+                        return Ok(RegionOutcome {
+                            idx,
+                            symbol_name: format!("chimera_proof_leaf_{}", &entry_hash[..16]),
+                            content_hash,
+                            region_key: key,
+                            obj_sha256: digest,
+                            obj_path: staged,
+                            obj_bytes: valid_len,
+                            cache_hit: true,
+                            corrupt_recovered: false,
+                            proof_eligible: true,
+                            proof_exact_hit: true,
+                            proof_semantic_hit: false,
+                            proof_sat_fallbacks: 0,
+                            proof_unknown_fallbacks: 0,
+                            proof_ineligible: false,
+                            proof_overhead_ms: 0,
+                            proof_reused_bytes: valid_len,
+                        });
+                    }
+
+                    // 2. Non-identical semantic Z3 equivalence check against bucket candidates
+                    if let Some(ref verifier_path) = proof_verifier {
+                        let cur_ir_tmp = staging_dir
+                            .join(format!("proof_cur_{}_{}_{}.ir.json", std::process::id(), worker_id, idx));
+                        if fs::write(&cur_ir_tmp, canon_json.as_bytes()).is_ok() {
+                            let mut cands: Vec<String> = Vec::new();
+                            if let Ok(rd) = fs::read_dir(&bucket_dir) {
+                                for ent in rd.flatten() {
+                                    let fname = ent.file_name().to_string_lossy().to_string();
+                                    if let Some(stem) = fname.strip_suffix(".ir.json") {
+                                        if stem != entry_hash {
+                                            cands.push(stem.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            cands.sort();
+                            cands.truncate(8);
+                            for cand_hash in cands {
+                                let cand_ir = bucket_dir.join(format!("{cand_hash}.ir.json"));
+                                let t_z3 = std::time::Instant::now();
+                                let out = std::process::Command::new("python3")
+                                    .arg(verifier_path)
+                                    .arg(&cand_ir)
+                                    .arg(&cur_ir_tmp)
+                                    .arg("--timeout-ms")
+                                    .arg(proof_timeout_ms.to_string())
+                                    .output();
+                                proof_overhead_ms += t_z3.elapsed().as_millis() as u64;
+                                match out {
+                                    Ok(o) if o.status.success() => {
+                                        let verdict =
+                                            String::from_utf8_lossy(&o.stdout).trim().to_string();
+                                        if verdict == "unsat" {
+                                            if let Some((staged, valid_len, digest)) =
+                                                read_verified_cached_elf_obj(
+                                                    &bucket_dir,
+                                                    &cand_hash,
+                                                    expected_em,
+                                                    &staging_dir,
+                                                )
+                                            {
+                                                let _ = fs::remove_file(&cur_ir_tmp);
+                                                return Ok(RegionOutcome {
+                                                    idx,
+                                                    symbol_name: format!(
+                                                        "chimera_proof_leaf_{}",
+                                                        &cand_hash[..16]
+                                                    ),
+                                                    content_hash,
+                                                    region_key: key,
+                                                    obj_sha256: digest,
+                                                    obj_path: staged,
+                                                    obj_bytes: valid_len,
+                                                    cache_hit: true,
+                                                    corrupt_recovered: false,
+                                                    proof_eligible: true,
+                                                    proof_exact_hit: false,
+                                                    proof_semantic_hit: true,
+                                                    proof_sat_fallbacks,
+                                                    proof_unknown_fallbacks,
+                                                    proof_ineligible: false,
+                                                    proof_overhead_ms,
+                                                    proof_reused_bytes: valid_len,
+                                                });
+                                            }
+                                        } else if verdict == "sat" {
+                                            proof_sat_fallbacks += 1;
+                                        } else {
+                                            proof_unknown_fallbacks += 1;
+                                        }
+                                    }
+                                    _ => {
+                                        proof_unknown_fallbacks += 1;
+                                    }
+                                }
+                            }
+                            let _ = fs::remove_file(&cur_ir_tmp);
+                        }
+                    }
+
+                    // Miss: compile as PC-independent pure leaf `.o` and publish into proof bucket
+                    sym = format!("chimera_proof_leaf_{}", &entry_hash[..16]);
+                    is_pure_leaf_direct = true;
+                    proof_publish_info = Some((bucket_dir, entry_hash, canon_json));
+                } else {
+                    proof_ineligible = true;
+                }
+            } else {
+                proof_ineligible = true;
+            }
+        }
         let robj_builder = ObjectBuilder::new(
             Arc::clone(&isa),
             sym.clone(),
@@ -1758,14 +1942,19 @@ where
             let entry_pc = b.block_params(entry_cl)[1];
             let out_next_pc_ptr = b.block_params(entry_cl)[2];
 
-            emit_pc_bsearch(
-                &mut b,
-                entry_pc,
-                &local_pc_list,
-                entry_pc,
-                rt_refs.fault,
-                Some(out_next_pc_ptr),
-            );
+            if is_pure_leaf_direct && lifted_blocks.len() == 1 {
+                let target_clb = local_block_map[&lifted_blocks[0].key];
+                b.ins().jump(target_clb, &[]);
+            } else {
+                emit_pc_bsearch(
+                    &mut b,
+                    entry_pc,
+                    &local_pc_list,
+                    entry_pc,
+                    rt_refs.fault,
+                    Some(out_next_pc_ptr),
+                );
+            }
 
             lower_blocks_into_func(
                 &mut b,
@@ -1792,10 +1981,21 @@ where
             .emit()
             .map_err(|e| format!("Cranelift emit region_{}: {e}", region.id))?;
         let obj_bytes = rbytes.len() as u64;
-        let (staged, digest) =
-            publish_cached_elf_obj(&rdir, &key, &rbytes, &staging_dir, worker_id, idx)?;
+        let (staged, digest) = if let Some((bdir, ehash, cjson)) = proof_publish_info {
+            let (st, dig) =
+                publish_cached_elf_obj(&bdir, &ehash, &rbytes, &staging_dir, worker_id, idx)?;
+            let ir_tmp = bdir.join(format!(".tmp_{}_{}_{}.ir.json", std::process::id(), worker_id, idx));
+            let ir_fin = bdir.join(format!("{ehash}.ir.json"));
+            if fs::write(&ir_tmp, cjson.as_bytes()).is_ok() {
+                let _ = fs::rename(&ir_tmp, &ir_fin);
+            }
+            (st, dig)
+        } else {
+            publish_cached_elf_obj(&rdir, &key, &rbytes, &staging_dir, worker_id, idx)?
+        };
         Ok(RegionOutcome {
             idx,
+            symbol_name: sym,
             content_hash,
             region_key: key,
             obj_sha256: digest,
@@ -1803,6 +2003,14 @@ where
             obj_bytes,
             cache_hit: false,
             corrupt_recovered,
+            proof_eligible,
+            proof_exact_hit: false,
+            proof_semantic_hit: false,
+            proof_sat_fallbacks,
+            proof_unknown_fallbacks,
+            proof_ineligible,
+            proof_overhead_ms,
+            proof_reused_bytes: 0,
         })
     };
 
@@ -1861,17 +2069,49 @@ where
         outcomes.sort_by_key(|o| o.idx);
     }
 
+    let mut pc_to_region_fn: Vec<(u64, FuncId)> = Vec::with_capacity(all_keys.len());
+    let mut declared_syms: HashMap<String, FuncId> = HashMap::new();
     let mut region_hashes: Vec<u64> = Vec::with_capacity(outcomes.len());
     let mut validated_region_digests: Vec<(String, String)> = Vec::with_capacity(outcomes.len());
     let mut extra_object_paths: Vec<PathBuf> = Vec::with_capacity(outcomes.len());
+    let mut seen_obj_syms: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut cache_hits = 0usize;
     let mut cache_misses = 0usize;
     let mut corrupt_cache_recoveries = 0usize;
     let mut spilled_object_bytes = 0u64;
+    let mut proof_eligible_regions = 0usize;
+    let mut proof_exact_byte_hits = 0usize;
+    let mut proof_semantic_hits = 0usize;
+    let mut proof_sat_fallbacks = 0usize;
+    let mut proof_unknown_or_timeout_fallbacks = 0usize;
+    let mut proof_ineligible_fallbacks = 0usize;
+    let mut proof_overhead_ms = 0u64;
+    let mut proof_reused_obj_bytes = 0u64;
+    let mut proof_codegen_avoided_regions = 0usize;
+
     for o in outcomes {
+        let fid = if let Some(&existing) = declared_syms.get(&o.symbol_name) {
+            existing
+        } else {
+            let f = module
+                .declare_function(&o.symbol_name, Linkage::Import, &region_sig)
+                .map_err(|e| format!("declare {}: {e}", o.symbol_name))?;
+            declared_syms.insert(o.symbol_name.clone(), f);
+            f
+        };
+        let region = &plan.regions[o.idx];
+        for &bidx in &region.block_indices {
+            if let Some(k) = all_keys.get(bidx) {
+                if let Some(&did) = key_dispatch_ids.get(k) {
+                    pc_to_region_fn.push((did, fid));
+                }
+            }
+        }
         region_hashes.push(o.content_hash);
         validated_region_digests.push((o.region_key, o.obj_sha256));
-        extra_object_paths.push(o.obj_path);
+        if seen_obj_syms.insert(o.symbol_name.clone()) {
+            extra_object_paths.push(o.obj_path);
+        }
         spilled_object_bytes += o.obj_bytes;
         if o.cache_hit {
             cache_hits += 1;
@@ -1881,7 +2121,27 @@ where
         if o.corrupt_recovered {
             corrupt_cache_recoveries += 1;
         }
+        if o.proof_eligible {
+            proof_eligible_regions += 1;
+        }
+        if o.proof_exact_hit {
+            proof_exact_byte_hits += 1;
+            proof_codegen_avoided_regions += 1;
+        }
+        if o.proof_semantic_hit {
+            proof_semantic_hits += 1;
+            proof_codegen_avoided_regions += 1;
+        }
+        proof_sat_fallbacks += o.proof_sat_fallbacks;
+        proof_unknown_or_timeout_fallbacks += o.proof_unknown_fallbacks;
+        if o.proof_ineligible {
+            proof_ineligible_fallbacks += 1;
+        }
+        proof_overhead_ms += o.proof_overhead_ms;
+        proof_reused_obj_bytes += o.proof_reused_bytes;
     }
+    pc_to_region_fn.sort_by_key(|(pc, _)| *pc);
+    pc_to_region_fn.dedup_by_key(|(pc, _)| *pc);
 
     // Emit flat sorted `.data.rel.ro` PC->Region dispatch table.
     let table_len = pc_to_region_fn.len();
@@ -2092,6 +2352,15 @@ where
         cgroup_memory_bytes: read_cgroup_memory_bytes(),
         corrupt_cache_recoveries,
         jobs: effective_jobs,
+        proof_eligible_regions,
+        proof_exact_byte_hits,
+        proof_semantic_hits,
+        proof_sat_fallbacks,
+        proof_unknown_or_timeout_fallbacks,
+        proof_ineligible_fallbacks,
+        proof_overhead_ms,
+        proof_reused_obj_bytes,
+        proof_codegen_avoided_regions,
     };
     let runtime_c = emit_runtime_c(shell, &reg_map);
     Ok(CraneliftArtifact {

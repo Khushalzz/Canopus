@@ -200,6 +200,14 @@ fn run() -> Result<(), String> {
 
     let raw = fs::read(&input).map_err(|e| format!("failed to read {}: {e}", input.display()))?;
     let is_pe = raw.len() >= 2 && raw[0] == b'M' && raw[1] == b'Z';
+    let is_pe32_plus = if raw.len() >= 0x40 && raw[0] == b'M' && raw[1] == b'Z' {
+        let pe_off = u32::from_le_bytes([raw[0x3c], raw[0x3d], raw[0x3e], raw[0x3f]]) as usize;
+        raw.get(pe_off + 24..pe_off + 26)
+            .map(|m| u16::from_le_bytes([m[0], m[1]]) == 0x020b)
+            .unwrap_or(false)
+    } else {
+        false
+    };
 
     let (
         image,
@@ -209,7 +217,7 @@ fn run() -> Result<(), String> {
         initial_fs_base,
         loaded_seeds,
         plugin_modules,
-    ) = if is_pe {
+    ) = if is_pe32_plus {
         let mut pe_opts = PeLoadOptions::default();
         if let Some(parent) = input.parent() {
             pe_opts.dll_search_dirs.push(parent.to_path_buf());
@@ -389,7 +397,7 @@ fn run() -> Result<(), String> {
         max_blocks,
         allow_unimplemented_traps: allow_traps,
         linux_runtime: !is_pe,
-        dynamic_calls: is_pe || dynamic_elf || !extra_seeds.is_empty(),
+        dynamic_calls: is_pe32_plus || dynamic_elf || !extra_seeds.is_empty(),
         extra_seeds: extra_seeds.clone(),
         ..Default::default()
     };

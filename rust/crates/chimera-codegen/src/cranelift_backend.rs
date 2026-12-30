@@ -427,7 +427,7 @@ fn declare_rt_funcs(module: &mut ObjectModule) -> Result<RtFuncs, String> {
         )?,
         vshuffle: decl(
             "chimera_rt_vshuffle",
-            &[i64t, i64t, i64t, i32t, i32t, i32t],
+            &[i64t, i64t, i64t, i64t, i32t, i32t, i32t],
             None,
         )?,
         vf64_cmp: decl("chimera_rt_vf64_cmp", &[i64t, i64t], Some(i64t))?,
@@ -3007,12 +3007,16 @@ where
                         "aeskeygenassist" => 61,
                         "broadcast_8" => 62,
                         "broadcast_16" => 63,
+                        "pcmpistri" => 64,
+                        "pcmpestri32" => 65,
+                        "pcmpestri64" => 66,
                         _ => return Err(format!("unsupported v_shuffle {kind}")),
                     };
                     let k_v = b.ins().iconst(types::I32, kc);
                     let w_c = b.ins().iconst(types::I32, i64::from(*width));
                     let im_c = b.ins().iconst(types::I32, i64::from(*imm8));
-                    b.ins().call(fn_vshuffle, &[dp, lp, rp, k_v, w_c, im_c]);
+                    b.ins()
+                        .call(fn_vshuffle, &[vm_ptr, dp, lp, rp, k_v, w_c, im_c]);
                 }
                 Effect::VF64Cmp {
                     zf,

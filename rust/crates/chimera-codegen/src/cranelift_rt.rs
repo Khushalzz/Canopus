@@ -300,7 +300,7 @@ typedef struct {
         .unwrap();
     }
     c.push_str(
-        "    { NULL, 0ULL, 0ULL, 0ULL, 0ULL, NULL, 0, NULL, 0, NULL, 0, NULL, 0 }
+        "    { 0 }
 };
 ",
     );
@@ -337,7 +337,9 @@ typedef struct {
     writeln!(c, "#define CHIMERA_ENTRY_PC 0x{:016x}ULL", program.entry.pc).unwrap();
     let rax_idx = reg_map.get("rax").copied().unwrap_or(0);
     let rsp_idx = reg_map.get("rsp").copied().unwrap_or(4);
+    let rdx_idx = reg_map.get("rdx").copied().unwrap_or(2);
     writeln!(c, "#define CHIMERA_REG_RAX {rax_idx}").unwrap();
+    writeln!(c, "#define CHIMERA_REG_RDX {rdx_idx}").unwrap();
     writeln!(c, "#define CHIMERA_REG_RSP {rsp_idx}").unwrap();
     c.push_str("int64_t chimera_guest_main(ChimeraVm *vm) { return chimera_guest_enter(vm, CHIMERA_ENTRY_PC); }\n");
 
@@ -1341,8 +1343,135 @@ static inline void chimera_aes_invmixcols(uint8_t st[16]) {
     }
 }
 
-void chimera_rt_vshuffle(uint8_t *dst, const uint8_t *lhs, const uint8_t *rhs, uint32_t kind, uint32_t width, uint32_t imm8) {
+static uint32_t chimera_sse42_pcmpstri_eval(
+    const uint8_t *lhs,
+    const uint8_t *rhs,
+    uint32_t imm8,
+    int is_explicit,
+    int is_64len,
+    uint64_t raw_len1,
+    uint64_t raw_len2
+) {
+    int is_word   = (imm8 & 1U) != 0U;
+    int is_signed = (imm8 & 2U) != 0U;
+    uint32_t agg  = (imm8 >> 2) & 3U;
+    uint32_t pol  = (imm8 >> 4) & 3U;
+    int msb_sel   = (imm8 & 0x40U) != 0U;
+    uint32_t N    = is_word ? 8U : 16U;
+
+    int32_t a[16], b[16];
+    for (uint32_t i = 0; i < N; i++) {
+        if (!is_word) {
+            a[i] = is_signed ? (int32_t)(int8_t)lhs[i] : (int32_t)lhs[i];
+            b[i] = is_signed ? (int32_t)(int8_t)rhs[i] : (int32_t)rhs[i];
+        } else {
+            uint16_t ua = (uint16_t)lhs[2U * i] | ((uint16_t)lhs[2U * i + 1U] << 8);
+            uint16_t ub = (uint16_t)rhs[2U * i] | ((uint16_t)rhs[2U * i + 1U] << 8);
+            a[i] = is_signed ? (int32_t)(int16_t)ua : (int32_t)ua;
+            b[i] = is_signed ? (int32_t)(int16_t)ub : (int32_t)ub;
+        }
+    }
+
+    uint32_t len1 = N, len2 = N;
+    if (!is_explicit) {
+        for (uint32_t i = 0; i < N; i++) {
+            if (a[i] == 0) { len1 = i; break; }
+        }
+        for (uint32_t j = 0; j < N; j++) {
+            if (b[j] == 0) { len2 = j; break; }
+        }
+    } else {
+        uint64_t u1, u2;
+        if (is_64len) {
+            u1 = ((int64_t)raw_len1 < 0) ? (0ULL - raw_len1) : raw_len1;
+            u2 = ((int64_t)raw_len2 < 0) ? (0ULL - raw_len2) : raw_len2;
+        } else {
+            uint32_t r1 = (uint32_t)raw_len1;
+            uint32_t r2 = (uint32_t)raw_len2;
+            u1 = ((int32_t)r1 < 0) ? (uint64_t)(0U - r1) : (uint64_t)r1;
+            u2 = ((int32_t)r2 < 0) ? (uint64_t)(0U - r2) : (uint64_t)r2;
+        }
+        len1 = (u1 > (uint64_t)N) ? N : (uint32_t)u1;
+        len2 = (u2 > (uint64_t)N) ? N : (uint32_t)u2;
+    }
+
+    uint32_t int_res1 = 0U;
+    if (agg == 0U) { /* Equal Any */
+        for (uint32_t j = 0; j < len2; j++) {
+            for (uint32_t i = 0; i < len1; i++) {
+                if (a[i] == b[j]) { int_res1 |= (1U << j); break; }
+            }
+        }
+    } else if (agg == 1U) { /* Ranges */
+        for (uint32_t j = 0; j < len2; j++) {
+            for (uint32_t i = 0; i + 1U < len1; i += 2U) {
+                if (b[j] >= a[i] && b[j] <= a[i + 1U]) {
+                    int_res1 |= (1U << j);
+                    break;
+                }
+            }
+        }
+    } else if (agg == 2U) { /* Equal Each */
+        for (uint32_t j = 0; j < N; j++) {
+            int v1 = (j < len1);
+            int v2 = (j < len2);
+            if ((v1 && v2 && a[j] == b[j]) || (!v1 && !v2)) {
+                int_res1 |= (1U << j);
+            }
+        }
+    } else { /* Equal Ordered (substring) */
+        for (uint32_t j = 0; j < N; j++) {
+            int ok = 1;
+            for (uint32_t k = 0; j + k < N; k++) {
+                int v1 = (k < len1);
+                int v2 = (j + k < len2);
+                if (!v1) {
+                    continue; /* past needle end -> TRUE */
+                } else if (!v2) {
+                    ok = 0; break; /* needle still active, haystack ended -> FALSE */
+                } else if (a[k] != b[j + k]) {
+                    ok = 0; break;
+                }
+            }
+            if (ok) int_res1 |= (1U << j);
+        }
+    }
+
+    uint32_t full_mask = (1U << N) - 1U;
+    uint32_t int_res2 = int_res1 & full_mask;
+    if (pol == 1U) { /* Negative */
+        int_res2 = (~int_res1) & full_mask;
+    } else if (pol == 3U) { /* Masked Negative (invert only valid src2 lanes) */
+        uint32_t valid2_mask = (len2 >= N) ? full_mask : ((1U << len2) - 1U);
+        int_res2 = (int_res1 ^ valid2_mask) & full_mask;
+    }
+
+    uint32_t index = N;
+    if (int_res2 != 0U) {
+        if (!msb_sel) {
+            index = (uint32_t)__builtin_ctz(int_res2);
+        } else {
+            index = 31U - (uint32_t)__builtin_clz(int_res2);
+        }
+    }
+    uint32_t cf = (int_res2 != 0U) ? 1U : 0U;
+    uint32_t zf = (len2 < N) ? 1U : 0U;
+    uint32_t sf = (len1 < N) ? 1U : 0U;
+    uint32_t of = (int_res2 & 1U);
+    return (index & 0xffU) | (cf << 8) | (zf << 9) | (sf << 10) | (of << 11);
+}
+
+void chimera_rt_vshuffle(ChimeraVm *vm, uint8_t *dst, const uint8_t *lhs, const uint8_t *rhs, uint32_t kind, uint32_t width, uint32_t imm8) {
     memset(dst, 0, 32);
+    if (kind == 64U || kind == 65U || kind == 66U) {
+        int is_explicit = (kind != 64U);
+        int is_64len = (kind == 66U);
+        uint64_t l1 = (is_explicit && vm) ? vm->regs[CHIMERA_REG_RAX][0] : 0ULL;
+        uint64_t l2 = (is_explicit && vm) ? vm->regs[CHIMERA_REG_RDX][0] : 0ULL;
+        uint32_t packed = chimera_sse42_pcmpstri_eval(lhs, rhs, imm8, is_explicit, is_64len, l1, l2);
+        memcpy(dst, &packed, 4);
+        return;
+    }
     uint32_t nbytes = (width == 256) ? 32U : 16U;
     if (kind == 0) { /* pshufd */
         for (uint32_t l128 = 0; l128 < nbytes; l128 += 16) {

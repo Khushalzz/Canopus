@@ -10,14 +10,15 @@ Next-generation cross-architecture compiler and runtime
 
 Recompile existing binaries for hardware they were never built for.
 
-[![Version](https://img.shields.io/badge/v2.5.0-experimental-77BDEB?style=flat-square)](docs/releases/v2.5.0.md)
+[![Release](https://img.shields.io/badge/release-v2.5.0-77BDEB?style=flat-square)](docs/releases/v2.5.0.md)
+[![Supernova](https://img.shields.io/badge/development-Supernova%20M9-93C6A5?style=flat-square)](https://github.com/Khushalzz/Canopus/tree/supernova/integration)
 [![Rust](https://img.shields.io/badge/Rust-1.88%2B-F4A261?style=flat-square&logo=rust)](rust/)
 [![Cranelift](https://img.shields.io/badge/Cranelift-AArch64-9DB7DF?style=flat-square)](rust/crates/chimera-codegen/)
 [![Android](https://img.shields.io/badge/Android-ARM64-93C6A5?style=flat-square&logo=android)](docs/v2/V25-RECOVERY.md)
 [![CI](https://github.com/Khushalzz/Canopus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Khushalzz/Canopus/actions/workflows/ci.yml)
 [![Rust CI](https://github.com/Khushalzz/Canopus/actions/workflows/rust.yml/badge.svg?branch=main)](https://github.com/Khushalzz/Canopus/actions/workflows/rust.yml)
 
-[Architecture](#architecture) · [Quick start](#quick-start) · [Verification](#verified-milestones) · [Compatibility](#compatibility) · [Roadmap](#roadmap) · [Releases](https://github.com/Khushalzz/Canopus/releases)
+[Supernova](#operation-supernova) · [Architecture](#architecture) · [Quick start](#quick-start) · [Verification](#verified-milestones) · [Compatibility](#compatibility) · [Roadmap](#roadmap) · [Releases](https://github.com/Khushalzz/Canopus/releases)
 
 </div>
 
@@ -25,7 +26,7 @@ Recompile existing binaries for hardware they were never built for.
 
 ## Beyond Architecture
 
-Canopus (formerly Chimera) is an experimental binary recompilation platform named after the ancient Decree of Canopus and visually inspired by the star Canopus. It lifts existing machine code into a typed intermediate representation, optimizes that representation, and emits native code for another instruction set. Its first major target is **x86-64 Linux applications → ARM64 Linux and Android**, with Windows PE and graphics compatibility under active development.
+Canopus (formerly Chimera) is an experimental binary recompilation platform named after the ancient Decree of Canopus and visually inspired by the star Canopus. It lifts existing machine code into a typed intermediate representation, optimizes that representation, and emits native code for another instruction set. Its first major target is **x86-64 Linux applications → ARM64 Linux and Android**, with experimental Windows PE and graphics compatibility and development support for x86-64, AArch64 and RV64GC translation in all six directed combinations.
 
 **No application source code is required for the demonstrated binary translation path. No external CPU emulator, guest interpreter or runtime JIT is needed to execute the admitted AOT output.** Native compatibility libraries are used where supported.
 
@@ -38,13 +39,30 @@ The v2.5 integration demonstrates an independently sourced, dynamically linked x
 
 These results are recorded at their respective checkpoints. They are not new regression totals for the version bump. See the [release verification status](docs/releases/v2.5.0.md).
 
+## Operation Supernova
+
+**Latest receipt-backed development checkpoint: M9** · [`supernova/integration`](https://github.com/Khushalzz/Canopus/tree/supernova/integration) · [M9 receipt](https://github.com/Khushalzz/Canopus/blob/c4294270fd0bb733240df1278e93d27b75c61ce4/docs/supernova/M9_VERIFICATION_RECEIPT.json)
+
+| Capability | Recorded result |
+|:--|:--|
+| Three CPU architectures | **6/6 cross-ISA directions** for the selected AOT matrix (M2) |
+| Real Linux executables | Stock BusyBox **20/20** workloads (M7–M8); GNU `sed` **8/8** stream cases plus in-place edits and read-only rejection (M9) |
+| Dynamic runtime | Shared-library TLS, C++ cross-DSO exceptions, typed callbacks, guest `dlopen` and i386 threading (M2–M6) |
+| Compilation performance | 350k basic blocks under 468 MiB peak RSS (M3); cached BusyBox **366.4 ms ARM64 / 440.8 ms RV64** (M9, warm only) |
+| Graphics interoperability | AArch64 guest → x86-64 Vulkan 1.1 bridge; **4,096/4,096** bytes matched, 32 API calls (M9, Mesa Lavapipe software Vulkan) |
+| Physical Android (Eclipse) | Original C-Dogs SDL Win64 executable translated into an APK; hardware GLES, initialized audio and menu navigation verified. Active gameplay remains open. [Device receipt](evidence/v2/cdogs-android/android-receipt.json) |
+
+These are scoped, historical verification results, not percentage coverage of arbitrary applications. The M9 compiler is on the development branch; `main` contains the earlier Eclipse checkpoint and this public roadmap. Latest tagged release remains **v2.5.0**. M10 is in progress; no M10 verification receipt has been published here.
+
+[Detailed Supernova milestone tracker](docs/roadmap/SUPERNOVA-STATUS.md) · [Grand Roadmap](#roadmap)
+
 ## Roadmap
 
 ### Canopus — The Grand Roadmap 🌌
 
 From the original execution engine to a universal native binary compiler.
 
-**Current public release: v2.5.0 — Beyond Architecture.** The codenames for earlier releases are retrospective labels. Transcendence and Convergence are development milestones, not published releases; future versions describe engineering objectives, not existing capabilities.
+**Current tagged release: v2.5.0 — Beyond Architecture.** The default branch is the Eclipse development checkpoint; Supernova M9 is the latest receipt-backed development branch. Roadmap versions below name engineering objectives, not additional published releases. “Demonstrated subset” denotes a verified, bounded implementation, not completion of the entire version.
 
 <h3>Generation I — Foundations</h3>
 <table width="100%">
@@ -63,42 +81,42 @@ From the original execution engine to a universal native binary compiler.
 <tr><td width="240" valign="middle"><img src="docs/assets/roadmap/prometheus.svg" width="240" alt="v2.0 — Prometheus"></td><td valign="middle">First native binary recompilation on Android<br><sub>Demonstrated</sub></td></tr>
 <tr><td width="240" valign="middle"><img src="docs/assets/roadmap/ignition.svg" width="240" alt="v2.1 — Ignition"></td><td valign="middle">Lua, floating-point and Linux compatibility<br><sub>Demonstrated subset</sub></td></tr>
 <tr><td width="240" valign="middle"><img src="docs/assets/roadmap/beyond-architecture.svg" width="240" alt="v2.5 — Beyond Architecture"></td><td valign="middle">First native Android game<br><sub>Current experimental release</sub></td></tr>
-<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/transcendence.svg" width="240" alt="v2.6 — Transcendence"></td><td valign="middle">Modular Cranelift AOT and multithreading<br><sub><a href="https://github.com/Khushalzz/Canopus/tree/develop/v3-transcendence">Development branch</a></sub></td></tr>
-<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/convergence.svg" width="240" alt="v2.7 — Convergence"></td><td valign="middle">Dynamic linking, Windows CRT, graphics and audio<br><sub><a href="https://github.com/Khushalzz/Canopus/tree/develop/v4-convergence">Development branch</a></sub></td></tr>
-<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/catalyst.svg" width="240" alt="v2.7.1 — Catalyst"></td><td valign="middle">Remaining runtime and compatibility fixes<br><sub>In development</sub></td></tr>
-<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/eclipse.svg" width="240" alt="v2.8 — Eclipse"></td><td valign="middle">Windows gaming and hardware graphics<br><sub>Planned</sub></td></tr>
-<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/ascension.svg" width="240" alt="v2.9 — Ascension"></td><td valign="middle">x86-32 support, optimization and stability<br><sub>Planned</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/transcendence.svg" width="240" alt="v2.6 — Transcendence"></td><td valign="middle">Modular Cranelift AOT and multithreading<br><sub>Demonstrated subset — modular AOT, thread runtime and bounded parallel compilation</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/convergence.svg" width="240" alt="v2.7 — Convergence"></td><td valign="middle">Dynamic linking, Windows CRT, graphics and audio<br><sub>Demonstrated subset — dynamic ELF, C++ DSOs and typed FFI</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/catalyst.svg" width="240" alt="v2.7.1 — Catalyst"></td><td valign="middle">Remaining runtime and compatibility fixes<br><sub>In progress — memory, TLS, FD/VFS and cache fixes verified; broader coverage remains open</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/eclipse.svg" width="240" alt="v2.8 — Eclipse"></td><td valign="middle">Windows gaming and hardware graphics<br><sub>Partial hardware verification — C-Dogs menu/input, GLES and audio initialization; active gameplay and physical DXVK open</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/ascension.svg" width="240" alt="v2.9 — Ascension"></td><td valign="middle">x86-32 support, optimization and stability<br><sub>Demonstrated subset — i386 ELF32/PE32, threading and warm-cache improvements (M5–M9); broad parity open</sub></td></tr>
 </tbody>
 </table>
 <h3>Generation III — Architectural Mastery</h3>
 <table width="100%">
 <thead><tr><th align="left">Release</th><th align="left">Engineering milestone<br><img src="docs/assets/roadmap/milestone-width.svg" width="548" height="1" alt=""></th></tr></thead>
 <tbody>
-<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/singularity.svg" width="240" alt="v3.0 — Singularity"></td><td valign="middle">Mature x86-32/64 → ARM64<br><sub>Planned</sub></td></tr>
-<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/parallax.svg" width="240" alt="v3.1 — Parallax"></td><td valign="middle">ARM64 lifting infrastructure<br><sub>Planned</sub></td></tr>
-<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/inversion.svg" width="240" alt="v3.2 — Inversion"></td><td valign="middle">Initial ARM64 → x86-64 compilation<br><sub>Planned</sub></td></tr>
-<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/reflection.svg" width="240" alt="v3.3 — Reflection"></td><td valign="middle">Reverse-direction OS and ABI compatibility<br><sub>Planned</sub></td></tr>
-<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/symmetry.svg" width="240" alt="v3.4 — Symmetry"></td><td valign="middle">Bidirectional compatibility and optimization<br><sub>Planned</sub></td></tr>
-<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/equinox.svg" width="240" alt="v3.5 — Equinox"></td><td valign="middle">Mature bidirectional x86 ↔ ARM translation<br><sub>Planned</sub></td></tr>
-<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/pathfinder.svg" width="240" alt="v3.6–3.9 — Pathfinder"></td><td valign="middle">RISC-V backend development<br><sub>Planned</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/singularity.svg" width="240" alt="v3.0 — Singularity"></td><td valign="middle">Mature x86-32/64 → ARM64<br><sub>Demonstrated subset — x86-32/64 → ARM64; mature compatibility remains open</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/parallax.svg" width="240" alt="v3.1 — Parallax"></td><td valign="middle">ARM64 lifting infrastructure<br><sub>Demonstrated — AArch64 lifting on selected cross-ISA fixtures</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/inversion.svg" width="240" alt="v3.2 — Inversion"></td><td valign="middle">Initial ARM64 → x86-64 compilation<br><sub>Demonstrated subset — AArch64 → x86-64, including Vulkan bridge (M9)</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/reflection.svg" width="240" alt="v3.3 — Reflection"></td><td valign="middle">Reverse-direction OS and ABI compatibility<br><sub>Partial — selected reverse-direction Linux/ABI paths; broad OS compatibility open</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/symmetry.svg" width="240" alt="v3.4 — Symmetry"></td><td valign="middle">Bidirectional compatibility and optimization<br><sub>Partial — bidirectional AOT matrix and bounded optimization; broader workload parity open</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/equinox.svg" width="240" alt="v3.5 — Equinox"></td><td valign="middle">Mature bidirectional x86 ↔ ARM translation<br><sub>Core demonstrated — bidirectional x86-64 ↔ ARM64; maturity not established</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/pathfinder.svg" width="240" alt="v3.6–3.9 — Pathfinder"></td><td valign="middle">RISC-V backend development<br><sub>Demonstrated subset — RV64GC lifting and native emissions</sub></td></tr>
 </tbody>
 </table>
 <h3>Generation IV — Architectural Expansion</h3>
 <table width="100%">
 <thead><tr><th align="left">Release</th><th align="left">Engineering milestone<br><img src="docs/assets/roadmap/milestone-width.svg" width="548" height="1" alt=""></th></tr></thead>
 <tbody>
-<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/horizon.svg" width="240" alt="v4.0 — Horizon"></td><td valign="middle">x86 → RISC-V native recompilation<br><sub>Planned</sub></td></tr>
-<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/frontier.svg" width="240" alt="v4.1 — Frontier"></td><td valign="middle">RISC-V runtime compatibility<br><sub>Planned</sub></td></tr>
-<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/voyager.svg" width="240" alt="v4.2 — Voyager"></td><td valign="middle">RISC-V guest lifting<br><sub>Planned</sub></td></tr>
-<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/polaris.svg" width="240" alt="v4.3 — Polaris"></td><td valign="middle">ARM ↔ RISC-V translation<br><sub>Planned</sub></td></tr>
-<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/nexus.svg" width="240" alt="v4.5 — Nexus"></td><td valign="middle">Interconnected translation across all three ISA families<br><sub>Planned</sub></td></tr>
-<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/infinity.svg" width="240" alt="v4.9 — Infinity"></td><td valign="middle">Generalized architecture and OS extension infrastructure<br><sub>Planned</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/horizon.svg" width="240" alt="v4.0 — Horizon"></td><td valign="middle">x86 → RISC-V native recompilation<br><sub>Demonstrated subset — x86-64 → RV64GC native ELF</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/frontier.svg" width="240" alt="v4.1 — Frontier"></td><td valign="middle">RISC-V runtime compatibility<br><sub>Demonstrated subset — RV64GC Linux runtime, dynamic ELF and stock utilities</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/voyager.svg" width="240" alt="v4.2 — Voyager"></td><td valign="middle">RISC-V guest lifting<br><sub>Demonstrated subset — RV64GC guest lifting</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/polaris.svg" width="240" alt="v4.3 — Polaris"></td><td valign="middle">ARM ↔ RISC-V translation<br><sub>Demonstrated subset — AArch64 ↔ RV64GC</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/nexus.svg" width="240" alt="v4.5 — Nexus"></td><td valign="middle">Interconnected translation across all three ISA families<br><sub>Core demonstrated — 6/6 directed ISA combinations (M2); wider applications open</sub></td></tr>
+<tr><td width="240" valign="middle"><img src="docs/assets/roadmap/infinity.svg" width="240" alt="v4.9 — Infinity"></td><td valign="middle">Generalized architecture and OS extension infrastructure<br><sub>Partial infrastructure — shared runtime and generic P-code lowering; generalized OS/ISA support remains open</sub></td></tr>
 </tbody>
 </table>
 
 The intermediate v2.2–v2.4 integration work is grouped under the v2.5 milestone. The internal V3 and V4 branch names are retained for continuity; their intended release versions are v2.6 and v2.7 respectively.
 
-**Development checkpoint evidence (not part of the v2.5 release):**
+**Earlier development checkpoint evidence (not part of the v2.5 release):**
 
 - **Transcendence:** Modular AOT compilation, PIE/stripped-binary recovery groundwork, PE32+ native translation, experimental POSIX threads, differential fuzzing, and 22/22 recorded compiler-campaign fixtures under the QEMU host oracle. [V3 verification receipts](https://github.com/Khushalzz/Canopus/tree/develop/v3-transcendence/evidence/v3).
 - **Convergence:** Shared allocator and thread lifecycle improvements, SHA-256 compilation cache, dynamic GNU coreutils, a standard-CRT Windows test program, headless SDL2 rendering and PCM audio capture. Six of seven recorded application/test entries passed; `wc -l` remains unsupported in this checkpoint. [V4 compatibility matrix](https://github.com/Khushalzz/Canopus/blob/develop/v4-convergence/evidence/v4/compat_matrix.json).
@@ -169,6 +187,7 @@ The GPU shader verification path is separate from the demonstrated SDL game. The
 | Dynamic SDL application | Original precompiled x86-64 ELF `star` → Rust lifter → Cranelift AOT → native Android ARM64 shared object. 49 PLT entries, 467 blocks, zero unimplemented PCs in the lifted program. Interactive input and GLES rendering recorded on hardware. | [Device receipt](evidence/v2/star-android/android-receipt.json) · [Integration commit](https://github.com/Khushalzz/Canopus/commit/1ebdae7) |
 | DXBC SM5 pixel shader | Translated pixel shader + reference vertex shader executes on Vulkan 1.1.128 with bit-exact readback against the reference. Both translated shaders together still fail rendering. | [GPU receipt](evidence/v2/gpu-vulkan/adreno619-receipt.json) |
 | Windows runtime | PE32+ loader, relocations, imports, TLS metadata, Win32 bridge; reported 114/114 Lua PE imports resolved. Full Windows Lua execution not established. | [Recovery notes](docs/v2/V25-RECOVERY.md) · [Verification harness](tools/v2/verify_win32_pe_v22.py) |
+| C-Dogs SDL (Eclipse) | Original Win64 PE32+ input → Cranelift AOT → native ARM64 Android APK; 50,251 blocks; GLES, mixer initialization, active audio track and menu navigation recorded. Player join and active gameplay not verified. | [Device receipt](evidence/v2/cdogs-android/android-receipt.json) |
 
 Device: Moto g51 5G, Android 12, ARM64, Adreno 619. The graphical application remained active for 25+ seconds with no recorded runtime faults and responded to input. It does not exercise audio. The game APK, assets and screenshots are not separately packaged or showcased here; screenshots remain in repository evidence.
 
@@ -235,6 +254,8 @@ Use the [recovery document](docs/v2/V25-RECOVERY.md) for the device-specific ver
 
 ## Compatibility
 
+The table below combines historical release and Eclipse evidence with explicit Supernova development results. See the [milestone tracker](docs/roadmap/SUPERNOVA-STATUS.md) for branch and receipt boundaries.
+
 | Capability | Status |
 |:--|:--|
 | Linux x86-64 static CLI → ARM64 | **Verified subset** — tr and Lua |
@@ -244,11 +265,12 @@ Use the [recovery document](docs/v2/V25-RECOVERY.md) for the device-specific ver
 | Hardware GLES | **Verified** for the SDL application |
 | Vulkan and DXBC pixel shader | **Verified subset** — specific pixel shader and reference vertex shader |
 | Full DXBC vertex + pixel pipeline | **Experimental** — vertex rendering issue remains |
-| SDL2 audio and callbacks | **Experimental** — bridge implemented, physical audio not demonstrated |
-| PE32+ Windows application execution | **Experimental** — loader and thunk model, CLI wiring and real application verification pending |
-| x87/F80, wider SIMD and CPU coverage | **Incomplete** — unsupported operations remain explicit |
-| Threads, dynamic ABI, arbitrary libraries | **Incomplete** — not a full OS replacement |
-| General DirectX, modern commercial games, other target ISAs | **Roadmap** |
+| SDL2 audio and callbacks | **Partial hardware evidence (Eclipse)** — C-Dogs mixer initialization and active AudioFlinger track; in-game music/SFX not yet verified |
+| PE32+ Windows application execution | **Verified subset (Eclipse)** — C-Dogs Win64 executable reached interactive Android menus; full gameplay and general Win32 coverage remain open |
+| x87/F80, wider SIMD and CPU coverage | **Verified subsets (Supernova)** — native x87 reference vectors and SSE4.2 differential cases; full ISA coverage not established |
+| Threads and dynamic ABI | **Verified subsets (Supernova)** — pthreads/TLS, C++ DSO exceptions, plugin loading and i386 multithreading; arbitrary library support remains incomplete |
+| Cross-ISA coverage | **6/6 selected routes (Supernova)** — x86-64, AArch64 and RV64GC; no claim of general OS/app compatibility |
+| General DirectX, physical DXVK, modern commercial games | **Open** — M9 software Vulkan bridge is not physical DXVK |
 
 The checked translation runtime is not a formally audited security sandbox. Only translate and run authorized, vetted software. Unknown instructions, unmapped memory or unsupported services must refuse admission or trap where implemented. A successful test is evidence for its tested path, not every possible input.
 

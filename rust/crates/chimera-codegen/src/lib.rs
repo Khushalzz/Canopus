@@ -15,15 +15,17 @@ pub mod cranelift_rt;
 pub mod legacy_asm;
 pub mod region;
 mod runtime;
+pub mod sha256;
 mod startup;
 
 pub use cranelift_backend::{
     compile_aarch64_object, compile_native_object, compile_streaming_native_object,
-    link_aarch64_binary, link_aarch64_binary_with_opts, link_native_binary_with_opts,
-    read_cgroup_memory_bytes, read_peak_rss_kib, velocity_region_cache_key,
-    velocity_region_cache_key_for_isa, velocity_region_cache_key_semantic,
-    velocity_semantic_abi_hash, CraneliftArtifact, CraneliftConfig, LinkOptions, NativeTarget,
-    VelocityTelemetry, VELOCITY_IR_SCHEMA_VERSION, VELOCITY_RUNTIME_ABI_VERSION,
+    expected_elf_machine, link_aarch64_binary, link_aarch64_binary_with_opts,
+    link_native_binary_with_opts, read_cgroup_memory_bytes, read_peak_rss_kib,
+    validate_elf_exe_bytes, velocity_region_cache_key, velocity_region_cache_key_for_isa,
+    velocity_region_cache_key_semantic, velocity_semantic_abi_hash, CraneliftArtifact,
+    CraneliftConfig, LinkOptions, NativeTarget, VelocityTelemetry, VELOCITY_IR_SCHEMA_VERSION,
+    VELOCITY_RUNTIME_ABI_VERSION,
 };
 pub use legacy_asm::emit_aarch64;
 pub use region::{

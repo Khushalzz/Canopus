@@ -183,6 +183,7 @@ impl<'a> LowerCtx<'a> {
         self.write_flag("PF", Some(Self::atom(pf)));
         self.write_flag("CF", Some(Atom::bool(false)));
         self.write_flag("OF", Some(Atom::bool(false)));
+        self.write_flag("AF", None);
         Self::atom(out)
     }
 
@@ -1734,6 +1735,7 @@ pub fn try_lower_iced_with_bitness(
                     let sf = ctx.fresh(Ty::Bool);
                     let pf = ctx.fresh(Ty::Bool);
                     let of = ctx.fresh(Ty::Bool);
+                    let af = ctx.fresh(Ty::Bool);
                     let alu = if mnem == Mnemonic::Inc { "add" } else { "sub" };
                     ctx.effects.push(Effect::Alu {
                         out,
@@ -1745,6 +1747,7 @@ pub fn try_lower_iced_with_bitness(
                             ("sign".into(), sf),
                             ("parity".into(), pf),
                             ("overflow".into(), of),
+                            ("aux".into(), af),
                         ],
                     });
                     // INC/DEC preserve CF per x86-64 ISA
@@ -1752,6 +1755,7 @@ pub fn try_lower_iced_with_bitness(
                     ctx.write_flag("SF", Some(LowerCtx::atom(sf)));
                     ctx.write_flag("PF", Some(LowerCtx::atom(pf)));
                     ctx.write_flag("OF", Some(LowerCtx::atom(of)));
+                    ctx.write_flag("AF", Some(LowerCtx::atom(af)));
                     if ctx.write_scalar_op(&insn, 0, LowerCtx::atom(out)).is_some() {
                         return IcedLowerOutcome::Continue { next_pc };
                     }

@@ -250,6 +250,7 @@ def main():
             },
             "z3_ir_slices": z3_slices,
         }
+        os.makedirs("/tmp/m9_ws4", exist_ok=True)
         with open("/tmp/m9_ws4/prometheus_evidence.json", "w") as f:
             json.dump(out, f, indent=2)
         print(json.dumps(out, indent=2))

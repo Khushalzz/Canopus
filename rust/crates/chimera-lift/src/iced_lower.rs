@@ -1681,6 +1681,13 @@ pub fn try_lower_iced_with_bitness(
                         }
                         _ => None,
                     };
+                    let imm_cnt = match insn.op_kind(1) {
+                        OpKind::Immediate8 => {
+                            let mask = if w == 64 { 63u8 } else { 31u8 };
+                            Some(insn.immediate8() & mask)
+                        }
+                        _ => None,
+                    };
                     if let Some(raw_cnt64) = raw_cnt64 {
                         let cnt_mask = if w == 64 { 63u64 } else { 31u64 };
                         let cnt = ctx.emit_alu("and", 64, raw_cnt64, Atom::int(cnt_mask, 64));
@@ -1710,8 +1717,9 @@ pub fn try_lower_iced_with_bitness(
                             ctx.emit_cast(rot64, w, "trunc")
                         };
                         if ctx.write_scalar_op(&insn, 0, res).is_some() {
-                            let old_cf = ctx.read_flag("CF");
-                            let old_of = ctx.read_flag("OF");
+                            if imm_cnt == Some(0) {
+                                return IcedLowerOutcome::Continue { next_pc };
+                            }
                             let msb = ctx.emit_bit64_is_one(rot64, Atom::int(u64::from(w - 1), 64));
                             let (cf_nz, of_nz) = if mnem == Mnemonic::Rol {
                                 let lsb = ctx.emit_bit64_is_one(rot64, Atom::int(0, 64));
@@ -1723,10 +1731,17 @@ pub fn try_lower_iced_with_bitness(
                                 let of = ctx.emit_bool_xor(msb, msb2);
                                 (msb, of)
                             };
-                            let cf_final = ctx.emit_select_bool(is_zero, old_cf, cf_nz);
-                            let of_final = ctx.emit_select_bool(is_zero, old_of, of_nz);
-                            ctx.write_flag("CF", Some(cf_final));
-                            ctx.write_flag("OF", Some(of_final));
+                            if matches!(imm_cnt, Some(c) if c != 0) {
+                                ctx.write_flag("CF", Some(cf_nz));
+                                ctx.write_flag("OF", Some(of_nz));
+                            } else {
+                                let old_cf = ctx.read_flag("CF");
+                                let old_of = ctx.read_flag("OF");
+                                let cf_final = ctx.emit_select_bool(is_zero, old_cf, cf_nz);
+                                let of_final = ctx.emit_select_bool(is_zero, old_of, of_nz);
+                                ctx.write_flag("CF", Some(cf_final));
+                                ctx.write_flag("OF", Some(of_final));
+                            }
                             return IcedLowerOutcome::Continue { next_pc };
                         }
                     }
@@ -1744,7 +1759,25 @@ pub fn try_lower_iced_with_bitness(
                         }
                         _ => None,
                     };
+                    let imm_cnt = match insn.op_kind(1) {
+                        OpKind::Immediate8 => {
+                            let mask = if w == 64 { 63u8 } else { 31u8 };
+                            Some(insn.immediate8() & mask)
+                        }
+                        _ => None,
+                    };
                     if let Some(raw_cnt64) = raw_cnt64 {
+                        if imm_cnt == Some(0) {
+                            let res = if w == 64 {
+                                src
+                            } else {
+                                let src64 = ctx.emit_cast(src, 64, "zext");
+                                ctx.emit_cast(src64, w, "trunc")
+                            };
+                            if ctx.write_scalar_op(&insn, 0, res).is_some() {
+                                return IcedLowerOutcome::Continue { next_pc };
+                            }
+                        }
                         let cnt_mask = if w == 64 { 63u64 } else { 31u64 };
                         let cnt = ctx.emit_alu("and", 64, raw_cnt64, Atom::int(cnt_mask, 64));
                         let is_zero = ctx.emit_eq(64, cnt, Atom::int(0, 64));
@@ -1771,7 +1804,6 @@ pub fn try_lower_iced_with_bitness(
                             ctx.emit_cast(src, 64, "zext")
                         };
                         let old_cf = ctx.read_flag("CF");
-                        let old_of = ctx.read_flag("OF");
                         let cf_in64 =
                             ctx.emit_select(64, old_cf, Atom::int(1, 64), Atom::int(0, 64));
                         let (rot64, cf_out, of_nz) = if mnem == Mnemonic::Rcl {
@@ -1828,10 +1860,16 @@ pub fn try_lower_iced_with_bitness(
                             ctx.emit_cast(rot64, w, "trunc")
                         };
                         if ctx.write_scalar_op(&insn, 0, res).is_some() {
-                            let cf_final = ctx.emit_select_bool(is_zero, old_cf, cf_out);
-                            let of_final = ctx.emit_select_bool(is_zero, old_of, of_nz);
-                            ctx.write_flag("CF", Some(cf_final));
-                            ctx.write_flag("OF", Some(of_final));
+                            if matches!(imm_cnt, Some(c) if c != 0) {
+                                ctx.write_flag("CF", Some(cf_out));
+                                ctx.write_flag("OF", Some(of_nz));
+                            } else {
+                                let old_of = ctx.read_flag("OF");
+                                let cf_final = ctx.emit_select_bool(is_zero, old_cf, cf_out);
+                                let of_final = ctx.emit_select_bool(is_zero, old_of, of_nz);
+                                ctx.write_flag("CF", Some(cf_final));
+                                ctx.write_flag("OF", Some(of_final));
+                            }
                             return IcedLowerOutcome::Continue { next_pc };
                         }
                     }
@@ -4045,6 +4083,13 @@ pub fn try_lower_iced_with_bitness(
                     }
                     _ => None,
                 };
+                let imm_cnt = match insn.op_kind(1) {
+                    OpKind::Immediate8 => {
+                        let mask = if w == 64 { 63u8 } else { 31u8 };
+                        Some(insn.immediate8() & mask)
+                    }
+                    _ => None,
+                };
                 if let (Some(src), Some(raw_cnt64)) = (ctx.read_scalar_op(&insn, 0, w), raw_cnt64) {
                     let cnt_mask = if w == 64 { 63u64 } else { 31u64 };
                     let cnt = ctx.emit_alu("and", 64, raw_cnt64, Atom::int(cnt_mask, 64));
@@ -4092,13 +4137,9 @@ pub fn try_lower_iced_with_bitness(
                         ctx.emit_cast(shifted64, w, "trunc")
                     };
                     if ctx.write_scalar_op(&insn, 0, res).is_some() {
-                        let old_cf = ctx.read_flag("CF");
-                        let old_zf = ctx.read_flag("ZF");
-                        let old_sf = ctx.read_flag("SF");
-                        let old_pf = ctx.read_flag("PF");
-                        let old_of = ctx.read_flag("OF");
-                        let old_af = ctx.read_flag("AF");
-
+                        if imm_cnt == Some(0) {
+                            return IcedLowerOutcome::Continue { next_pc };
+                        }
                         let dummy = ctx.fresh(Ty::Bits(w));
                         let zf_nz = ctx.fresh(Ty::Bool);
                         let sf_nz = ctx.fresh(Ty::Bool);
@@ -4155,23 +4196,42 @@ pub fn try_lower_iced_with_bitness(
                         // Test-only lowering mutant hook (off by default): skips count==0 CF preservation guard.
                         let test_only_mutant =
                             std::env::var("CHIMERA_TEST_ONLY_SHIFT_MUTANT").as_deref() == Ok("1");
-                        let cf_final = if test_only_mutant {
-                            cf_nz
+                        if matches!(imm_cnt, Some(c) if c != 0) && !test_only_mutant {
+                            ctx.write_flag("CF", Some(cf_nz));
+                            ctx.write_flag("ZF", Some(LowerCtx::atom(zf_nz)));
+                            ctx.write_flag("SF", Some(LowerCtx::atom(sf_nz)));
+                            ctx.write_flag("PF", Some(LowerCtx::atom(pf_nz)));
+                            ctx.write_flag("OF", Some(of_nz));
+                            ctx.write_flag("AF", Some(Atom::bool(false)));
                         } else {
-                            ctx.emit_select_bool(is_zero, old_cf, cf_nz)
-                        };
-                        let zf_final = ctx.emit_select_bool(is_zero, old_zf, LowerCtx::atom(zf_nz));
-                        let sf_final = ctx.emit_select_bool(is_zero, old_sf, LowerCtx::atom(sf_nz));
-                        let pf_final = ctx.emit_select_bool(is_zero, old_pf, LowerCtx::atom(pf_nz));
-                        let of_final = ctx.emit_select_bool(is_zero, old_of, of_nz);
-                        let af_final = ctx.emit_select_bool(is_zero, old_af, Atom::bool(false));
+                            let old_cf = ctx.read_flag("CF");
+                            let old_zf = ctx.read_flag("ZF");
+                            let old_sf = ctx.read_flag("SF");
+                            let old_pf = ctx.read_flag("PF");
+                            let old_of = ctx.read_flag("OF");
+                            let old_af = ctx.read_flag("AF");
 
-                        ctx.write_flag("CF", Some(cf_final));
-                        ctx.write_flag("ZF", Some(zf_final));
-                        ctx.write_flag("SF", Some(sf_final));
-                        ctx.write_flag("PF", Some(pf_final));
-                        ctx.write_flag("OF", Some(of_final));
-                        ctx.write_flag("AF", Some(af_final));
+                            let cf_final = if test_only_mutant {
+                                cf_nz
+                            } else {
+                                ctx.emit_select_bool(is_zero, old_cf, cf_nz)
+                            };
+                            let zf_final =
+                                ctx.emit_select_bool(is_zero, old_zf, LowerCtx::atom(zf_nz));
+                            let sf_final =
+                                ctx.emit_select_bool(is_zero, old_sf, LowerCtx::atom(sf_nz));
+                            let pf_final =
+                                ctx.emit_select_bool(is_zero, old_pf, LowerCtx::atom(pf_nz));
+                            let of_final = ctx.emit_select_bool(is_zero, old_of, of_nz);
+                            let af_final = ctx.emit_select_bool(is_zero, old_af, Atom::bool(false));
+
+                            ctx.write_flag("CF", Some(cf_final));
+                            ctx.write_flag("ZF", Some(zf_final));
+                            ctx.write_flag("SF", Some(sf_final));
+                            ctx.write_flag("PF", Some(pf_final));
+                            ctx.write_flag("OF", Some(of_final));
+                            ctx.write_flag("AF", Some(af_final));
+                        }
                         return IcedLowerOutcome::Continue { next_pc };
                     }
                 }

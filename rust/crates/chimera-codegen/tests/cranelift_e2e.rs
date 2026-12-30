@@ -54,6 +54,17 @@ fn find_zig_cc() -> Option<String> {
     None
 }
 
+fn find_aarch64_cc() -> Option<String> {
+    if Command::new("aarch64-linux-gnu-gcc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return Some("aarch64-linux-gnu-gcc".to_string());
+    }
+    find_zig_cc()
+}
+
 fn find_qemu_aarch64() -> Option<String> {
     for cand in ["/usr/bin/qemu-aarch64", "qemu-aarch64"] {
         if Path::new(cand).exists()
@@ -1006,14 +1017,10 @@ fn velocity_disk_spilled_cache_and_selective_invalidation_e2e() {
     assert!(art_cold.telemetry.spilled_object_bytes > 0);
 
     // Link via @objs.rsp and execute natively under qemu-aarch64
+    let cc = find_aarch64_cc().expect("aarch64 cross-linker required");
     let bin1 = tmp_dir.join("vel_cold.aarch64");
-    link_native_binary_with_opts(
-        &art_cold,
-        &bin1,
-        "aarch64-linux-gnu-gcc",
-        &LinkOptions::default(),
-    )
-    .expect("link cold spilled binary");
+    link_native_binary_with_opts(&art_cold, &bin1, &cc, &LinkOptions::default())
+        .expect("link cold spilled binary");
     let out1 = std::process::Command::new("qemu-aarch64")
         .arg(&bin1)
         .output()
@@ -1032,13 +1039,8 @@ fn velocity_disk_spilled_cache_and_selective_invalidation_e2e() {
     assert_eq!(art_sel.telemetry.cache_hits, r - 1);
 
     let bin2 = tmp_dir.join("vel_sel.aarch64");
-    link_native_binary_with_opts(
-        &art_sel,
-        &bin2,
-        "aarch64-linux-gnu-gcc",
-        &LinkOptions::default(),
-    )
-    .expect("link selective binary");
+    link_native_binary_with_opts(&art_sel, &bin2, &cc, &LinkOptions::default())
+        .expect("link selective binary");
     let out2 = std::process::Command::new("qemu-aarch64")
         .arg(&bin2)
         .output()
@@ -1139,15 +1141,11 @@ fn velocity_streaming_vs_monolithic_ir_and_native_parity() {
         proof_reuse_timeout_ms: 2000,
         proof_reuse_verifier: None,
     };
+    let cc = find_aarch64_cc().expect("aarch64 cross-linker required");
     let art_mono = compile_native_object(&mono.program, &cl_mono).expect("mono compile");
     let bin_mono = tmp.join("mono.aarch64");
-    link_native_binary_with_opts(
-        &art_mono,
-        &bin_mono,
-        "aarch64-linux-gnu-gcc",
-        &LinkOptions::default(),
-    )
-    .expect("link mono");
+    link_native_binary_with_opts(&art_mono, &bin_mono, &cc, &LinkOptions::default())
+        .expect("link mono");
     let rc_mono = std::process::Command::new("qemu-aarch64")
         .arg(&bin_mono)
         .status()
@@ -1182,13 +1180,8 @@ fn velocity_streaming_vs_monolithic_ir_and_native_parity() {
     assert_eq!(art_warm.telemetry.cache_misses, 0);
 
     let bin_stream = tmp.join("stream.aarch64");
-    link_native_binary_with_opts(
-        &art_warm,
-        &bin_stream,
-        "aarch64-linux-gnu-gcc",
-        &LinkOptions::default(),
-    )
-    .expect("link stream");
+    link_native_binary_with_opts(&art_warm, &bin_stream, &cc, &LinkOptions::default())
+        .expect("link stream");
     let rc_stream = std::process::Command::new("qemu-aarch64")
         .arg(&bin_stream)
         .status()

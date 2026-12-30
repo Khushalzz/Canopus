@@ -790,6 +790,7 @@ fn run() -> Result<(), String> {
         if let Some(sdir) = &artifact.staging_dir {
             let _ = fs::remove_dir_all(sdir);
         }
+        let any_exe_corrupt_recovered = exe_corrupt_recovered || preflight_corrupt_recovered;
         if json_out {
             let v = &artifact.telemetry;
             println!(
@@ -808,7 +809,7 @@ fn run() -> Result<(), String> {
                     "exe_cache_hit": exe_cache_hit,
                     "preflight_alias_hit": false,
                     "preflight_corrupt_recovered": preflight_corrupt_recovered,
-                    "exe_corrupt_recovered": exe_corrupt_recovered,
+                    "exe_corrupt_recovered": any_exe_corrupt_recovered,
                     "velocity": {
                         "discover_ms": discover_ms,
                         "partition_ms": partition_ms,
@@ -816,9 +817,9 @@ fn run() -> Result<(), String> {
                         "link_ms": link_ms,
                         "region_cache_hits": v.cache_hits,
                         "region_cache_misses": v.cache_misses,
-                        "corrupt_cache_recoveries": v.corrupt_cache_recoveries + usize::from(exe_corrupt_recovered),
+                        "corrupt_cache_recoveries": v.corrupt_cache_recoveries + usize::from(any_exe_corrupt_recovered),
                         "exe_cache_hit": exe_cache_hit,
-                        "exe_corrupt_recovered": exe_corrupt_recovered,
+                        "exe_corrupt_recovered": any_exe_corrupt_recovered,
                         "jobs": v.jobs,
                         "spilled_object_bytes": v.spilled_object_bytes,
                         "peak_rss_kib": chimera_codegen::read_peak_rss_kib(),

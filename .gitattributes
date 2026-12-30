@@ -2,3 +2,4 @@
 *.py linguist-detectable=false
 *.rs linguist-detectable=true
 archive/** linguist-detectable=false
+*.sh text eol=lf

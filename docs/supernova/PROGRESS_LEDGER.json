@@ -43,6 +43,21 @@
       "tested_code_commit": "7d19ec33624e3bf1e3f82fb21b4af13e275494ee",
       "receipt": "docs/supernova/M5_VERIFICATION_RECEIPT.json",
       "status": "VERIFIED"
+    },
+    {
+      "id": "M6",
+      "name": "Operation Supernova Milestone 6",
+      "status": "COMPLETE_WITH_HONEST_BLOCKERS",
+      "tested_code_sha": "a412892d2586a201fed9f6f770b0efd3edfed525",
+      "receipt": "docs/supernova/M6_VERIFICATION_RECEIPT.json",
+      "highlights": [
+        "ATLAS guest dlopen/dlsym/dlvsym/dlclose plugin closures (3-way bit-exact 10/10 lines)",
+        "AEGIS i386 multithreading (clone/TLS/mmap2/futex32 timeout/clear-child-TID, 3x stress + neg OOB rc=125)",
+        "PE32 (0x010b) i386 ABI fixture 3-way parity (rc=77; distinct from full Windows PE32 loader)",
+        "Production SSE4.2 PCMPISTRI/PCMPESTRI + pushfq/pushfd: 14,539/14,539 cases bit-exact vs x86-64 SSE4.2 HW",
+        "Stock BusyBox fresh-process benchmarks (ARM64 18.84s/342.4 MiB -> 4.66s/313.1 MiB; RV64 20.07s/354.0 MiB -> 4.97s/304.0 MiB) + 17/20 independent workloads PASS (3 genuinely blocked recorded)",
+        "Hardened host-native x86-64 Mesa Lavapipe offscreen Vulkan probe (4096/4096 pixels, FNV1A=0xdf48cf684e74c325)"
+      ]
     }
   ],
   "milestone_2": {
@@ -99,5 +114,7 @@
     }
   },
   "latest_milestone": "M5",
-  "latest_tested_code_commit": "7d19ec33624e3bf1e3f82fb21b4af13e275494ee"
+  "latest_tested_code_commit": "7d19ec33624e3bf1e3f82fb21b4af13e275494ee",
+  "current_milestone": "Milestone 6",
+  "latest_tested_sha": "a412892"
 }

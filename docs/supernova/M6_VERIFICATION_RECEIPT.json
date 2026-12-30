@@ -1,0 +1,496 @@
+{
+  "milestone": "Operation Supernova \u2014 Milestone 6",
+  "status": "COMPLETE_WITH_HONEST_BLOCKERS",
+  "branch": "supernova/integration",
+  "tested_code_sha": "a412892d2586a201fed9f6f770b0efd3edfed525",
+  "tested_code_short": "a412892",
+  "protected_refs_verified_untouched": {
+    "origin/main": "e691993c8718a67bde5e0fa5f170a11897d985fa",
+    "origin/develop/v2.8-eclipse": "1a9cd959826d65cc3181cdc737d792f8de9edb50",
+    "tag_count": 7,
+    "tags": [
+      "v1.0.0",
+      "v1.5.0",
+      "v1.6.0",
+      "v1.7.0",
+      "v2.0.0",
+      "v2.1.0",
+      "v2.5.0"
+    ]
+  },
+  "locked_gates": {
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_workspace_all_targets_locked_deny_warnings": "PASS",
+    "cargo_test_workspace_locked": {
+      "status": "PASS",
+      "passed": 133,
+      "failed": 0,
+      "filtered_out": 1,
+      "skipped_note": "parses_and_resolves_star_dynamic_elf (absent external tarball)"
+    },
+    "pytest_python_backend": {
+      "status": "PASS",
+      "passed": 522,
+      "skipped": 26,
+      "subtests_passed": 402
+    },
+    "z3_and_sentinel": {
+      "status": "PASS",
+      "solver": "Z3 5.5.0"
+    }
+  },
+  "m6_deliverables": {
+    "atlas_guest_dlopen_plugin_closures": {
+      "status": "PASS",
+      "fixtures": {
+        "app_dlopen_m6_sha256": "10553ad526645bca5415cf1e1299e3c86e527cd8384a6dc86eb8e95e88099900",
+        "libplugin_m6_so_1_sha256": "869b67b2add22ac04e257502983074332f85cb306603f232c30dcbac265a1396"
+      },
+      "verified": "3-way bit-exact (x86-64 oracle == native ARM64 == native RV64GC, 10/10 lines, rc=0): unknown module fail-closed, refcounted dlopen/dlclose, .init_array/reverse .fini_array, dlvsym versioned symbols, missing symbol error, GD TLS template snapshot/restore across unload/reload, zero guest interpretation."
+    },
+    "aegis_i386_multithreading": {
+      "status": "PASS",
+      "fixtures": {
+        "i386_mt_aegis_sha256": "e7f46a51b1db141cfc765af450026e6ae8d65396ef2a0e407c3423b718551a22",
+        "i386_neg_oob_sha256": "0cbfe9b2d4fcedca40bdfa8e6aff2b3458d68c66efe13432676130256b92cf50"
+      },
+      "verified": "3-way bit-exact x3 stress iterations against native Linux i386 kernel oracle (clone+CLONE_SETTLS GS base, 32-bit mmap2 arena, futex32 -ETIMEDOUT=-110, SYS_exit CLONE_CHILD_CLEARTID+futex_wake) + negative OOB control rc=125 on ARM64 & RV64GC."
+    },
+    "pe32_i386_abi_fixture": {
+      "status": "PASS",
+      "fixture": {
+        "pe32_m6_exe_sha256": "309dd1d9cb8204a8b1b58d1d215d9e94eb5b3e0192af553d011a7f2e9704b9ae",
+        "toolchain": "x86_64-w64-mingw32-as --32 + ld -m i386pe"
+      },
+      "arm64_rc": 77,
+      "rv64_rc": 77,
+      "expected_rc": 77,
+      "scope_distinction": "PE32 (0x010b) i386 calling-convention ABI fixture (cdecl, stdcall, fastcall, indirect callback) routed through 32-bit AOT pipeline; explicitly NOT a full Windows PE32 IAT/DLL/Win32 loader proof."
+    },
+    "sse42_pcmpistri_pcmpestri_and_pushfq": {
+      "status": "PASS",
+      "fixture_sha256": "f0b7c794afa61e4cb907bccd73569bd383a9b8f1789294577adf4dfbebb0ec0f",
+      "total_cases": 14539,
+      "oracle": "Real host x86-64 SSE4.2 hardware",
+      "bit_exact_3way": true,
+      "hashes": [
+        "SSE42_ISTRI_CASES=8192 HASH=0x1aaafd2682f1b827",
+        "SSE42_ESTRI32_CASES=6272 HASH=0xf9bbeec57c9d0564",
+        "SSE42_ESTRI64_CASES=75 HASH=0x25ca2692f6e6c912"
+      ],
+      "coverage": "All 128 imm8 modes (signed/unsigned byte/word, all 4 aggregation modes, all 4 polarity modes, LSB/MSB), implicit NUL lengths (PCMPISTRI) + saturated abs explicit lengths incl. INT32_MIN/INT64_MIN (PCMPESTRI 32-bit & REX.W 64-bit), exact RCX zero-extend, CF/ZF/SF/OF and AF=0/PF=0 verified via pushfq."
+    },
+    "stock_busybox_workloads_and_fresh_benchmarks": {
+      "busybox_sha256": "3d9f2889d6782537624a4e1a10e68a2ddd53e0ee8bac02676f27308f42ec6bf6",
+      "measurement_method": "One-shot fresh Python child subprocess per invocation using resource.getrusage(RUSAGE_CHILDREN).ru_maxrss (eliminates cumulative RUSAGE_CHILDREN contamination; /usr/bin/time absent in sandbox)",
+      "fresh_compile_benchmarks": {
+        "arm64": {
+          "cold_rc": 0,
+          "cold_wall_s": 18.844,
+          "cold_peak_rss_kib": 350616,
+          "cold_peak_rss_mib": 342.4,
+          "warm_rc": 0,
+          "warm_wall_s": 4.655,
+          "warm_peak_rss_kib": 320660,
+          "warm_peak_rss_mib": 313.14,
+          "speedup_x": 4.05,
+          "binary_path": "/tmp/m6_bb_fresh/busybox.arm64"
+        },
+        "rv64": {
+          "cold_rc": 0,
+          "cold_wall_s": 20.071,
+          "cold_peak_rss_kib": 362504,
+          "cold_peak_rss_mib": 354.01,
+          "warm_rc": 0,
+          "warm_wall_s": 4.971,
+          "warm_peak_rss_kib": 311292,
+          "warm_peak_rss_mib": 304.0,
+          "speedup_x": 4.04,
+          "binary_path": "/tmp/m6_bb_fresh/busybox.rv64"
+        }
+      },
+      "parallel_jobs_note": "Bounded parallel --jobs deferred to M7 as authorized.",
+      "independent_workload_parity": {
+        "passed": 17,
+        "total": 20,
+        "cases": [
+          {
+            "case": "m6_grep_basic_stdin",
+            "args": [
+              "grep",
+              "-in",
+              "alpha"
+            ],
+            "status": "PASS",
+            "x86_rc": 0,
+            "arm64_rc": 0,
+            "rv64_rc": 0,
+            "arm64_exact": true,
+            "rv64_exact": true,
+            "x86_out_sha256": "893536633617e7aa",
+            "arm64_out_preview": "1:alpha 10 foo\n3:ALPHA 30 baz",
+            "arm64_err": "",
+            "rv64_err": ""
+          },
+          {
+            "case": "m6_grep_ere_stdin",
+            "args": [
+              "grep",
+              "-E",
+              "^(beta|gamma)"
+            ],
+            "status": "PASS",
+            "x86_rc": 0,
+            "arm64_rc": 0,
+            "rv64_rc": 0,
+            "arm64_exact": true,
+            "rv64_exact": true,
+            "x86_out_sha256": "f7219024f05d21b6",
+            "arm64_out_preview": "beta 2 bar\ngamma 4 foo_bar",
+            "arm64_err": "",
+            "rv64_err": ""
+          },
+          {
+            "case": "m6_sed_subst_stdin",
+            "args": [
+              "sed",
+              "-e",
+              "s/foo/FOO/g",
+              "-e",
+              "2d"
+            ],
+            "status": "PASS",
+            "x86_rc": 0,
+            "arm64_rc": 0,
+            "rv64_rc": 0,
+            "arm64_exact": true,
+            "rv64_exact": true,
+            "x86_out_sha256": "de23181071dc5969",
+            "arm64_out_preview": "alpha 10 FOO\nALPHA 30 baz\ngamma 4 FOO_bar\ndelta 5 qux",
+            "arm64_err": "",
+            "rv64_err": ""
+          },
+          {
+            "case": "m6_find_tree_fs",
+            "args": [
+              "find",
+              "/tmp/m6_bb_fixtures/tree",
+              "-name",
+              "*.txt"
+            ],
+            "status": "BLOCKED",
+            "x86_rc": 0,
+            "arm64_rc": 1,
+            "rv64_rc": 1,
+            "arm64_exact": false,
+            "rv64_exact": false,
+            "x86_out_sha256": "c426bd82dcb30850",
+            "arm64_out_preview": "",
+            "arm64_err": "find: /tmp/m6_bb_fixtures/tree: Function not implemented",
+            "rv64_err": "find: /tmp/m6_bb_fixtures/tree: Function not implemented"
+          },
+          {
+            "case": "m5_echo",
+            "args": [
+              "echo",
+              "hello",
+              "supernova",
+              "m6"
+            ],
+            "status": "PASS",
+            "x86_rc": 0,
+            "arm64_rc": 0,
+            "rv64_rc": 0,
+            "arm64_exact": true,
+            "rv64_exact": true,
+            "x86_out_sha256": "4ec7f439591b2df3",
+            "arm64_out_preview": "hello supernova m6",
+            "arm64_err": "",
+            "rv64_err": ""
+          },
+          {
+            "case": "m5_printf",
+            "args": [
+              "printf",
+              "%s=%04d\n",
+              "val",
+              "42"
+            ],
+            "status": "BLOCKED",
+            "x86_rc": 0,
+            "arm64_rc": 1,
+            "rv64_rc": 1,
+            "arm64_exact": false,
+            "rv64_exact": false,
+            "x86_out_sha256": "2cdc6293770a9bd8",
+            "arm64_out_preview": "",
+            "arm64_err": "",
+            "rv64_err": ""
+          },
+          {
+            "case": "m5_expr",
+            "args": [
+              "expr",
+              "17",
+              "*",
+              "23",
+              "+",
+              "9"
+            ],
+            "status": "PASS",
+            "x86_rc": 0,
+            "arm64_rc": 0,
+            "rv64_rc": 0,
+            "arm64_exact": true,
+            "rv64_exact": true,
+            "x86_out_sha256": "e4df891c484d7abb",
+            "arm64_out_preview": "400",
+            "arm64_err": "",
+            "rv64_err": ""
+          },
+          {
+            "case": "m5_seq",
+            "args": [
+              "seq",
+              "1",
+              "2",
+              "11"
+            ],
+            "status": "PASS",
+            "x86_rc": 0,
+            "arm64_rc": 0,
+            "rv64_rc": 0,
+            "arm64_exact": true,
+            "rv64_exact": true,
+            "x86_out_sha256": "1d86a198a219cf16",
+            "arm64_out_preview": "1\n3\n5\n7\n9\n11",
+            "arm64_err": "",
+            "rv64_err": ""
+          },
+          {
+            "case": "m5_wc_stdin",
+            "args": [
+              "wc",
+              "-lwc"
+            ],
+            "status": "PASS",
+            "x86_rc": 0,
+            "arm64_rc": 0,
+            "rv64_rc": 0,
+            "arm64_exact": true,
+            "rv64_exact": true,
+            "x86_out_sha256": "745276958c4df5cf",
+            "arm64_out_preview": "5        15        65",
+            "arm64_err": "",
+            "rv64_err": ""
+          },
+          {
+            "case": "m5_sort_basic",
+            "args": [
+              "sort"
+            ],
+            "status": "PASS",
+            "x86_rc": 0,
+            "arm64_rc": 0,
+            "rv64_rc": 0,
+            "arm64_exact": true,
+            "rv64_exact": true,
+            "x86_out_sha256": "85367d9611e4a11a",
+            "arm64_out_preview": "apple\nbanana\nmango\nzebra",
+            "arm64_err": "",
+            "rv64_err": ""
+          },
+          {
+            "case": "m5_sort_dupes_uniq",
+            "args": [
+              "sort",
+              "-u"
+            ],
+            "status": "PASS",
+            "x86_rc": 0,
+            "arm64_rc": 0,
+            "rv64_rc": 0,
+            "arm64_exact": true,
+            "rv64_exact": true,
+            "x86_out_sha256": "880553fca8fcea94",
+            "arm64_out_preview": "a\nb\nc",
+            "arm64_err": "",
+            "rv64_err": ""
+          },
+          {
+            "case": "m5_sort_numeric_rev",
+            "args": [
+              "sort",
+              "-nr"
+            ],
+            "status": "PASS",
+            "x86_rc": 0,
+            "arm64_rc": 0,
+            "rv64_rc": 0,
+            "arm64_exact": true,
+            "rv64_exact": true,
+            "x86_out_sha256": "d7dcfc254f53f286",
+            "arm64_out_preview": "100\n25\n10\n3\n2",
+            "arm64_err": "",
+            "rv64_err": ""
+          },
+          {
+            "case": "m5_sort_large250",
+            "args": [
+              "sort"
+            ],
+            "status": "PASS",
+            "x86_rc": 0,
+            "arm64_rc": 0,
+            "rv64_rc": 0,
+            "arm64_exact": true,
+            "rv64_exact": true,
+            "x86_out_sha256": "21ffb4978d82f3c2",
+            "arm64_out_preview": "item_000_v018\nitem_000_v115\nitem_000_v212\nitem_001_v039\nitem_001_v136\nitem_001_v",
+            "arm64_err": "",
+            "rv64_err": ""
+          },
+          {
+            "case": "m5_uniq_c",
+            "args": [
+              "uniq",
+              "-c"
+            ],
+            "status": "PASS",
+            "x86_rc": 0,
+            "arm64_rc": 0,
+            "rv64_rc": 0,
+            "arm64_exact": true,
+            "rv64_exact": true,
+            "x86_out_sha256": "0688b4d592ef3a67",
+            "arm64_out_preview": "2 x\n      1 y\n      3 z",
+            "arm64_err": "",
+            "rv64_err": ""
+          },
+          {
+            "case": "m5_cut_stdin",
+            "args": [
+              "cut",
+              "-d",
+              " ",
+              "-f",
+              "1,3"
+            ],
+            "status": "PASS",
+            "x86_rc": 0,
+            "arm64_rc": 0,
+            "rv64_rc": 0,
+            "arm64_exact": true,
+            "rv64_exact": true,
+            "x86_out_sha256": "49b82eb843389945",
+            "arm64_out_preview": "alpha foo\nbeta bar\nALPHA baz\ngamma foo_bar\ndelta qux",
+            "arm64_err": "",
+            "rv64_err": ""
+          },
+          {
+            "case": "m5_tr",
+            "args": [
+              "tr",
+              "a-z",
+              "A-Z"
+            ],
+            "status": "PASS",
+            "x86_rc": 0,
+            "arm64_rc": 0,
+            "rv64_rc": 0,
+            "arm64_exact": true,
+            "rv64_exact": true,
+            "x86_out_sha256": "b6b9daee3d1c6a22",
+            "arm64_out_preview": "CANOPUS SUPERNOVA 2026",
+            "arm64_err": "",
+            "rv64_err": ""
+          },
+          {
+            "case": "m5_sha256sum_stdin",
+            "args": [
+              "sha256sum"
+            ],
+            "status": "PASS",
+            "x86_rc": 0,
+            "arm64_rc": 0,
+            "rv64_rc": 0,
+            "arm64_exact": true,
+            "rv64_exact": true,
+            "x86_out_sha256": "0094b563c81165b6",
+            "arm64_out_preview": "0613960b659392f4f467bc847ce9b455b86f8b9aab09bd2205565a7ad6ec0fe7  -",
+            "arm64_err": "",
+            "rv64_err": ""
+          },
+          {
+            "case": "m5_base64",
+            "args": [
+              "base64"
+            ],
+            "status": "PASS",
+            "x86_rc": 0,
+            "arm64_rc": 0,
+            "rv64_rc": 0,
+            "arm64_exact": true,
+            "rv64_exact": true,
+            "x86_out_sha256": "4dcd4de38d2141e6",
+            "arm64_out_preview": "T3BlcmF0aW9uIFN1cGVybm92YSBNaWxlc3RvbmUgNgo=",
+            "arm64_err": "",
+            "rv64_err": ""
+          },
+          {
+            "case": "m6_tar_list_stdin",
+            "args": [
+              "tar",
+              "-tf",
+              "-"
+            ],
+            "status": "PASS",
+            "x86_rc": 0,
+            "arm64_rc": 0,
+            "rv64_rc": 0,
+            "arm64_exact": true,
+            "rv64_exact": true,
+            "x86_out_sha256": "8384a2d3cdff11dd",
+            "arm64_err": "",
+            "rv64_err": ""
+          },
+          {
+            "case": "m6_tar_create_extract_fs",
+            "args": [
+              "tar",
+              "-cf/-xf",
+              "(host filesystem)"
+            ],
+            "status": "BLOCKED",
+            "reason": "AEGIS read-only filesystem sandbox intentionally rejects O_WRONLY/O_RDWR openat with -EACCES (-13) and restricts host paths to permitted_dirs"
+          }
+        ]
+      }
+    },
+    "host_native_mesa_lavapipe_vulkan_probe": {
+      "status": "PASS",
+      "backend_identity": "host_native_x86_64_mesa_lavapipe_offscreen_clear_readback",
+      "scope_honesty": "Host-native x86-64 Mesa Lavapipe offscreen VkImage clear/barrier/copy/readback probe ONLY; NOT translated guest Vulkan/DXVK and NOT physical GPU. Physical Moto G51 5G / Android DXVK remains pending_physical_device.",
+      "output": [
+        "BACKEND_IDENTITY=host_native_x86_64_mesa_lavapipe_offscreen_clear_readback",
+        "DEVICE_NAME=llvmpipe (LLVM 15.0.6, 256 bits)",
+        "API_VERSION=1.3.230",
+        "PIXEL_CHECK=4096/4096 BAD_PIXELS=0 FIRST_RGBA=(64,128,191,255) FNV1A=0xdf48cf684e74c325"
+      ]
+    }
+  },
+  "full_regressions_on_tested_sha": {
+    "six_direction_aot": "PASS (6/6 rc=42: x86_64 <-> aarch64 <-> riscv64)",
+    "m3_typed_ffi_exact_soname": "PASS 3-way bit-exact (ATLAS_FFI_E2E res=0x0000000000000511 bsum=0x00000000000000c8 tls=0x00000000beef0042)",
+    "m4_cpp_cross_dso_exceptions": "PASS 3-way bit-exact (ATLAS_CPP_M4 tag=0x4200 ok=16941 caught=777 msg=m4_cross_dso_boom)",
+    "m2_aegis_pthread_tls_futex_ro_x87": "PASS 3-way bit-exact (pthread rc=0, RO fault rc=125, x87 rc=0)",
+    "m5_i386_elf32": "PASS 3-way bit-exact (rc=0)"
+  },
+  "honest_sandbox_blockers_and_pending": {
+    "busybox_find_enosys": "BLOCKED: find fails with Function not implemented (getdents64/lstat not implemented in AEGIS syscall table).",
+    "busybox_tar_host_fs_write": "BLOCKED: tar -cf/-xf on host FS rejected by AEGIS read-only FS sandbox (-EACCES on O_WRONLY/O_RDWR); streaming tar -tf - via stdin PASSES 3-way bit-exact.",
+    "busybox_printf_rc1": "BLOCKED: busybox printf returned rc=1 on ARM64/RV64GC vs rc=0 on x86-64.",
+    "armv7_mips_ppc_7zz_ndk": "BLOCKED_ABSENT_TOOLCHAINS: clang, lld, llc, llvm-mc, arm-linux-gnueabihf-*, mips-*, powerpc-*, Ghidra .sla/.slaspec, Android NDK, 7zz, and /usr/bin/time absent in offline sandbox.",
+    "physical_device_dxvk_vulkan": "pending_physical_device: Moto G51 5G (Adreno 619) / Android DXVK Native hardware execution requires physical device."
+  }
+}

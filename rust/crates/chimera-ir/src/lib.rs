@@ -23,7 +23,7 @@ pub use abi::CallingConvention;
 pub use cpuid::{eval_cpuid, eval_xgetbv, VIRTUAL_XCR0};
 pub use f80::{F80Cmp, F80};
 pub use interp::{evaluate, EvalOptions, EvalResult};
-pub use ir::{
+pub use ir::{PureLeafAbi, 
     Atom, Block, ConstValue, Effect, ExternalStub, GuestGlobalImport, GuestPluginExport,
     GuestPluginModule, Key, ProcessEntry, Program, RegDecl, Segment, Stack, StubAbi, Terminator,
     Ty, VRegDecl, Value,

@@ -1220,3 +1220,114 @@ pub fn alu_flag_allowed(op: &str, flag: &str) -> bool {
         _ => false,
     }
 }
+
+
+/// Canonical ABI signature for a relocation-free pure leaf Chimera IR block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PureLeafAbi {
+    /// Registers read before being written in this block.
+    pub live_in_regs: Vec<String>,
+    /// Architectural flags read before being written in this block.
+    pub live_in_flags: Vec<String>,
+    /// ABI return registers written by this block (`rax`, `rdx`).
+    pub live_out_regs: Vec<String>,
+    /// Architectural flags with defined values at block exit.
+    pub defined_out_flags: Vec<String>,
+}
+
+impl Block {
+    /// Fail-closed check for a relocation-free pure leaf block suitable for SMT proof-gated reuse.
+    /// Returns `(PureLeafAbi, canonical_json)` with `key.pc` stripped for cross-ELF canonicalization,
+    /// or `None` if the block has memory ops, calls, syscalls, indirect flow, stack/PC dependence,
+    /// or unsupported effects.
+    pub fn pure_leaf_canonical_json(&self) -> Option<(PureLeafAbi, String)> {
+        match &self.terminator {
+            Terminator::Exit { .. } | Terminator::Ret { .. } => {}
+            _ => return None,
+        }
+        let mut live_in_regs = std::collections::BTreeSet::<String>::new();
+        let mut written_regs = std::collections::BTreeSet::<String>::new();
+        let mut live_in_flags = std::collections::BTreeSet::<String>::new();
+        let mut written_flags = std::collections::BTreeSet::<String>::new();
+        let mut defined_out_flags = std::collections::BTreeSet::<String>::new();
+
+        for eff in &self.effects {
+            match eff {
+                Effect::ReadReg { reg, .. } => {
+                    if !written_regs.contains(reg) {
+                        live_in_regs.insert(reg.clone());
+                    }
+                }
+                Effect::WriteReg { reg, .. } => {
+                    written_regs.insert(reg.clone());
+                }
+                Effect::ReadFlag { name, .. } => {
+                    if !written_flags.contains(name) {
+                        live_in_flags.insert(name.clone());
+                    }
+                }
+                Effect::WriteFlag { name, src } => {
+                    written_flags.insert(name.clone());
+                    if src.is_some() {
+                        defined_out_flags.insert(name.clone());
+                    } else {
+                        defined_out_flags.remove(name);
+                    }
+                }
+                Effect::Alu { alu, .. } => {
+                    if !matches!(
+                        alu.as_str(),
+                        "add" | "sub" | "and" | "or" | "xor" | "mul" | "shl" | "lshr" | "ashr"
+                    ) {
+                        return None;
+                    }
+                }
+                Effect::Cast { kind, .. } => {
+                    if !matches!(kind.as_str(), "trunc" | "zext" | "sext") {
+                        return None;
+                    }
+                }
+                Effect::Select { .. } | Effect::BoolNot { .. } => {}
+                _ => return None,
+            }
+        }
+
+        if live_in_regs.contains("rsp")
+            || live_in_regs.contains("rip")
+            || written_regs.contains("rsp")
+            || written_regs.contains("rip")
+        {
+            return None;
+        }
+        let live_out_regs: Vec<String> = written_regs
+            .iter()
+            .filter(|r| matches!(r.as_str(), "rax" | "rdx"))
+            .cloned()
+            .collect();
+        if live_out_regs.is_empty() {
+            return None;
+        }
+        let abi = PureLeafAbi {
+            live_in_regs: live_in_regs.into_iter().collect(),
+            live_in_flags: live_in_flags.into_iter().collect(),
+            live_out_regs,
+            defined_out_flags: defined_out_flags.into_iter().collect(),
+        };
+        let mut canon_blk = self.clone();
+        canon_blk.key = Key {
+            pc: 0,
+            context: Vec::new(),
+        };
+        #[derive(Serialize)]
+        struct CanonPayload<'a> {
+            abi: &'a PureLeafAbi,
+            block: &'a Block,
+        }
+        let json = serde_json::to_string(&CanonPayload {
+            abi: &abi,
+            block: &canon_blk,
+        })
+        .ok()?;
+        Some((abi, json))
+    }
+}

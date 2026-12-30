@@ -1067,6 +1067,8 @@ pub enum StubAbi {
     Sysv,
     /// Microsoft Win64 (`rcx, rdx, r8, r9`, `xmm0..xmm3`, 32B shadow space).
     Win64,
+    /// ARM64 AAPCS64 (`x0..x7`, `x30` link register).
+    Aapcs64,
 }
 
 /// External library stub resolved at runtime by a native ARM64 bridge.

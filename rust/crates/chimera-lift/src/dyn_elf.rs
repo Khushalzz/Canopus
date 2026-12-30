@@ -33,12 +33,13 @@ pub const GUEST_SO_ALIGN: u64 = 0x1_0000;
 pub const DEFAULT_PIE_BASE: u64 = 0x0040_0000;
 
 /// Canonical native-bridge shared library sonames.
-pub const BRIDGED_NATIVE_LIBS: [&str; 8] = [
+pub const BRIDGED_NATIVE_LIBS: [&str; 9] = [
     "libc.so.6",
     "libm.so.6",
     "libpthread.so.0",
     "libdl.so.2",
     "ld-linux-x86-64.so.2",
+    "ld-linux-aarch64.so.1",
     "libSDL2-2.0.so.0",
     "libSDL2_mixer-2.0.so.0",
     "libvulkan.so.1",
@@ -51,6 +52,7 @@ const ELFDATA2LSB: u8 = 1;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 62;
+const EM_AARCH64: u16 = 183;
 const SHN_UNDEF: u16 = 0;
 
 // Program header types.
@@ -102,6 +104,13 @@ pub const R_X86_64_DTPMOD64: u32 = 16;
 pub const R_X86_64_DTPOFF64: u32 = 17;
 pub const R_X86_64_TPOFF64: u32 = 18;
 pub const R_X86_64_IRELATIVE: u32 = 37;
+pub const R_AARCH64_NONE: u32 = 0;
+pub const R_AARCH64_ABS64: u32 = 257;
+pub const R_AARCH64_COPY: u32 = 1024;
+pub const R_AARCH64_GLOB_DAT: u32 = 1025;
+pub const R_AARCH64_JUMP_SLOT: u32 = 1026;
+pub const R_AARCH64_RELATIVE: u32 = 1027;
+pub const R_AARCH64_IRELATIVE: u32 = 1032;
 
 // Symbol binding and type.
 pub const STB_LOCAL: u8 = 0;
@@ -254,6 +263,7 @@ pub struct ElfRela {
 /// Parsed dynamic metadata for a single ELF64 x86-64 module.
 #[derive(Debug, Clone)]
 pub struct DynElfInfo {
+    pub e_machine: u16,
     pub is_shared_object: bool,
     pub entry_pc: u64,
     pub interp: Option<String>,
@@ -646,6 +656,7 @@ impl SysvHashTable {
 /// Raw parsed ELF64 module prior to relocation.
 struct RawDynModule {
     is_shared_object: bool,
+    e_machine: u16,
     e_entry: u64,
     ph_loads: Vec<(u64, u64, u64, u8, Vec<u8>)>, // (p_vaddr, p_memsz, p_align, flags, file_bytes)
     pt_dynamic: Option<(u64, u64)>,              // (p_offset, p_filesz)
@@ -806,9 +817,9 @@ fn parse_raw_elf64(bytes: &[u8]) -> Result<RawDynModule, DynElfError> {
         read_u16_le(bytes, 16).ok_or_else(|| DynElfError::InvalidElf("truncated e_type".into()))?;
     let e_machine = read_u16_le(bytes, 18)
         .ok_or_else(|| DynElfError::InvalidElf("truncated e_machine".into()))?;
-    if e_machine != EM_X86_64 {
+    if e_machine != EM_X86_64 && e_machine != EM_AARCH64 {
         return Err(DynElfError::Unsupported(format!(
-            "expected EM_X86_64 (62), got {e_machine}"
+            "expected EM_X86_64 (62) or EM_AARCH64 (183), got {e_machine}"
         )));
     }
     let is_shared_object = match e_type {
@@ -910,6 +921,7 @@ fn parse_raw_elf64(bytes: &[u8]) -> Result<RawDynModule, DynElfError> {
 
     Ok(RawDynModule {
         is_shared_object,
+        e_machine,
         e_entry,
         ph_loads,
         pt_dynamic,
@@ -1363,6 +1375,7 @@ fn parse_dyn_info_with_bias(
 
     Ok(DynElfInfo {
         is_shared_object: raw.is_shared_object,
+        e_machine: raw.e_machine,
         entry_pc: raw.e_entry.wrapping_add(load_bias),
         interp,
         soname,
@@ -1951,6 +1964,7 @@ pub fn resolve_dyn_closure(
     let mut unresolved_weak: Vec<String> = Vec::new();
     let mut weak_seen: BTreeSet<String> = BTreeSet::new();
     let mut next_stub_va = LINUX_DYN_STUB_BASE;
+    let root_is_aarch64 = modules[0].info.e_machine == EM_AARCH64;
 
     let alloc_stub = |sym: &ElfDynSym,
                       bridged: &[String],
@@ -1976,7 +1990,7 @@ pub fn resolve_dyn_closure(
         smap.insert(va, key);
         stubs.push(ExternalStub {
             stub_va: va,
-            abi: StubAbi::Sysv,
+            abi: if root_is_aarch64 { StubAbi::Aapcs64 } else { StubAbi::Sysv },
             library: lib,
             symbol: sym.name.clone(),
             arg_count,
@@ -2054,7 +2068,7 @@ pub fn resolve_dyn_closure(
             let reloc_va = rel.offset.wrapping_add(load_bias);
             match rel.r_type {
                 R_X86_64_NONE => {}
-                R_X86_64_RELATIVE => {
+                R_X86_64_RELATIVE | R_AARCH64_RELATIVE => {
                     let val = load_bias.wrapping_add(rel.addend as u64);
                     ensure_writable_and_write(
                         &mut modules[mod_idx].info.segments,
@@ -2063,7 +2077,7 @@ pub fn resolve_dyn_closure(
                         &val.to_le_bytes(),
                     )?;
                 }
-                R_X86_64_COPY => {
+                R_X86_64_COPY | R_AARCH64_COPY => {
                     if mod_idx != 0 {
                         return Err(DynElfError::UnsupportedRelocation {
                             module: mod_name,
@@ -2134,7 +2148,7 @@ pub fn resolve_dyn_closure(
                         });
                     }
                 }
-                R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT | R_X86_64_64 => {
+                R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT | R_X86_64_64 | R_AARCH64_GLOB_DAT | R_AARCH64_JUMP_SLOT | R_AARCH64_ABS64 => {
                     if rel.sym_idx == 0 {
                         let val = rel.addend as u64;
                         ensure_writable_and_write(
@@ -2169,7 +2183,7 @@ pub fn resolve_dyn_closure(
                         }
                         0
                     } else if !bridged_libraries.is_empty() {
-                        if rel.r_type == R_X86_64_GLOB_DAT && sym.sym_type == 1 {
+                        if (rel.r_type == R_X86_64_GLOB_DAT || rel.r_type == R_AARCH64_GLOB_DAT) && sym.sym_type == 1 {
                             let lib = infer_bridged_library(&sym, &bridged_libraries);
                             guest_imports.push(GuestGlobalImport {
                                 guest_va: reloc_va,
@@ -2185,7 +2199,7 @@ pub fn resolve_dyn_closure(
                             )?;
                             continue;
                         }
-                        if rel.r_type == R_X86_64_64 && rel.addend != 0 {
+                        if (rel.r_type == R_X86_64_64 || rel.r_type == R_AARCH64_ABS64) && rel.addend != 0 {
                             return Err(DynElfError::UnsupportedRelocation {
                                 module: mod_name,
                                 r_type: rel.r_type,
@@ -2208,7 +2222,7 @@ pub fn resolve_dyn_closure(
                         });
                     };
 
-                    let final_val = if rel.r_type == R_X86_64_64 && target_va != 0 {
+                    let final_val = if (rel.r_type == R_X86_64_64 || rel.r_type == R_AARCH64_ABS64) && target_va != 0 {
                         target_va.wrapping_add(rel.addend as u64)
                     } else {
                         target_va
@@ -2307,7 +2321,7 @@ pub fn resolve_dyn_closure(
                         &val.to_le_bytes(),
                     )?;
                 }
-                R_X86_64_IRELATIVE => {
+                R_X86_64_IRELATIVE | R_AARCH64_IRELATIVE => {
                     return Err(DynElfError::UnsupportedRelocation {
                         module: mod_name,
                         r_type: rel.r_type,
@@ -2438,7 +2452,7 @@ pub fn resolve_dyn_closure(
     }
 
     let image = LoadedImage {
-        format: BinaryFormat::Elf64X86_64,
+        format: if root_is_aarch64 { BinaryFormat::Elf64Aarch64 } else { BinaryFormat::Elf64X86_64 },
         entry_pc: modules[0].info.entry_pc,
         image_base: modules[0].min_va,
         segments: merged_segments,

@@ -2514,6 +2514,31 @@ static int aegis_path_has_magic_or_escape(const char *p) {
 /* Race-safe component-by-component walk anchored strictly inside CHIMERA_SANDBOX_RW_ROOT.
  * Returns 0 on success: *out_parent_fd is an owned fd (caller must close if *out_owned != 0),
  * and out_leaf holds the final single component (or "." for the directory itself). */
+/* M9 WS4: Kernel-enforced openat2 (RESOLVE_BENEATH|RESOLVE_NO_MAGICLINKS|RESOLVE_NO_SYMLINKS)
+ * with fail-closed fallback to O_NOFOLLOW openat only on ENOSYS. */
+typedef struct {
+    uint64_t flags;
+    uint64_t mode;
+    uint64_t resolve;
+} AegisOpenHow;
+
+static int aegis_openat2_confined(int dirfd, const char *rel, int flags, mode_t mode) {
+#if defined(__linux__)
+    AegisOpenHow how;
+    how.flags = (uint64_t)(unsigned int)(flags | O_CLOEXEC);
+    how.mode = (flags & (O_CREAT | 020000000)) ? (uint64_t)(mode & 07777U) : 0ULL;
+    how.resolve = 0x08ULL | 0x02ULL | 0x04ULL; /* RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS */
+    long fd = syscall(437L /* SYS_openat2 */, dirfd, rel, &how, (size_t)sizeof(how));
+    if (fd >= 0) return (int)fd;
+    if (errno == ENOSYS) {
+        return openat(dirfd, rel, flags | O_NOFOLLOW | O_CLOEXEC, mode);
+    }
+    return -1;
+#else
+    return openat(dirfd, rel, flags | O_NOFOLLOW | O_CLOEXEC, mode);
+#endif
+}
+
 static int aegis_vfs_resolve_rw(
     int64_t guest_dirfd,
     const char *path,
@@ -2583,11 +2608,11 @@ static int aegis_vfs_resolve_rw(
         }
         memcpy(comp, seg_start, seg_len);
         comp[seg_len] = '\0';
-        int next_fd = openat(cur_fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int next_fd = aegis_openat2_confined(cur_fd, comp, O_RDONLY | O_DIRECTORY, 0);
         if (next_fd < 0) {
             int e = errno;
             if (cur_owned) close(cur_fd);
-            if (e == ELOOP) return -13; /* EACCES: symlink traversal rejected */
+            if (e == ELOOP || e == EXDEV) return -13; /* EACCES: symlink/escape rejected */
             return -e;
         }
         if (cur_owned) close(cur_fd);

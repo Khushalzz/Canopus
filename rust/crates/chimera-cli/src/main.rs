@@ -203,6 +203,7 @@ fn run() -> Result<(), String> {
                 ))
             }
             "--allow-unimplemented-traps" => allow_traps = true,
+            "--emit-block-checkpoints" => std::env::set_var("CHIMERA_EMIT_BLOCK_CHECKPOINTS", "1"),
             "--json" => json_out = true,
             other => return Err(format!("unknown option: {other}")),
         }

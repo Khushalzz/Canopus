@@ -269,8 +269,9 @@ pub fn velocity_semantic_abi_hash(shell: &Program) -> u64 {
     let _ = std::fmt::write(
         &mut w,
         format_args!(
-            "lr={};regs={:?};vregs={:?};stubs={:?};gimps={:?};plugs={:?};fs={:#x}",
+            "lr={};bbckpt={};regs={:?};vregs={:?};stubs={:?};gimps={:?};plugs={:?};fs={:#x}",
             shell.linux_runtime,
+            std::env::var("CHIMERA_EMIT_BLOCK_CHECKPOINTS").as_deref() == Ok("1"),
             shell.registers,
             shell.vector_registers,
             shell.external_stubs,
@@ -480,6 +481,7 @@ struct RtFuncs {
     x87: FuncId,
     syscall: FuncId,
     dispatch_stub: FuncId,
+    checkpoint_bb: FuncId,
 }
 
 fn declare_rt_funcs(module: &mut ObjectModule) -> Result<RtFuncs, String> {
@@ -582,6 +584,7 @@ fn declare_rt_funcs(module: &mut ObjectModule) -> Result<RtFuncs, String> {
             Some(i64t),
         )?,
         dispatch_stub: decl("chimera_rt_dispatch_stub", &[i64t, i64t, i64t], Some(i64t))?,
+        checkpoint_bb: decl("chimera_rt_checkpoint_bb", &[i64t, i64t], None)?,
     })
 }
 
@@ -1967,6 +1970,7 @@ struct RtFuncRefs {
     x87: cranelift_codegen::ir::FuncRef,
     syscall: cranelift_codegen::ir::FuncRef,
     dispatch_stub: cranelift_codegen::ir::FuncRef,
+    checkpoint_bb: cranelift_codegen::ir::FuncRef,
 }
 
 fn import_rt_refs(
@@ -2004,6 +2008,7 @@ fn import_rt_refs(
         x87: module.declare_func_in_func(rt.x87, func),
         syscall: module.declare_func_in_func(rt.syscall, func),
         dispatch_stub: module.declare_func_in_func(rt.dispatch_stub, func),
+        checkpoint_bb: module.declare_func_in_func(rt.checkpoint_bb, func),
     }
 }
 
@@ -2166,10 +2171,15 @@ where
         LoweringMode::Modular { out_next_pc_ptr } => Some(out_next_pc_ptr),
     };
 
+    let emit_bb_ckpt = std::env::var("CHIMERA_EMIT_BLOCK_CHECKPOINTS").as_deref() == Ok("1");
     for &ir_blk in blocks {
         let clb = block_map[&ir_blk.key];
         b.switch_to_block(clb);
         let pc = ir_blk.key.pc;
+        if emit_bb_ckpt {
+            let pc_val = b.ins().iconst(types::I64, pc as i64);
+            b.ins().call(rt_refs.checkpoint_bb, &[vm_ptr, pc_val]);
+        }
         let mut temps: HashMap<u16, ClValue> = HashMap::new();
         let mut vtemps: HashMap<u16, StackSlot> = HashMap::new();
 

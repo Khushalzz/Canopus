@@ -351,6 +351,27 @@ typedef struct {
     writeln!(c, "#define CHIMERA_REG_RSP {rsp_idx}").unwrap();
     writeln!(c, "#define CHIMERA_REG_RDI {rdi_idx}").unwrap();
     writeln!(c, "#define CHIMERA_REG_RSI {rsi_idx}").unwrap();
+    for (macro_name, rname) in [
+        ("CHIMERA_TV_RAX", "rax"),
+        ("CHIMERA_TV_RBX", "rbx"),
+        ("CHIMERA_TV_RCX", "rcx"),
+        ("CHIMERA_TV_RDX", "rdx"),
+        ("CHIMERA_TV_RSI", "rsi"),
+        ("CHIMERA_TV_RDI", "rdi"),
+        ("CHIMERA_TV_RBP", "rbp"),
+        ("CHIMERA_TV_RSP", "rsp"),
+        ("CHIMERA_TV_R8", "r8"),
+        ("CHIMERA_TV_R9", "r9"),
+        ("CHIMERA_TV_R10", "r10"),
+        ("CHIMERA_TV_R11", "r11"),
+        ("CHIMERA_TV_R12", "r12"),
+        ("CHIMERA_TV_R13", "r13"),
+        ("CHIMERA_TV_R14", "r14"),
+        ("CHIMERA_TV_R15", "r15"),
+    ] {
+        let idx: i32 = reg_map.get(rname).map(|&v| v as i32).unwrap_or(-1);
+        writeln!(c, "#define {macro_name} {idx}").unwrap();
+    }
     c.push_str("int64_t chimera_guest_main(ChimeraVm *vm) { return chimera_guest_enter(vm, CHIMERA_ENTRY_PC); }\n");
 
     let seg_count = program.segments.len();
@@ -2822,6 +2843,98 @@ static void chimera_ckpt_init_once(void) {
         }
     }
     __atomic_store_n(&g_ckpt_inited, 1, __ATOMIC_RELEASE);
+}
+
+static int g_ckpt_all_pcs = 0;
+static uint64_t g_ckpt_mem_va = 0;
+static uint64_t g_ckpt_mem_len = 0;
+static uint64_t g_ckpt_entry_rsp = 0;
+static int g_ckpt_has_entry_rsp = 0;
+static uint64_t g_ckpt_seq = 0;
+static FILE *g_ckpt_fp = NULL;
+static int g_ckpt_ext_inited = 0;
+
+static void chimera_ckpt_ext_init(void) {
+    if (__atomic_load_n(&g_ckpt_ext_inited, __ATOMIC_ACQUIRE)) return;
+    chimera_ckpt_init_once();
+    const char *pcs = getenv("CHIMERA_CHECKPOINT_PCS");
+    if (pcs && (strcmp(pcs, "all") == 0 || strcmp(pcs, "*") == 0)) {
+        g_ckpt_all_pcs = 1;
+    }
+    const char *mem = getenv("CHIMERA_CHECKPOINT_MEM");
+    if (mem && mem[0]) {
+        char *colon = strchr(mem, ':');
+        if (colon) {
+            g_ckpt_mem_va = strtoull(mem, NULL, 0);
+            g_ckpt_mem_len = strtoull(colon + 1, NULL, 0);
+        }
+    }
+    const char *logp = getenv("CHIMERA_CHECKPOINT_LOG");
+    if (logp && logp[0]) {
+        g_ckpt_fp = fopen(logp, "w");
+    }
+    __atomic_store_n(&g_ckpt_ext_inited, 1, __ATOMIC_RELEASE);
+}
+
+void chimera_rt_checkpoint_bb(ChimeraVm *vm, uint64_t pc) {
+    chimera_ckpt_ext_init();
+    if (!g_ckpt_all_pcs && g_ckpt_pc_count == 0) return;
+    int hit = g_ckpt_all_pcs;
+    for (int i = 0; !hit && i < g_ckpt_pc_count; i++) {
+        if (g_ckpt_pcs[i] == pc) hit = 1;
+    }
+    if (!hit) return;
+    uint64_t rsp = (CHIMERA_TV_RSP >= 0) ? vm->regs[CHIMERA_TV_RSP][0] : 0ULL;
+    if (!g_ckpt_has_entry_rsp) {
+        g_ckpt_entry_rsp = rsp;
+        g_ckpt_has_entry_rsp = 1;
+    }
+    int64_t rsp_off = (int64_t)(rsp - g_ckpt_entry_rsp);
+    /* Map Chimera flags [CF, ZF, SF, OF, PF, AF] to real x86 RFLAGS bit positions */
+    static const uint32_t k_rflag_bits[6] = { 0x001U, 0x040U, 0x080U, 0x800U, 0x004U, 0x010U };
+    uint32_t rflags = 0U, flag_def = 0U;
+    for (int i = 0; i < 6; i++) {
+        if (vm->flags[i][1]) {
+            flag_def |= k_rflag_bits[i];
+            if (vm->flags[i][0]) rflags |= k_rflag_bits[i];
+        }
+    }
+    uint64_t mem_fnv = 14695981039346656037ULL;
+    if (g_ckpt_mem_va && g_ckpt_mem_len > 0 && g_ckpt_mem_len <= 65536ULL) {
+        uint8_t *mp = chimera_rt_host_ptr(vm, g_ckpt_mem_va, g_ckpt_mem_len, 0, pc);
+        if (mp) {
+            for (uint64_t i = 0; i < g_ckpt_mem_len; i++) {
+                mem_fnv ^= (uint64_t)mp[i];
+                mem_fnv *= 1099511628211ULL;
+            }
+        }
+    }
+    static const char *k_rnames[15] = {
+        "rax","rbx","rcx","rdx","rsi","rdi","rbp",
+        "r8","r9","r10","r11","r12","r13","r14","r15"
+    };
+    static const int k_ridxs[15] = {
+        CHIMERA_TV_RAX, CHIMERA_TV_RBX, CHIMERA_TV_RCX, CHIMERA_TV_RDX,
+        CHIMERA_TV_RSI, CHIMERA_TV_RDI, CHIMERA_TV_RBP,
+        CHIMERA_TV_R8, CHIMERA_TV_R9, CHIMERA_TV_R10, CHIMERA_TV_R11,
+        CHIMERA_TV_R12, CHIMERA_TV_R13, CHIMERA_TV_R14, CHIMERA_TV_R15
+    };
+    FILE *out = g_ckpt_fp ? g_ckpt_fp : stderr;
+    uint64_t seq = g_ckpt_seq++;
+    fprintf(out, "{\"seq\":%llu,\"pc\":\"0x%llx\",\"rsp_off\":%lld,\"rflags\":%u,\"flag_def\":%u,\"mem_fnv\":\"0x%016llx\",\"regs\":{",
+            (unsigned long long)seq, (unsigned long long)pc, (long long)rsp_off,
+            rflags, flag_def, (unsigned long long)mem_fnv);
+    for (int i = 0; i < 15; i++) {
+        uint64_t v = (k_ridxs[i] >= 0) ? (vm->regs[k_ridxs[i]][0] & vm->regs[k_ridxs[i]][1]) : 0ULL;
+        fprintf(out, "%s\"%s\":\"0x%016llx\"", i ? "," : "", k_rnames[i], (unsigned long long)v);
+    }
+    fprintf(out, "},\"reg_def\":{");
+    for (int i = 0; i < 15; i++) {
+        uint64_t d = (k_ridxs[i] >= 0) ? vm->regs[k_ridxs[i]][1] : 0ULL;
+        fprintf(out, "%s\"%s\":\"0x%016llx\"", i ? "," : "", k_rnames[i], (unsigned long long)d);
+    }
+    fprintf(out, "}}\n");
+    fflush(out);
 }
 
 void chimera_rt_checkpoint_check(ChimeraVm *vm, uint64_t pc, uint64_t tag) {

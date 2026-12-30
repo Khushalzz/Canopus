@@ -30,6 +30,7 @@ extern "C" {
 
 #define CHIMERA_ABI_SYSV  0U
 #define CHIMERA_ABI_WIN64 1U
+#define CHIMERA_ABI_AAPCS64 2U
 
 /* Guest register indices match cranelift_backend.rs declaration order (rax=0..r15=15). */
 enum {
@@ -110,6 +111,7 @@ void     chimera_rt_push64(ChimeraVm *vm, uint64_t reg_idx, uint64_t val, uint64
 int      chimera_rt_register_host_region(ChimeraVm *vm, uint64_t base, uint64_t len, uint8_t flags, uint16_t tag);
 void     chimera_rt_unregister_host_region(ChimeraVm *vm, uint64_t base);
 uint8_t *chimera_rt_host_ptr(ChimeraVm *vm, uint64_t addr, uint64_t len, int write, uint64_t pc);
+uint8_t *chimera_rt_try_host_ptr(ChimeraVm *vm, uint64_t addr, uint64_t len, int write);
 uint64_t chimera_rt_alloc_arena(ChimeraVm *vm, uint64_t size, uint64_t align);
 char    *chimera_rt_copy_cstr(ChimeraVm *vm, uint64_t addr, char *dst, size_t max_len, uint64_t pc);
 uint32_t chimera_rt_seg_count(void);

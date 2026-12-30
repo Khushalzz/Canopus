@@ -138,7 +138,7 @@ int chimera_sdl2_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
 }
 
 __attribute__((weak))
-int chimera_vulkan_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, uint64_t *next_pc_out) {
+__attribute__((weak)) int chimera_vulkan_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, uint64_t *next_pc_out) {
     (void)vm;
     (void)stub;
     (void)pc;
@@ -2633,10 +2633,16 @@ int chimera_host_thunk(ChimeraVm *vm, const ChimeraExtStub *stub, uint64_t pc, u
     if (!vm || !stub || !stub->symbol || !next_pc_out) {
         return 0;
     }
+    const char *lib = stub->library ? stub->library : "";
+    if (stub->abi == CHIMERA_ABI_AAPCS64) {
+        if (strncmp(lib, "libvulkan", 9) == 0) {
+            return chimera_vulkan_thunk(vm, stub, pc, next_pc_out);
+        }
+        return 0;
+    }
     if (stub->abi != CHIMERA_ABI_SYSV) {
         return 0;
     }
-    const char *lib = stub->library ? stub->library : "";
     if (strncmp(lib, "libSDL2", 7) == 0) {
         return chimera_sdl2_thunk(vm, stub, pc, next_pc_out);
     }

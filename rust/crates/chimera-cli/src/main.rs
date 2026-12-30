@@ -375,6 +375,20 @@ fn run() -> Result<(), String> {
                     link_opts.extra_libs.push("dl".to_string());
                 }
             }
+            let has_vulkan_stubs = resolved
+                .external_stubs
+                .iter()
+                .any(|s| s.library.starts_with("libvulkan"));
+            if has_vulkan_stubs {
+                let repo_vk_bridge = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../../runtime/linux/chimera_vulkan_bridge.c");
+                if repo_vk_bridge.exists() {
+                    link_opts.extra_c_files.push(repo_vk_bridge);
+                }
+                if !link_opts.extra_libs.iter().any(|l| l == "dl") {
+                    link_opts.extra_libs.push("dl".to_string());
+                }
+            }
         }
         (
             resolved.image,

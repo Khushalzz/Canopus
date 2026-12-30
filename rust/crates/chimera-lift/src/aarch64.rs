@@ -426,11 +426,8 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                         if visited.insert(cont.clone()) {
                             queue.push_back(cont.clone());
                         }
-                        break Terminator::DynamicCall {
-                            target,
-                            continuation: cont,
-                            stack_reg: "sp".into(),
-                        };
+                        write_x(&mut gb, 30, Atom::int(next_pc, 64), false);
+                        break Terminator::Goto { target };
                     }
                     let mut callee_ctx = key.context.clone();
                     callee_ctx.push(next_pc);
@@ -552,9 +549,10 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                 if op == 0xd65f_0000 {
                     // RET
                     if cfg.dynamic_calls {
-                        break Terminator::DynamicRet {
+                        let target = read_x(&mut gb, rn, 64, false);
+                        break Terminator::IndirectJump {
+                            target,
                             allowed: Vec::new(),
-                            stack_reg: "sp".into(),
                         };
                     }
                     if let Some(&expected) = key.context.last() {
@@ -597,10 +595,9 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                         if visited.insert(cont.clone()) {
                             queue.push_back(cont.clone());
                         }
-                        break Terminator::IndirectCall {
+                        write_x(&mut gb, 30, Atom::int(next_pc, 64), false);
+                        break Terminator::IndirectJump {
                             target,
-                            continuation: cont,
-                            stack_reg: "sp".into(),
                             allowed: Vec::new(),
                         };
                     }
@@ -614,8 +611,9 @@ pub fn lift_aarch64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult,
                 let immlo = ((insn >> 29) & 3) as u64;
                 let immhi = ((insn >> 5) & 0x7ffff) as u64;
                 let imm = sext((immhi << 2) | immlo, 21);
+                let offset = if is_page { imm.wrapping_shl(12) } else { imm };
                 let base = if is_page { pc & !0xfff } else { pc };
-                let value = base.wrapping_add(imm as u64);
+                let value = base.wrapping_add(offset as u64);
                 let rd = (insn & 31) as u8;
                 write_x(&mut gb, rd, Atom::int(value, 64), false);
                 pc = next_pc;

@@ -77,6 +77,7 @@ pub fn emit_runtime_c(program: &Program, reg_map: &HashMap<String, usize>) -> St
 #define CHIMERA_PF_R 4U
 #define CHIMERA_ABI_SYSV  0U
 #define CHIMERA_ABI_WIN64 1U
+#define CHIMERA_ABI_AAPCS64 2U
 
 typedef struct {
     uint64_t base;
@@ -325,6 +326,7 @@ typedef struct {
             let abi_id = match s.abi {
                 StubAbi::Sysv => 0u8,
                 StubAbi::Win64 => 1u8,
+                StubAbi::Aapcs64 => 2u8,
             };
             let lib = s.library.replace('\\', "\\\\").replace('"', "\\\"");
             let sym = s.symbol.replace('\\', "\\\\").replace('"', "\\\"");
@@ -663,6 +665,60 @@ void chimera_rt_unregister_host_region(ChimeraVm *vm, uint64_t base) {
 
 uint8_t *chimera_rt_host_ptr(ChimeraVm *vm, uint64_t addr, uint64_t len, int write, uint64_t pc) {
     return chimera_map_checked(vm, addr, len, write, pc);
+}
+
+uint8_t *chimera_rt_try_host_ptr(ChimeraVm *vm, uint64_t addr, uint64_t len, int write) {
+    if (len == 0 || addr + len < addr) return NULL;
+#if CHIMERA_HAS_STACK
+    if (addr >= CHIMERA_STACK_BASE && (addr - CHIMERA_STACK_BASE) + len <= CHIMERA_STACK_SIZE) {
+        uint64_t off = addr - CHIMERA_STACK_BASE;
+        if (write) {
+            memset(chimera_stack_def + off, 1, (size_t)len);
+        } else {
+            for (uint64_t i = 0; i < len; i++) {
+                if (!chimera_stack_def[off + i]) return NULL;
+            }
+        }
+        return chimera_stack_mem + off;
+    }
+#endif
+    for (int i = 0; i < CHIMERA_SEG_COUNT; i++) {
+        uint64_t lo = chimera_segs[i].vaddr;
+        uint64_t sz = chimera_segs[i].memsz;
+        if (addr >= lo && (addr - lo) + len <= sz) {
+            uint8_t need = write ? 2 : 4;
+            if ((chimera_segs[i].flags & need) == 0) return NULL;
+            return chimera_segs[i].data + (addr - lo);
+        }
+    }
+    uint8_t *arena = __atomic_load_n(&g_chimera_arena_mem, __ATOMIC_ACQUIRE);
+    uint64_t used  = __atomic_load_n(&g_chimera_arena_used, __ATOMIC_ACQUIRE);
+    if (!arena && vm && vm->arena_mem) {
+        arena = vm->arena_mem;
+        used  = vm->arena_used;
+    }
+    if (arena && addr >= CHIMERA_ARENA_BASE && (addr - CHIMERA_ARENA_BASE) + len <= used) {
+        uint64_t first_pg = (addr - CHIMERA_ARENA_BASE) >> 12;
+        uint64_t last_pg  = ((addr + len - 1ULL) - CHIMERA_ARENA_BASE) >> 12;
+        uint8_t need = write ? 2U : 1U;
+        for (uint64_t pidx = first_pg; pidx <= last_pg && pidx < AEGIS_ARENA_PAGES; pidx++) {
+            uint8_t prot = __atomic_load_n(&g_aegis_arena_prot[pidx], __ATOMIC_ACQUIRE);
+            if (prot == 0xFFU || (prot & need) == 0U) return NULL;
+        }
+        return arena + (addr - CHIMERA_ARENA_BASE);
+    }
+    uint32_t rcount = __atomic_load_n(&g_chimera_host_region_count, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < rcount; i++) {
+        if (!__atomic_load_n(&g_chimera_host_regions[i].active, __ATOMIC_ACQUIRE)) continue;
+        uint64_t lo = g_chimera_host_regions[i].base;
+        uint64_t sz = g_chimera_host_regions[i].len;
+        if (addr >= lo && (addr - lo) + len <= sz) {
+            uint8_t need = write ? 2 : 4;
+            if ((g_chimera_host_regions[i].flags & need) == 0) return NULL;
+            return (uint8_t *)(uintptr_t)addr;
+        }
+    }
+    return NULL;
 }
 
 uint64_t chimera_rt_alloc_arena(ChimeraVm *vm, uint64_t size, uint64_t align) {

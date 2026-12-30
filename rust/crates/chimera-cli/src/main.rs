@@ -411,6 +411,154 @@ fn run() -> Result<(), String> {
         )
     };
 
+    let mut preflight_key_opt: Option<String> = None;
+    let mut preflight_corrupt_recovered = false;
+    let is_x86_guest_pre = matches!(
+        image.format,
+        chimera_lift::BinaryFormat::Elf64X86_64
+            | chimera_lift::BinaryFormat::Elf32X86
+            | chimera_lift::BinaryFormat::Pe32PlusX86_64
+            | chimera_lift::BinaryFormat::Pe32X86
+    );
+    let can_preflight = matches!(backend, Backend::Cranelift)
+        && matches!(lift_mode, LiftMode::Recursive)
+        && emit_ir.is_none()
+        && emit_obj.is_none()
+        && emit_asm.is_none()
+        && is_x86_guest_pre
+        && (force_streaming || max_blocks > 16_384);
+    if can_preflight {
+        if let (Some(cdir), Some(out_path), Some(compiler)) = (&cache_dir, &output, &cc) {
+            let t_pre = std::time::Instant::now();
+            let emit_ckpts = std::env::var("CHIMERA_EMIT_BLOCK_CHECKPOINTS").as_deref() == Ok("1");
+            let pre_guest_isa = match image.format {
+                chimera_lift::BinaryFormat::Elf64X86_64 => {
+                    chimera_codegen::IsaProfile::x86_64_linux().cache_tag()
+                }
+                chimera_lift::BinaryFormat::Elf32X86 => {
+                    chimera_codegen::IsaProfile::i386_linux().cache_tag()
+                }
+                chimera_lift::BinaryFormat::Pe32PlusX86_64 => {
+                    chimera_codegen::IsaProfile::x86_64_pe().cache_tag()
+                }
+                chimera_lift::BinaryFormat::Pe32X86 => {
+                    chimera_codegen::IsaProfile::i386_pe().cache_tag()
+                }
+                chimera_lift::BinaryFormat::Elf64Aarch64 => {
+                    chimera_codegen::IsaProfile::aarch64_linux().cache_tag()
+                }
+                chimera_lift::BinaryFormat::Elf64Riscv64 => {
+                    chimera_codegen::IsaProfile::riscv64_linux().cache_tag()
+                }
+            };
+            let pre_key = cache::compute_preflight_alias_key(&cache::PreflightAliasInputs {
+                raw_binary: &raw,
+                target: &target,
+                guest_isa: &pre_guest_isa,
+                android,
+                do_opt,
+                emit_block_checkpoints: emit_ckpts,
+                region_budget,
+                lift_mode: "recursive",
+                recover_seeds,
+                dynamic_elf,
+                allow_traps,
+                max_blocks,
+                extra_seeds: &extra_seeds,
+                lib_paths: &lib_paths,
+                dll_dirs: &dll_dirs,
+                plugin_dsos: &plugin_dsos,
+                host_bridge_libs: &host_bridge_libs,
+                compiler,
+                link_opts: &link_opts,
+            });
+            if let Some(pkey) = pre_key {
+                let abs_out = if out_path.is_absolute() {
+                    out_path.clone()
+                } else {
+                    env::current_dir()
+                        .map_err(|e| e.to_string())?
+                        .join(out_path)
+                };
+                match cache::try_install_preflight_alias(
+                    cdir,
+                    &pkey,
+                    &abs_out,
+                    native_target,
+                    link_opts.shared_lib,
+                ) {
+                    (cache::ExeCacheLookup::Hit, summary_opt) => {
+                        let preflight_ms = t_pre.elapsed().as_millis() as u64;
+                        if json_out {
+                            let blocks = summary_opt
+                                .as_ref()
+                                .and_then(|v| v.get("blocks"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            let regions = summary_opt
+                                .as_ref()
+                                .and_then(|v| v.get("regions"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            let fmt_lbl = match image.format {
+                                chimera_lift::BinaryFormat::Elf32X86 => "elf32-i386",
+                                chimera_lift::BinaryFormat::Pe32X86 => "pe32-i386",
+                                chimera_lift::BinaryFormat::Pe32PlusX86_64 => "pe32+",
+                                chimera_lift::BinaryFormat::Elf64Aarch64 => "elf64-aarch64",
+                                chimera_lift::BinaryFormat::Elf64Riscv64 => "elf64-riscv64",
+                                chimera_lift::BinaryFormat::Elf64X86_64 => "elf64-x86_64",
+                            };
+                            println!(
+                                "{}",
+                                json!({
+                                    "ok": true,
+                                    "streaming": true,
+                                    "format": fmt_lbl,
+                                    "backend": backend.as_str(),
+                                    "target": target,
+                                    "destination_arch": native_target.arch_label(),
+                                    "target_triple": native_target.cranelift_triple(),
+                                    "blocks": blocks,
+                                    "regions": regions,
+                                    "cache_hit": true,
+                                    "exe_cache_hit": true,
+                                    "preflight_alias_hit": true,
+                                    "exe_corrupt_recovered": false,
+                                    "velocity": {
+                                        "preflight_ms": preflight_ms,
+                                        "discover_ms": 0,
+                                        "partition_ms": 0,
+                                        "compile_ms": 0,
+                                        "link_ms": 0,
+                                        "region_cache_hits": 0,
+                                        "region_cache_misses": 0,
+                                        "corrupt_cache_recoveries": 0,
+                                        "exe_cache_hit": true,
+                                        "preflight_alias_hit": true,
+                                        "exe_corrupt_recovered": false,
+                                        "jobs": jobs,
+                                        "spilled_object_bytes": 0,
+                                        "peak_rss_kib": chimera_codegen::read_peak_rss_kib(),
+                                        "cgroup_memory_bytes": chimera_codegen::read_cgroup_memory_bytes(),
+                                    },
+                                    "dispatch_entries": blocks,
+                                })
+                            );
+                        }
+                        return Ok(());
+                    }
+                    (cache::ExeCacheLookup::CorruptRecovered, _) => {
+                        preflight_corrupt_recovered = true;
+                        preflight_key_opt = Some(pkey);
+                    }
+                    (cache::ExeCacheLookup::Miss, _) => {
+                        preflight_key_opt = Some(pkey);
+                    }
+                }
+            }
+        }
+    }
+
     let mut pic_jump_tables = 0usize;
     let mut recovered_seed_count = 0usize;
     if recover_seeds {
@@ -580,6 +728,20 @@ fn run() -> Result<(), String> {
                         );
                     }
                 }
+                if let (Some(cdir), Some(ekey), Some(pkey)) =
+                    (&cache_dir, &exe_key, &preflight_key_opt)
+                {
+                    let _ = cache::publish_preflight_alias(
+                        cdir,
+                        pkey,
+                        ekey,
+                        &abs_out,
+                        json!({
+                            "blocks": all_keys.len(),
+                            "regions": artifact.region_count,
+                        }),
+                    );
+                }
                 link_ms = t_link.elapsed().as_millis() as u64;
             } else {
                 fs::write(out_path, &artifact.object_bytes).map_err(|e| e.to_string())?;
@@ -604,6 +766,8 @@ fn run() -> Result<(), String> {
                     "regions": artifact.region_count,
                     "cache_hit": (v.cache_misses == 0 && v.cache_hits > 0) || exe_cache_hit,
                     "exe_cache_hit": exe_cache_hit,
+                    "preflight_alias_hit": false,
+                    "preflight_corrupt_recovered": preflight_corrupt_recovered,
                     "exe_corrupt_recovered": exe_corrupt_recovered,
                     "velocity": {
                         "discover_ms": discover_ms,

@@ -344,9 +344,13 @@ typedef struct {
     let rax_idx = reg_map.get("rax").copied().unwrap_or(0);
     let rsp_idx = reg_map.get("rsp").copied().unwrap_or(4);
     let rdx_idx = reg_map.get("rdx").copied().unwrap_or(2);
+    let rdi_idx = reg_map.get("rdi").copied().unwrap_or(7);
+    let rsi_idx = reg_map.get("rsi").copied().unwrap_or(6);
     writeln!(c, "#define CHIMERA_REG_RAX {rax_idx}").unwrap();
     writeln!(c, "#define CHIMERA_REG_RDX {rdx_idx}").unwrap();
     writeln!(c, "#define CHIMERA_REG_RSP {rsp_idx}").unwrap();
+    writeln!(c, "#define CHIMERA_REG_RDI {rdi_idx}").unwrap();
+    writeln!(c, "#define CHIMERA_REG_RSI {rsi_idx}").unwrap();
     c.push_str("int64_t chimera_guest_main(ChimeraVm *vm) { return chimera_guest_enter(vm, CHIMERA_ENTRY_PC); }\n");
 
     let seg_count = program.segments.len();
@@ -2793,9 +2797,68 @@ static int64_t aegis_clone_thread(
     return aegis_clone_thread_ex(parent, flags, child_stack, ptid, ctid, tls, pc, next_pc, 0);
 }
 
+/* Opt-in reusable guest-PC differential state/memory checkpointing (M7 PROMETHEUS).
+ * Enabled ONLY when CHIMERA_CHECKPOINT_PCS=0x...,0x... or CHIMERA_CHECKPOINT_SYSCALLS=1 is set. */
+static int      g_ckpt_inited = 0;
+static int      g_ckpt_all_sys = 0;
+static uint64_t g_ckpt_pcs[32];
+static int      g_ckpt_pc_count = 0;
+
+static void chimera_ckpt_init_once(void) {
+    if (__atomic_load_n(&g_ckpt_inited, __ATOMIC_ACQUIRE)) return;
+    const char *all = getenv("CHIMERA_CHECKPOINT_SYSCALLS");
+    if (all && all[0] == '1') g_ckpt_all_sys = 1;
+    const char *pcs = getenv("CHIMERA_CHECKPOINT_PCS");
+    if (pcs && pcs[0]) {
+        const char *p = pcs;
+        while (*p && g_ckpt_pc_count < 32) {
+            while (*p == ' ' || *p == ',') p++;
+            if (!*p) break;
+            char *end = NULL;
+            uint64_t v = strtoull(p, &end, 0);
+            if (end == p) break;
+            g_ckpt_pcs[g_ckpt_pc_count++] = v;
+            p = end;
+        }
+    }
+    __atomic_store_n(&g_ckpt_inited, 1, __ATOMIC_RELEASE);
+}
+
+void chimera_rt_checkpoint_check(ChimeraVm *vm, uint64_t pc, uint64_t tag) {
+    chimera_ckpt_init_once();
+    if (!g_ckpt_all_sys && g_ckpt_pc_count == 0) return;
+    int hit = g_ckpt_all_sys;
+    for (int i = 0; !hit && i < g_ckpt_pc_count; i++) {
+        if (g_ckpt_pcs[i] == pc) hit = 1;
+    }
+    if (!hit) return;
+    uint32_t fbits = 0;
+    for (int i = 0; i < 6; i++) {
+        if (vm->flags[i][0]) fbits |= (1U << i);
+    }
+    uint64_t rsp = vm->regs[CHIMERA_REG_RSP][0];
+    uint64_t stk_fnv = 14695981039346656037ULL;
+    uint8_t *sp_host = chimera_rt_host_ptr(vm, rsp, 64, 0, pc);
+    if (sp_host) {
+        for (int i = 0; i < 64; i++) {
+            stk_fnv ^= (uint64_t)sp_host[i];
+            stk_fnv *= 1099511628211ULL;
+        }
+    }
+    fprintf(stderr,
+        "[CHIMERA_CKPT] pc=0x%llx tag=%llu rax=0x%llx rdi=0x%llx rsi=0x%llx rdx=0x%llx rsp=0x%llx flags=0x%02x stk_fnv=0x%016llx\n",
+        (unsigned long long)pc, (unsigned long long)tag,
+        (unsigned long long)vm->regs[CHIMERA_REG_RAX][0],
+        (unsigned long long)vm->regs[CHIMERA_REG_RDI][0],
+        (unsigned long long)vm->regs[CHIMERA_REG_RSI][0],
+        (unsigned long long)vm->regs[CHIMERA_REG_RDX][0],
+        (unsigned long long)rsp, fbits, (unsigned long long)stk_fnv);
+}
+
 int64_t chimera_rt_syscall(ChimeraVm *vm, uint64_t svc_id, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t pc, uint64_t next_pc) {
     (void)next_pc;
     (void)a4; (void)a5; (void)a6;
+    chimera_rt_checkpoint_check(vm, pc, svc_id);
     switch (svc_id) {
         case 1: { /* write(fd, buf, len) */
             int hfd = chimera_host_fd(vm, a0);

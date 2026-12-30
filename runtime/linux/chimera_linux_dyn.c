@@ -106,6 +106,10 @@ extern void chimera_plugin_sync_writable(uint64_t min_va, uint64_t max_va, uint6
 #define CHIMERA_DL_HANDLE_BASE 0x0000000077000001ULL
 #define CHIMERA_MAX_PLUGINS    64U
 static uint32_t g_plugin_refcounts[CHIMERA_MAX_PLUGINS];
+static uint8_t  g_plugin_global[CHIMERA_MAX_PLUGINS];
+static pthread_mutex_t g_atlas_plugin_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_plugin_reload_gen[64];
+
 static uint8_t *g_plugin_snaps[CHIMERA_MAX_PLUGINS];
 static size_t   g_plugin_snap_lens[CHIMERA_MAX_PLUGINS];
 static char     g_dlerror_msg[256];
@@ -209,6 +213,8 @@ static _Thread_local uint64_t g_tls_values[CHIMERA_MAX_TLS_KEYS];
 static _Thread_local uint32_t g_tls_gens[CHIMERA_MAX_TLS_KEYS];
 #define CHIMERA_MAX_DYN_TLS_MODS 64U
 static _Thread_local uint64_t g_dyn_tls_blocks[CHIMERA_MAX_DYN_TLS_MODS];
+static _Thread_local uint64_t t_dyn_tls_blocks[CHIMERA_MAX_DYN_TLS_MODS];
+static _Thread_local uint32_t t_dyn_tls_gen[CHIMERA_MAX_DYN_TLS_MODS];
 
 static uint64_t chimera_tls_errno_va(ChimeraVm *vm) {
     if (!g_tls_errno_registered) {
@@ -2170,24 +2176,45 @@ static int dispatch_libc_or_libm(
     if (strcmp(sym, "__tls_get_addr") == 0) {
         uint64_t ti_module = chimera_rt_load(vm, a0, 8, pc);
         uint64_t ti_offset = chimera_rt_load(vm, a0 + 8ULL, 8, pc);
-        uint32_t nplugs = (&chimera_plugin_module_count != NULL) ? chimera_plugin_module_count : 0U;
-        for (uint32_t i = 0; i < nplugs; i++) {
-            if (chimera_plugin_modules[i].tls_modid == ti_module && chimera_plugin_modules[i].tls_va != 0ULL) {
-                sysv_set_ret_u64(vm, chimera_plugin_modules[i].tls_va + ti_offset);
-                return 1;
-            }
-        }
         if (ti_module >= CHIMERA_MAX_DYN_TLS_MODS) {
             chimera_rt_fault(125, pc, "__tls_get_addr module id out of range");
             return 1;
         }
-        if (g_dyn_tls_blocks[ti_module] == 0) {
+        uint32_t nplugs = (&chimera_plugin_module_count != NULL) ? chimera_plugin_module_count : 0U;
+        for (uint32_t i = 0; i < nplugs; i++) {
+            if (chimera_plugin_modules[i].tls_modid == ti_module && chimera_plugin_modules[i].tls_va != 0ULL) {
+                uint32_t cur_gen = (i < 64U) ? (g_plugin_reload_gen[i] + 1U) : 1U;
+                if (t_dyn_tls_blocks[ti_module] == 0ULL || t_dyn_tls_gen[ti_module] != cur_gen) {
+                    uint64_t sz = chimera_plugin_modules[i].tls_memsz;
+                    if (sz < 4096ULL) sz = 4096ULL;
+                    pthread_mutex_lock(&g_atlas_plugin_lock);
+                    uint64_t blk = chimera_rt_alloc_arena(vm, sz, 64ULL);
+                    uint8_t *dst = chimera_rt_host_ptr(vm, blk, sz, 1, pc);
+                    if (dst) {
+                        memset(dst, 0, (size_t)sz);
+                        uint64_t csz = chimera_plugin_modules[i].tls_memsz;
+                        if (csz > 0ULL) {
+                            uint8_t *src = chimera_rt_host_ptr(vm, chimera_plugin_modules[i].tls_va, csz, 0, pc);
+                            if (src) memcpy(dst, src, (size_t)csz);
+                        }
+                    }
+                    pthread_mutex_unlock(&g_atlas_plugin_lock);
+                    t_dyn_tls_blocks[ti_module] = blk;
+                    t_dyn_tls_gen[ti_module] = cur_gen;
+                }
+                sysv_set_ret_u64(vm, t_dyn_tls_blocks[ti_module] + ti_offset);
+                return 1;
+            }
+        }
+        if (t_dyn_tls_blocks[ti_module] == 0ULL) {
+            pthread_mutex_lock(&g_atlas_plugin_lock);
             uint64_t blk = chimera_rt_alloc_arena(vm, 4096ULL, 64ULL);
             uint8_t *hp = chimera_rt_host_ptr(vm, blk, 4096ULL, 1, pc);
             if (hp) memset(hp, 0, 4096U);
-            g_dyn_tls_blocks[ti_module] = blk;
+            pthread_mutex_unlock(&g_atlas_plugin_lock);
+            t_dyn_tls_blocks[ti_module] = blk;
         }
-        sysv_set_ret_u64(vm, g_dyn_tls_blocks[ti_module] + ti_offset);
+        sysv_set_ret_u64(vm, t_dyn_tls_blocks[ti_module] + ti_offset);
         return 1;
     }
     if (strcmp(sym, "_dl_find_object") == 0) {
@@ -2336,12 +2363,19 @@ static int dispatch_libc_or_libm(
             return 1;
         }
         uint32_t idx = (uint32_t)found;
-        g_plugin_refcounts[idx]++;
-        if (g_plugin_refcounts[idx] == 1U) {
+        pthread_mutex_lock(&g_atlas_plugin_lock);
+        uint32_t new_rc = ++g_plugin_refcounts[idx];
+        if ((a1 & 0x100ULL) != 0ULL) {
+            g_plugin_global[idx] = 1U;
+        }
+        int run_init = (new_rc == 1U);
+        if (run_init && chimera_plugin_sync_writable) {
             const ChimeraPluginModule *m = &chimera_plugin_modules[idx];
-            if (chimera_plugin_sync_writable) {
-                chimera_plugin_sync_writable(m->min_va, m->max_va, m->tls_va, m->tls_memsz, &g_plugin_snaps[idx], &g_plugin_snap_lens[idx], 0);
-            }
+            chimera_plugin_sync_writable(m->min_va, m->max_va, m->tls_va, m->tls_memsz, &g_plugin_snaps[idx], &g_plugin_snap_lens[idx], 0);
+        }
+        pthread_mutex_unlock(&g_atlas_plugin_lock);
+        if (run_init) {
+            const ChimeraPluginModule *m = &chimera_plugin_modules[idx];
             for (uint32_t k = 0; k < m->init_count; k++) {
                 if (m->init_array[k] != 0ULL) {
                     chimera_guest_call_sysv(vm, m->init_array[k], 0, NULL);
@@ -2355,17 +2389,6 @@ static int dispatch_libc_or_libm(
     if (strcmp(sym, "dlsym") == 0 || strcmp(sym, "dlvsym") == 0) {
         uint32_t nmods = (&chimera_plugin_module_count != NULL) ? chimera_plugin_module_count : 0U;
         if (nmods > CHIMERA_MAX_PLUGINS) nmods = CHIMERA_MAX_PLUGINS;
-        if (a0 < CHIMERA_DL_HANDLE_BASE || (a0 - CHIMERA_DL_HANDLE_BASE) >= (uint64_t)nmods) {
-            atlas_set_dlerror("dlsym: invalid plugin handle");
-            sysv_set_ret_u64(vm, 0ULL);
-            return 1;
-        }
-        uint32_t idx = (uint32_t)(a0 - CHIMERA_DL_HANDLE_BASE);
-        if (g_plugin_refcounts[idx] == 0U) {
-            atlas_set_dlerror("dlsym: plugin module is closed");
-            sysv_set_ret_u64(vm, 0ULL);
-            return 1;
-        }
         char qsym[256];
         char qver[128];
         chimera_rt_copy_cstr(vm, a1, qsym, sizeof(qsym), pc);
@@ -2375,8 +2398,47 @@ static int dispatch_libc_or_libm(
         } else {
             qver[0] = '\0';
         }
-        const ChimeraPluginModule *m = &chimera_plugin_modules[idx];
         uint64_t found_va = 0ULL;
+        if (a0 == 0ULL) {
+            /* RTLD_DEFAULT: search ONLY open plugins loaded with RTLD_GLOBAL (namespace isolation) */
+            pthread_mutex_lock(&g_atlas_plugin_lock);
+            for (uint32_t i = 0; i < nmods && found_va == 0ULL; i++) {
+                if (g_plugin_refcounts[i] == 0U || g_plugin_global[i] == 0U) continue;
+                const ChimeraPluginModule *m = &chimera_plugin_modules[i];
+                for (uint32_t e = 0; e < m->export_count; e++) {
+                    const ChimeraPluginExport *ex = &m->exports[e];
+                    if (!ex->name || strcmp(ex->name, qsym) != 0) continue;
+                    if (want_ver) {
+                        if (ex->version && strcmp(ex->version, qver) == 0) { found_va = ex->va; break; }
+                    } else {
+                        found_va = ex->va; break;
+                    }
+                }
+            }
+            pthread_mutex_unlock(&g_atlas_plugin_lock);
+            if (found_va == 0ULL) {
+                atlas_set_dlerror("dlsym(RTLD_DEFAULT): symbol not in global namespace");
+            } else {
+                g_dlerror_pending = 0;
+            }
+            sysv_set_ret_u64(vm, found_va);
+            return 1;
+        }
+        if (a0 < CHIMERA_DL_HANDLE_BASE || (a0 - CHIMERA_DL_HANDLE_BASE) >= (uint64_t)nmods) {
+            atlas_set_dlerror("dlsym: invalid plugin handle");
+            sysv_set_ret_u64(vm, 0ULL);
+            return 1;
+        }
+        uint32_t idx = (uint32_t)(a0 - CHIMERA_DL_HANDLE_BASE);
+        pthread_mutex_lock(&g_atlas_plugin_lock);
+        uint32_t cur_rc = g_plugin_refcounts[idx];
+        pthread_mutex_unlock(&g_atlas_plugin_lock);
+        if (cur_rc == 0U) {
+            atlas_set_dlerror("dlsym: plugin module is closed");
+            sysv_set_ret_u64(vm, 0ULL);
+            return 1;
+        }
+        const ChimeraPluginModule *m = &chimera_plugin_modules[idx];
         for (uint32_t e = 0; e < m->export_count; e++) {
             const ChimeraPluginExport *ex = &m->exports[e];
             if (!ex->name || strcmp(ex->name, qsym) != 0) continue;
@@ -2407,25 +2469,99 @@ static int dispatch_libc_or_libm(
             return 1;
         }
         uint32_t idx = (uint32_t)(a0 - CHIMERA_DL_HANDLE_BASE);
+        pthread_mutex_lock(&g_atlas_plugin_lock);
         if (g_plugin_refcounts[idx] == 0U) {
+            pthread_mutex_unlock(&g_atlas_plugin_lock);
             atlas_set_dlerror("dlclose: plugin already closed");
             sysv_set_ret_u64(vm, (uint64_t)(int64_t)-1);
             return 1;
         }
-        g_plugin_refcounts[idx]--;
-        if (g_plugin_refcounts[idx] == 0U) {
+        uint32_t rem_rc = --g_plugin_refcounts[idx];
+        if (rem_rc == 0U) {
+            g_plugin_global[idx] = 0U;
+        }
+        pthread_mutex_unlock(&g_atlas_plugin_lock);
+        if (rem_rc == 0U) {
             const ChimeraPluginModule *m = &chimera_plugin_modules[idx];
             for (uint32_t k = m->fini_count; k > 0U; k--) {
                 if (m->fini_array[k - 1U] != 0ULL) {
                     chimera_guest_call_sysv(vm, m->fini_array[k - 1U], 0, NULL);
                 }
             }
+            pthread_mutex_lock(&g_atlas_plugin_lock);
+            if (idx < 64U) g_plugin_reload_gen[idx]++;
             if (chimera_plugin_sync_writable) {
                 chimera_plugin_sync_writable(m->min_va, m->max_va, m->tls_va, m->tls_memsz, &g_plugin_snaps[idx], &g_plugin_snap_lens[idx], 1);
             }
+            pthread_mutex_unlock(&g_atlas_plugin_lock);
         }
         g_dlerror_pending = 0;
         sysv_set_ret_u64(vm, 0ULL);
+        return 1;
+    }
+    if (strcmp(sym, "strstr") == 0) {
+        size_t hlen = guest_strlen(vm, a0, CHIMERA_MAX_CSTR_LEN, pc);
+        size_t nlen = guest_strlen(vm, a1, CHIMERA_MAX_CSTR_LEN, pc);
+        if (nlen == 0) { sysv_set_ret_u64(vm, a0); return 1; }
+        const char *h = (const char *)chimera_rt_host_ptr(vm, a0, hlen + 1, 0, pc);
+        const char *n = (const char *)chimera_rt_host_ptr(vm, a1, nlen + 1, 0, pc);
+        const char *f = strstr(h, n);
+        sysv_set_ret_u64(vm, f ? (a0 + (uint64_t)(f - h)) : 0ULL);
+        return 1;
+    }
+    if (strcmp(sym, "__fsetlocking") == 0) {
+        sysv_set_ret_u64(vm, 1ULL); /* FSETLOCKING_INTERNAL */
+        return 1;
+    }
+    if (strcmp(sym, "__getdelim") == 0 || strcmp(sym, "getdelim") == 0 || strcmp(sym, "getline") == 0) {
+        int is_getline = (strcmp(sym, "getline") == 0);
+        uint64_t lineptr_va = a0;
+        uint64_t n_va = a1;
+        int delim = is_getline ? '\n' : (int)(int32_t)a2;
+        uint64_t fp_va = is_getline ? a2 : a3;
+        FILE *fp = resolve_file_handle(fp_va, NULL);
+        if (!fp || lineptr_va == 0ULL || n_va == 0ULL) {
+            g_errno_slot = EINVAL;
+            sysv_set_ret_u64(vm, (uint64_t)(int64_t)-1);
+            return 1;
+        }
+        char *hbuf = NULL;
+        size_t hcap = 0;
+        ssize_t nread = getdelim(&hbuf, &hcap, delim, fp);
+        if (nread < 0) {
+            free(hbuf);
+            if (ferror(fp)) g_errno_slot = errno;
+            sysv_set_ret_u64(vm, (uint64_t)(int64_t)-1);
+            return 1;
+        }
+        uint64_t cur_ptr = 0, cur_cap = 0;
+        memcpy(&cur_ptr, chimera_rt_host_ptr(vm, lineptr_va, 8, 0, pc), 8);
+        memcpy(&cur_cap, chimera_rt_host_ptr(vm, n_va, 8, 0, pc), 8);
+        uint64_t need = (uint64_t)nread + 1ULL;
+        if (cur_ptr == 0ULL || cur_cap < need) {
+            uint64_t new_cap = need < 128ULL ? 128ULL : need;
+            uint64_t new_ptr = cur_ptr ? heap_realloc(vm, cur_ptr, new_cap, pc) : heap_malloc(vm, new_cap);
+            if (new_ptr == 0ULL) {
+                free(hbuf);
+                g_errno_slot = ENOMEM;
+                sysv_set_ret_u64(vm, (uint64_t)(int64_t)-1);
+                return 1;
+            }
+            cur_ptr = new_ptr;
+            cur_cap = new_cap;
+            memcpy(chimera_rt_host_ptr(vm, lineptr_va, 8, 1, pc), &cur_ptr, 8);
+            memcpy(chimera_rt_host_ptr(vm, n_va, 8, 1, pc), &cur_cap, 8);
+        }
+        uint8_t *dst = chimera_rt_host_ptr(vm, cur_ptr, need, 1, pc);
+        memcpy(dst, hbuf, (size_t)nread);
+        dst[nread] = 0;
+        free(hbuf);
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)nread);
+        return 1;
+    }
+    if (strcmp(sym, "statfs") == 0 || strcmp(sym, "statfs64") == 0 || strcmp(sym, "fstatfs") == 0) {
+        errno = ENOENT;
+        sysv_set_ret_u64(vm, (uint64_t)(int64_t)-1);
         return 1;
     }
     if (strcmp(sym, "dlerror") == 0) {

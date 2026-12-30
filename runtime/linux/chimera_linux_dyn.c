@@ -107,6 +107,7 @@ extern void chimera_plugin_sync_writable(uint64_t min_va, uint64_t max_va, uint6
 #define CHIMERA_MAX_PLUGINS    64U
 static uint32_t g_plugin_refcounts[CHIMERA_MAX_PLUGINS];
 static uint8_t  g_plugin_global[CHIMERA_MAX_PLUGINS];
+extern int64_t chimera_rt_vfs_access(ChimeraVm *vm, int64_t dirfd, uint64_t path_va, int mode, uint64_t pc) __attribute__((weak));
 static pthread_mutex_t g_atlas_plugin_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_plugin_reload_gen[64];
 
@@ -2557,6 +2558,25 @@ static int dispatch_libc_or_libm(
         dst[nread] = 0;
         free(hbuf);
         sysv_set_ret_u64(vm, (uint64_t)(int64_t)nread);
+        return 1;
+    }
+    if (strcmp(sym, "access") == 0 || strcmp(sym, "faccessat") == 0) {
+        int is_at = (strcmp(sym, "faccessat") == 0);
+        int64_t dirfd = is_at ? (int64_t)(int32_t)a0 : -100;
+        uint64_t path_va = is_at ? a1 : a0;
+        int mode = (int)((is_at ? a2 : a1) & 7ULL);
+        if (!chimera_rt_vfs_access) {
+            g_errno_slot = EACCES;
+            sysv_set_ret_u64(vm, (uint64_t)(int64_t)-1);
+            return 1;
+        }
+        int64_t rc = chimera_rt_vfs_access(vm, dirfd, path_va, mode, pc);
+        if (rc < 0) {
+            g_errno_slot = (int)(-rc);
+            sysv_set_ret_u64(vm, (uint64_t)(int64_t)-1);
+        } else {
+            sysv_set_ret_u64(vm, 0ULL);
+        }
         return 1;
     }
     if (strcmp(sym, "statfs") == 0 || strcmp(sym, "statfs64") == 0 || strcmp(sym, "fstatfs") == 0) {

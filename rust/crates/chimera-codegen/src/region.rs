@@ -453,9 +453,7 @@ pub fn partition_program(program: &Program, max_blocks_per_region: usize) -> Reg
         for &idx in &block_indices {
             let blk = &program.blocks[idx];
             key_to_region.insert(blk.key.clone(), rid);
-            if blk.key.context.is_empty() {
-                entry_pcs_set.insert(blk.key.pc);
-            }
+            entry_pcs_set.insert(blk.key.pc);
         }
         let content_hash = hash_region(&program.blocks, &block_indices);
         regions.push(CompilationRegion {
@@ -645,7 +643,6 @@ pub fn partition_cfg_nodes(
         let indices: Vec<usize> = (0..n).collect();
         let entry_pcs: Vec<u64> = nodes
             .iter()
-            .filter(|b| b.key.context.is_empty())
             .map(|b| b.key.pc)
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -704,14 +701,7 @@ pub fn partition_cfg_nodes(
         cur.dedup();
         let entry_pcs: Vec<u64> = cur
             .iter()
-            .filter_map(|&idx| {
-                let k = &nodes[idx].key;
-                if k.context.is_empty() {
-                    Some(k.pc)
-                } else {
-                    None
-                }
-            })
+            .map(|&idx| nodes[idx].key.pc)
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();

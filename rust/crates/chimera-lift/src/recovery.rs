@@ -23,6 +23,7 @@ pub enum SeedSource {
     EhFrameFde,
     RodataPointer,
     PicJumpTable,
+    PcRelativeCallback,
 }
 
 /// Structured multi-source CFG recovery report for an admitted executable.
@@ -890,6 +891,67 @@ fn discover_eh_frame_landing_pads(image: &LoadedImage, max_targets: usize) -> Ve
     targets.into_iter().collect()
 }
 
+/// Generalized bounded PC-relative executable callback discovery.
+///
+/// Scans executable segments for RIP-relative `lea reg, [rip + disp32]` instructions
+/// whose target lies inside an executable segment and decodes cleanly as a valid
+/// guest instruction sequence (e.g. `qsort`, `atexit`, `pthread_create`, signal/vtable
+/// callbacks in stripped static or PIE binaries). Zero hardcoded addresses.
+fn discover_pc_relative_exec_callbacks(image: &LoadedImage, max_targets: usize) -> Vec<u64> {
+    let mut targets = BTreeSet::new();
+    for seg in &image.segments {
+        if (seg.flags & 1) == 0 || seg.data.len() < 7 {
+            continue;
+        }
+        let d = &seg.data;
+        for i in 0..d.len().saturating_sub(6) {
+            let (is_lea, insn_len, disp_off) = if d[i] == 0x8d && (d[i + 1] & 0xc7) == 0x05 {
+                (true, 6usize, i + 2)
+            } else if (d[i] & 0xf0) == 0x40
+                && i + 7 <= d.len()
+                && d[i + 1] == 0x8d
+                && (d[i + 2] & 0xc7) == 0x05
+            {
+                (true, 7usize, i + 3)
+            } else {
+                (false, 0, 0)
+            };
+            if !is_lea {
+                continue;
+            }
+            let disp = i32::from_le_bytes(d[disp_off..disp_off + 4].try_into().unwrap_or([0; 4]));
+            let next_rip = seg.vaddr + (i + insn_len) as u64;
+            let cand = next_rip.wrapping_add_signed(i64::from(disp));
+            if !image.is_executable(cand) {
+                continue;
+            }
+            // Validate candidate decodes cleanly for at least two consecutive instructions
+            // (or one terminating instruction) to reject accidental mid-instruction matches.
+            if let Some(code_slice) = read_exec_slice(image, cand, 30) {
+                let mut dec = Decoder::with_ip(64, code_slice, cand, DecoderOptions::NONE);
+                let first = dec.decode();
+                if first.is_invalid() {
+                    continue;
+                }
+                let ok = if first.flow_control() != iced_x86::FlowControl::Next {
+                    true
+                } else if dec.can_decode() {
+                    !dec.decode().is_invalid()
+                } else {
+                    true
+                };
+                if ok {
+                    targets.insert(cand);
+                    if targets.len() >= max_targets {
+                        return targets.into_iter().collect();
+                    }
+                }
+            }
+        }
+    }
+    targets.into_iter().collect()
+}
+
 /// Perform multi-source CFG seed discovery on an executable image.
 pub fn discover_cfg_seeds(
     image: &LoadedImage,
@@ -979,6 +1041,10 @@ pub fn discover_cfg_seeds(
     let eh_targets = discover_eh_frame_landing_pads(image, max_rodata_targets.max(8192));
     for t in eh_targets {
         record(SeedSource::EhFrameFde, t);
+    }
+    let cb_targets = discover_pc_relative_exec_callbacks(image, max_rodata_targets);
+    for t in cb_targets {
+        record(SeedSource::PcRelativeCallback, t);
     }
     for t in pic_targets.into_iter().chain(pe_targets) {
         record(SeedSource::PicJumpTable, t);

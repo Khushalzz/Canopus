@@ -1518,6 +1518,14 @@ fn infer_bridged_library(sym: &ElfDynSym, bridged_needed: &[String]) -> String {
             return l;
         }
     }
+    if sym.version_lib.is_none() {
+        if let Some(custom) = bridged_needed
+            .iter()
+            .find(|b| !is_bridged_native_lib(b.as_str()))
+        {
+            return custom.clone();
+        }
+    }
     if let Some(l) = pick("libc.so.6") {
         return l;
     }

@@ -9,7 +9,7 @@ use crate::cranelift_rt::{
     emit_runtime_c, flag_index, MAX_REGS, MAX_VREGS, VM_FLAGS_OFF, VM_FS_BASE_OFF, VM_GS_BASE_OFF,
     VM_MXCSR_OFF, VM_REGS_OFF, VM_VREGS_OFF,
 };
-use crate::region::partition_program;
+use crate::region::{hash_region_blocks, partition_program, CompilationRegion, RegionPlan};
 use chimera_ir::{Atom, ConstValue, Effect, Key, Program, Terminator, Ty};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
@@ -1198,6 +1198,460 @@ pub fn compile_native_object(
         runtime_c,
         target_triple: triple_str.to_string(),
         block_count: program.blocks.len(),
+        region_count,
+        region_hashes,
+        extra_object_paths,
+        telemetry,
+    })
+}
+
+/// VELOCITY Pass-2 Streaming Compilation: compiles a `RegionPlan` one bounded region at a time
+/// by lazily invoking `lift_region(region)` from original guest bytes, streaming a canonical
+/// FNV-1a content hash, checking `<cache_dir>/velocity_regions/<key>.o`, compiling and spilling
+/// each miss in a short-lived `ObjectModule`, and immediately releasing both IR and Cranelift state.
+///
+/// Peak memory is bounded to O(region_budget + compact_cfg) regardless of total binary size.
+pub fn compile_streaming_native_object<F>(
+    shell: &Program,
+    plan: &RegionPlan,
+    all_keys: &[Key],
+    cfg: &CraneliftConfig,
+    mut lift_region: F,
+) -> Result<CraneliftArtifact, String>
+where
+    F: FnMut(&CompilationRegion) -> Result<Vec<chimera_ir::Block>, String>,
+{
+    if shell.registers.len() > MAX_REGS {
+        return Err(format!(
+            "program declares {} registers, exceeding Cranelift VM limit {}",
+            shell.registers.len(),
+            MAX_REGS
+        ));
+    }
+    let mut reg_map: HashMap<String, usize> = HashMap::new();
+    for (i, r) in shell.registers.iter().enumerate() {
+        reg_map.insert(r.name.clone(), i);
+    }
+
+    let target = cfg.resolved_target();
+    let triple_str = target.cranelift_triple();
+    let triple: Triple = triple_str
+        .parse()
+        .map_err(|e| format!("invalid target triple {triple_str}: {e}"))?;
+
+    let mut flag_builder = settings::builder();
+    flag_builder
+        .set("opt_level", cfg.opt_level)
+        .map_err(|e| format!("opt_level: {e}"))?;
+    flag_builder
+        .set("is_pic", "true")
+        .map_err(|e| format!("is_pic: {e}"))?;
+    let mut isa_builder = cranelift_codegen::isa::lookup(triple)
+        .map_err(|e| format!("{} ISA unavailable in Cranelift: {e}", target.arch_label()))?;
+    if target.is_riscv64() {
+        isa_builder
+            .set("has_v", "false")
+            .map_err(|e| format!("has_v: {e}"))?;
+    }
+    let isa = isa_builder
+        .finish(settings::Flags::new(flag_builder))
+        .map_err(|e| format!("finish {} ISA: {e}", target.arch_label()))?;
+
+    let obj_builder = ObjectBuilder::new(
+        Arc::clone(&isa),
+        "chimera_guest",
+        cranelift_module::default_libcall_names(),
+    )
+    .map_err(|e| format!("ObjectBuilder: {e}"))?;
+    let mut module = ObjectModule::new(obj_builder);
+    let rt = declare_rt_funcs(&mut module)?;
+
+    let all_known_keys: HashSet<Key> = all_keys.iter().cloned().collect();
+    let region_count = plan.regions.len().max(1);
+    let t_compile = Instant::now();
+
+    let spill_root = cfg.cache_dir.clone().unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("canopus_stream_objs_{}", std::process::id()))
+    });
+    let rdir = spill_root.join("velocity_regions");
+    fs::create_dir_all(&rdir)
+        .map_err(|e| format!("create velocity_regions dir {}: {e}", rdir.display()))?;
+
+    let mut main_sig = module.make_signature();
+    main_sig.params.push(AbiParam::new(types::I64));
+    main_sig.params.push(AbiParam::new(types::I64));
+    main_sig.returns.push(AbiParam::new(types::I64));
+    let main_id = module
+        .declare_function("chimera_guest_enter", Linkage::Export, &main_sig)
+        .map_err(|e| format!("declare chimera_guest_enter: {e}"))?;
+    let rax_idx = reg_map
+        .get("rax")
+        .or_else(|| reg_map.get("x0"))
+        .or_else(|| reg_map.get("a0"))
+        .copied()
+        .unwrap_or(0);
+
+    let mut region_sig = module.make_signature();
+    region_sig.params.push(AbiParam::new(types::I64));
+    region_sig.params.push(AbiParam::new(types::I64));
+    region_sig.params.push(AbiParam::new(types::I64));
+    region_sig.returns.push(AbiParam::new(types::I64));
+
+    let mut pc_to_region_fn: Vec<(u64, FuncId)> = Vec::with_capacity(all_keys.len());
+    for region in &plan.regions {
+        let sym = format!("chimera_region_{}", region.id);
+        let fid = module
+            .declare_function(&sym, Linkage::Import, &region_sig)
+            .map_err(|e| format!("declare {sym}: {e}"))?;
+        for &pc in &region.entry_pcs {
+            pc_to_region_fn.push((pc, fid));
+        }
+    }
+    pc_to_region_fn.sort_by_key(|(pc, _)| *pc);
+    pc_to_region_fn.dedup_by_key(|(pc, _)| *pc);
+
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let mut region_hashes: Vec<u64> = Vec::with_capacity(plan.regions.len());
+    let mut extra_object_paths: Vec<PathBuf> = Vec::with_capacity(plan.regions.len());
+    let mut cache_hits = 0usize;
+    let mut cache_misses = 0usize;
+    let mut spilled_object_bytes = 0u64;
+    let pid = std::process::id();
+
+    for region in &plan.regions {
+        // Lazily decode & lift ONLY this region's blocks from original binary bytes.
+        let lifted_blocks = lift_region(region)?;
+        let content_hash = hash_region_blocks(&lifted_blocks);
+        region_hashes.push(content_hash);
+        let key = velocity_region_cache_key(triple_str, cfg.opt_level, region.id, content_hash);
+        let obj_path = rdir.join(format!("{key}.o"));
+        if let Ok(meta) = fs::metadata(&obj_path) {
+            if meta.is_file() && meta.len() > 64 {
+                cache_hits += 1;
+                spilled_object_bytes += meta.len();
+                extra_object_paths.push(obj_path);
+                // `lifted_blocks` dropped here immediately!
+                continue;
+            }
+        }
+        cache_misses += 1;
+        let sym = format!("chimera_region_{}", region.id);
+        let robj_builder = ObjectBuilder::new(
+            Arc::clone(&isa),
+            sym.clone(),
+            cranelift_module::default_libcall_names(),
+        )
+        .map_err(|e| format!("ObjectBuilder {sym}: {e}"))?;
+        let mut rmod = ObjectModule::new(robj_builder);
+        let r_rt = declare_rt_funcs(&mut rmod)?;
+        let rfid = rmod
+            .declare_function(&sym, Linkage::Export, &region_sig)
+            .map_err(|e| format!("declare export {sym}: {e}"))?;
+        let mut r_msg_idx = 0usize;
+        let mut r_alloc_msg =
+            |m: &mut ObjectModule, text: &str| -> Result<cranelift_module::DataId, String> {
+                let msym = format!(".Lchimera_r{}_msg_{}", region.id, r_msg_idx);
+                r_msg_idx += 1;
+                let did = m
+                    .declare_data(&msym, Linkage::Local, false, false)
+                    .map_err(|e| format!("declare msg: {e}"))?;
+                let mut dd = DataDescription::new();
+                let mut bytes = text.as_bytes().to_vec();
+                bytes.push(0);
+                dd.define(bytes.into_boxed_slice());
+                m.define_data(did, &dd)
+                    .map_err(|e| format!("define msg: {e}"))?;
+                Ok(did)
+            };
+        let mut rctx = rmod.make_context();
+        rctx.func.signature = region_sig.clone();
+        let mut local_block_map: BTreeMap<Key, ClBlock> = BTreeMap::new();
+        let mut local_pc_list: Vec<(u64, ClBlock)> = Vec::new();
+        {
+            let mut b = FunctionBuilder::new(&mut rctx.func, &mut fb_ctx);
+            let entry_cl = b.create_block();
+            b.append_block_params_for_function_params(entry_cl);
+
+            let mut region_refs: Vec<&chimera_ir::Block> = Vec::with_capacity(lifted_blocks.len());
+            for ir_blk in &lifted_blocks {
+                let clb = b.create_block();
+                if local_block_map.insert(ir_blk.key.clone(), clb).is_some() {
+                    return Err(format!("duplicate IR block key {:?}", ir_blk.key));
+                }
+                if ir_blk.key.context.is_empty() {
+                    local_pc_list.push((ir_blk.key.pc, clb));
+                }
+                region_refs.push(ir_blk);
+            }
+            local_pc_list.sort_by_key(|(pc, _)| *pc);
+            local_pc_list.dedup_by_key(|(pc, _)| *pc);
+
+            let rt_refs = import_rt_refs(&mut rmod, &r_rt, b.func);
+            let scratch_slot =
+                b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 32, 4));
+
+            b.switch_to_block(entry_cl);
+            let vm_ptr = b.block_params(entry_cl)[0];
+            let entry_pc = b.block_params(entry_cl)[1];
+            let out_next_pc_ptr = b.block_params(entry_cl)[2];
+
+            emit_pc_bsearch(
+                &mut b,
+                entry_pc,
+                &local_pc_list,
+                entry_pc,
+                rt_refs.fault,
+                Some(out_next_pc_ptr),
+            );
+
+            lower_blocks_into_func(
+                &mut b,
+                &mut rmod,
+                &mut r_alloc_msg,
+                &region_refs,
+                &local_block_map,
+                &all_known_keys,
+                &reg_map,
+                vm_ptr,
+                scratch_slot,
+                &rt_refs,
+                LoweringMode::Modular { out_next_pc_ptr },
+            )?;
+
+            b.seal_all_blocks();
+            b.finalize();
+        }
+        rmod.define_function(rfid, &mut rctx)
+            .map_err(|e| format!("Cranelift define_function region_{}: {e}", region.id))?;
+        rmod.clear_context(&mut rctx);
+        let rbytes = rmod
+            .finish()
+            .emit()
+            .map_err(|e| format!("Cranelift emit region_{}: {e}", region.id))?;
+        spilled_object_bytes += rbytes.len() as u64;
+        let tmp_path = rdir.join(format!("{key}.{pid}.tmp"));
+        fs::write(&tmp_path, &rbytes)
+            .map_err(|e| format!("write region obj {}: {e}", tmp_path.display()))?;
+        fs::rename(&tmp_path, &obj_path)
+            .map_err(|e| format!("commit region obj {}: {e}", obj_path.display()))?;
+        extra_object_paths.push(obj_path);
+        // Both `rmod` and `lifted_blocks` are dropped immediately at end of loop iteration!
+    }
+
+    // Emit flat sorted `.data.rel.ro` PC->Region dispatch table.
+    let table_len = pc_to_region_fn.len();
+    let table_id = module
+        .declare_data(".Lchimera_pc_table", Linkage::Local, false, false)
+        .map_err(|e| format!("declare .Lchimera_pc_table: {e}"))?;
+    let mut dd = DataDescription::new();
+    dd.set_align(8);
+    let mut table_bytes = vec![0u8; table_len * 16];
+    for (i, &(pc, _)) in pc_to_region_fn.iter().enumerate() {
+        table_bytes[i * 16..i * 16 + 8].copy_from_slice(&pc.to_le_bytes());
+    }
+    dd.define(table_bytes.into_boxed_slice());
+    for (i, &(_, fid)) in pc_to_region_fn.iter().enumerate() {
+        let fref = module.declare_func_in_data(fid, &mut dd);
+        dd.write_function_addr((i * 16 + 8) as u32, fref);
+    }
+    module
+        .define_data(table_id, &dd)
+        .map_err(|e| format!("define .Lchimera_pc_table: {e}"))?;
+
+    // Emit O(1)-size `chimera_guest_enter` trampoline.
+    let mut ctx = module.make_context();
+    ctx.func.signature = main_sig;
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+        let entry_cl = b.create_block();
+        b.append_block_params_for_function_params(entry_cl);
+
+        let fn_fault = module.declare_func_in_func(rt.fault, b.func);
+        let fn_dispatch_stub = module.declare_func_in_func(rt.dispatch_stub, b.func);
+        let table_gv = module.declare_data_in_func(table_id, b.func);
+        let region_sig_ref = b.import_signature(region_sig);
+        let next_pc_slot =
+            b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+
+        let loop_blk = b.create_block();
+        b.append_block_param(loop_blk, types::I64);
+        b.append_block_param(loop_blk, types::I64);
+
+        b.switch_to_block(entry_cl);
+        let vm_ptr = b.block_params(entry_cl)[0];
+        let start_pc = b.block_params(entry_cl)[1];
+        let next_pc_ptr = b.ins().stack_addr(types::I64, next_pc_slot, 0);
+        let table_base = b.ins().global_value(types::I64, table_gv);
+        b.ins().jump(
+            loop_blk,
+            &[BlockArg::Value(start_pc), BlockArg::Value(start_pc)],
+        );
+
+        b.switch_to_block(loop_blk);
+        let cur_pc = b.block_params(loop_blk)[0];
+        let last_pc = b.block_params(loop_blk)[1];
+
+        let is_cb_ret = b.ins().icmp_imm(IntCC::Equal, cur_pc, 0x7FFF_FF00i64);
+        let cb_ret_blk = b.create_block();
+        let after_cb_blk = b.create_block();
+        b.ins().brif(is_cb_ret, cb_ret_blk, &[], after_cb_blk, &[]);
+
+        b.switch_to_block(cb_ret_blk);
+        let rax_off = VM_REGS_OFF + (rax_idx as i32) * 16;
+        let ret_val = b
+            .ins()
+            .load(types::I64, MemFlags::trusted(), vm_ptr, rax_off);
+        b.ins().return_(&[ret_val]);
+
+        b.switch_to_block(after_cb_blk);
+        let ge_w = b
+            .ins()
+            .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, cur_pc, 0x7000_0000i64);
+        let lt_w = b
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThan, cur_pc, 0x7010_0000i64);
+        let in_win_stub = b.ins().band(ge_w, lt_w);
+        let ge_l = b
+            .ins()
+            .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, cur_pc, 0x7100_0000i64);
+        let lt_l = b
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThan, cur_pc, 0x7110_0000i64);
+        let in_lin_stub = b.ins().band(ge_l, lt_l);
+        let is_stub = b.ins().bor(in_win_stub, in_lin_stub);
+        let stub_blk = b.create_block();
+        let bsearch_init_blk = b.create_block();
+        b.ins().brif(is_stub, stub_blk, &[], bsearch_init_blk, &[]);
+
+        b.switch_to_block(stub_blk);
+        let sc = b.ins().call(fn_dispatch_stub, &[vm_ptr, cur_pc, last_pc]);
+        let stub_next = b.inst_results(sc)[0];
+        b.ins().jump(
+            loop_blk,
+            &[BlockArg::Value(stub_next), BlockArg::Value(last_pc)],
+        );
+
+        let bsearch_blk = b.create_block();
+        b.append_block_param(bsearch_blk, types::I64);
+        b.append_block_param(bsearch_blk, types::I64);
+        let miss_blk = b.create_block();
+        let hit_blk = b.create_block();
+        b.append_block_param(hit_blk, types::I64);
+
+        b.switch_to_block(bsearch_init_blk);
+        let zero = b.ins().iconst(types::I64, 0);
+        let hi_init = b.ins().iconst(types::I64, table_len as i64);
+        b.ins().jump(
+            bsearch_blk,
+            &[BlockArg::Value(zero), BlockArg::Value(hi_init)],
+        );
+
+        b.switch_to_block(bsearch_blk);
+        let lo = b.block_params(bsearch_blk)[0];
+        let hi = b.block_params(bsearch_blk)[1];
+        let cond = b.ins().icmp(IntCC::UnsignedLessThan, lo, hi);
+        let body_blk = b.create_block();
+        b.ins().brif(cond, body_blk, &[], miss_blk, &[]);
+
+        b.switch_to_block(body_blk);
+        let diff = b.ins().isub(hi, lo);
+        let half = b.ins().ushr_imm(diff, 1);
+        let mid = b.ins().iadd(lo, half);
+        let off = b.ins().ishl_imm(mid, 4);
+        let entry_ptr = b.ins().iadd(table_base, off);
+        let mid_pc = b.ins().load(types::I64, MemFlags::trusted(), entry_ptr, 0);
+        let eq = b.ins().icmp(IntCC::Equal, cur_pc, mid_pc);
+        let neq_blk = b.create_block();
+        b.ins()
+            .brif(eq, hit_blk, &[BlockArg::Value(entry_ptr)], neq_blk, &[]);
+
+        b.switch_to_block(neq_blk);
+        let lt = b.ins().icmp(IntCC::UnsignedLessThan, cur_pc, mid_pc);
+        let mid_p1 = b.ins().iadd_imm(mid, 1);
+        let new_lo = b.ins().select(lt, lo, mid_p1);
+        let new_hi = b.ins().select(lt, mid, hi);
+        b.ins().jump(
+            bsearch_blk,
+            &[BlockArg::Value(new_lo), BlockArg::Value(new_hi)],
+        );
+
+        b.switch_to_block(miss_blk);
+        let fcode = b.ins().iconst(types::I64, 125);
+        let fmsg = b.ins().iconst(types::I64, 0);
+        b.ins().call(fn_fault, &[fcode, last_pc, fmsg]);
+        let r125 = b.ins().iconst(types::I64, 125);
+        b.ins().return_(&[r125]);
+
+        b.switch_to_block(hit_blk);
+        let hit_ptr = b.block_params(hit_blk)[0];
+        let fn_ptr = b.ins().load(types::I64, MemFlags::trusted(), hit_ptr, 8);
+        let call_res =
+            b.ins()
+                .call_indirect(region_sig_ref, fn_ptr, &[vm_ptr, cur_pc, next_pc_ptr]);
+        let status = b.inst_results(call_res)[0];
+        let is_cont = b.ins().icmp_imm(IntCC::Equal, status, 0);
+        let cont_blk = b.create_block();
+        let done_blk = b.create_block();
+        b.ins().brif(is_cont, cont_blk, &[], done_blk, &[]);
+
+        b.switch_to_block(cont_blk);
+        let next_pc = b
+            .ins()
+            .load(types::I64, MemFlags::trusted(), next_pc_ptr, 0);
+        b.ins().jump(
+            loop_blk,
+            &[BlockArg::Value(next_pc), BlockArg::Value(cur_pc)],
+        );
+
+        b.switch_to_block(done_blk);
+        let is_exit = b.ins().icmp_imm(IntCC::Equal, status, 1);
+        let exit_blk = b.create_block();
+        let fault_ret_blk = b.create_block();
+        b.ins().brif(is_exit, exit_blk, &[], fault_ret_blk, &[]);
+
+        b.switch_to_block(exit_blk);
+        let exit_val = b
+            .ins()
+            .load(types::I64, MemFlags::trusted(), next_pc_ptr, 0);
+        b.ins().return_(&[exit_val]);
+
+        b.switch_to_block(fault_ret_blk);
+        let fault_val = b
+            .ins()
+            .load(types::I64, MemFlags::trusted(), next_pc_ptr, 0);
+        b.ins().return_(&[fault_val]);
+
+        b.seal_all_blocks();
+        b.finalize();
+    }
+    module
+        .define_function(main_id, &mut ctx)
+        .map_err(|e| format!("Cranelift define_function chimera_guest_enter: {e}"))?;
+    module.clear_context(&mut ctx);
+
+    let product = module.finish();
+    let object_bytes = product
+        .emit()
+        .map_err(|e| format!("Cranelift object emit failed: {e}"))?;
+
+    let compile_ms = t_compile.elapsed().as_millis() as u64;
+    let telemetry = VelocityTelemetry {
+        partition_ms: 0,
+        compile_ms,
+        total_blocks: all_keys.len(),
+        region_count,
+        cache_hits,
+        cache_misses,
+        spilled_object_bytes,
+        peak_rss_kib: read_peak_rss_kib(),
+        cgroup_memory_bytes: read_cgroup_memory_bytes(),
+    };
+    let runtime_c = emit_runtime_c(shell, &reg_map);
+    Ok(CraneliftArtifact {
+        object_bytes,
+        runtime_c,
+        target_triple: triple_str.to_string(),
+        block_count: all_keys.len(),
         region_count,
         region_hashes,
         extra_object_paths,

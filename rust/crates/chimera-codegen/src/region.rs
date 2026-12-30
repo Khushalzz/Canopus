@@ -466,3 +466,180 @@ mod tests {
         assert_eq!(r2, r5, "loop SCC must stay in the same region");
     }
 }
+
+/// Compact CFG node input for streaming two-pass region partitioning without materializing `Block`s.
+#[derive(Debug, Clone)]
+pub struct CfgNodeInfo {
+    pub key: Key,
+    pub successors: Vec<Key>,
+    pub is_call_root: bool,
+}
+
+/// Deterministic full-content streaming FNV-1a hash of a region's lifted blocks.
+pub fn hash_region_blocks(blocks: &[Block]) -> u64 {
+    use std::fmt::Write as _;
+    let mut w = FnvFmtWriter(0xcbf2_9ce4_8422_2325);
+    for blk in blocks {
+        let _ = write!(&mut w, "{blk:?}\0");
+    }
+    w.0
+}
+
+/// Partition a compact CFG index into bounded Tarjan-SCC compilation regions without holding
+/// any `chimera_ir::Block` or `Effect` ASTs in memory.
+pub fn partition_cfg_nodes(
+    entry: &Key,
+    init_array: &[u64],
+    nodes: &[CfgNodeInfo],
+    max_blocks_per_region: usize,
+) -> RegionPlan {
+    let n = nodes.len();
+    if n == 0 {
+        return RegionPlan {
+            regions: Vec::new(),
+            key_to_region: HashMap::new(),
+            scc_count: 0,
+            max_scc_size: 0,
+            call_root_count: 0,
+        };
+    }
+
+    let mut key_to_idx: HashMap<&Key, usize> = HashMap::with_capacity(n);
+    for (i, node) in nodes.iter().enumerate() {
+        key_to_idx.insert(&node.key, i);
+    }
+
+    let mut pc_groups: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (i, node) in nodes.iter().enumerate() {
+        pc_groups.entry(node.key.pc).or_default().push(i);
+    }
+
+    let mut call_roots: HashSet<usize> = HashSet::new();
+    if let Some(&entry_idx) = key_to_idx.get(entry) {
+        call_roots.insert(entry_idx);
+    }
+    for &init_pc in init_array {
+        let k = Key {
+            pc: init_pc,
+            context: Vec::new(),
+        };
+        if let Some(&idx) = key_to_idx.get(&k) {
+            call_roots.insert(idx);
+        }
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        if node.is_call_root {
+            call_roots.insert(i);
+        }
+    }
+
+    if max_blocks_per_region == 0 || n <= max_blocks_per_region {
+        let indices: Vec<usize> = (0..n).collect();
+        let entry_pcs: Vec<u64> = nodes
+            .iter()
+            .filter(|b| b.key.context.is_empty())
+            .map(|b| b.key.pc)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut key_to_region = HashMap::with_capacity(n);
+        for node in nodes {
+            key_to_region.insert(node.key.clone(), 0);
+        }
+        return RegionPlan {
+            regions: vec![CompilationRegion {
+                id: 0,
+                block_indices: indices,
+                entry_pcs,
+                content_hash: 0,
+            }],
+            key_to_region,
+            scc_count: 1,
+            max_scc_size: n,
+            call_root_count: call_roots.len(),
+        };
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, node) in nodes.iter().enumerate() {
+        for succ in &node.successors {
+            if let Some(&j) = key_to_idx.get(succ) {
+                adj[i].push(j);
+            }
+        }
+    }
+    for group in pc_groups.values() {
+        if group.len() > 1 {
+            for w in group.windows(2) {
+                adj[w[0]].push(w[1]);
+                adj[w[1]].push(w[0]);
+            }
+        }
+    }
+    for edges in &mut adj {
+        edges.sort_unstable();
+        edges.dedup();
+    }
+
+    let sccs = tarjan_scc(&adj);
+    let scc_count = sccs.len();
+    let max_scc_size = sccs.iter().map(Vec::len).max().unwrap_or(0);
+
+    // Pack SCCs in reverse (topological) order into bounded regions, splitting at call roots.
+    let mut regions: Vec<CompilationRegion> = Vec::new();
+    let mut cur_indices: Vec<usize> = Vec::new();
+    let flush_region = |cur: &mut Vec<usize>, regions: &mut Vec<CompilationRegion>| {
+        if cur.is_empty() {
+            return;
+        }
+        cur.sort_unstable();
+        cur.dedup();
+        let entry_pcs: Vec<u64> = cur
+            .iter()
+            .filter_map(|&idx| {
+                let k = &nodes[idx].key;
+                if k.context.is_empty() {
+                    Some(k.pc)
+                } else {
+                    None
+                }
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let id = regions.len();
+        regions.push(CompilationRegion {
+            id,
+            block_indices: std::mem::take(cur),
+            entry_pcs,
+            content_hash: 0,
+        });
+    };
+
+    for scc in sccs.into_iter().rev() {
+        let scc_has_root = scc.iter().any(|idx| call_roots.contains(idx));
+        if !cur_indices.is_empty()
+            && (cur_indices.len() + scc.len() > max_blocks_per_region
+                || (scc_has_root && cur_indices.len() >= max_blocks_per_region / 2))
+        {
+            flush_region(&mut cur_indices, &mut regions);
+        }
+        cur_indices.extend(scc);
+    }
+    flush_region(&mut cur_indices, &mut regions);
+
+    let mut key_to_region = HashMap::with_capacity(n);
+    for r in &regions {
+        for &idx in &r.block_indices {
+            key_to_region.insert(nodes[idx].key.clone(), r.id);
+        }
+    }
+
+    RegionPlan {
+        regions,
+        key_to_region,
+        scc_count,
+        max_scc_size,
+        call_root_count: call_roots.len(),
+    }
+}

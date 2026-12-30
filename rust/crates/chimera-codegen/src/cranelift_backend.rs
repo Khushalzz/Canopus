@@ -1758,7 +1758,7 @@ where
                         abi.defined_out_flags
                     );
                     let bucket_hash = crate::sha256::sha256_hex(bucket_desc.as_bytes());
-                    let entry_desc = format!("{}|{}", bucket_hash, canon_json);
+                    let entry_desc = format!("{bucket_hash}|{canon_json}");
                     let entry_hash = crate::sha256::sha256_hex(entry_desc.as_bytes());
                     let bucket_dir = pdir.join(&bucket_hash[..24]);
                     let _ = fs::create_dir_all(&bucket_dir);
@@ -1793,8 +1793,12 @@ where
 
                     // 2. Non-identical semantic Z3 equivalence check against bucket candidates
                     if let Some(ref verifier_path) = proof_verifier {
-                        let cur_ir_tmp = staging_dir
-                            .join(format!("proof_cur_{}_{}_{}.ir.json", std::process::id(), worker_id, idx));
+                        let cur_ir_tmp = staging_dir.join(format!(
+                            "proof_cur_{}_{}_{}.ir.json",
+                            std::process::id(),
+                            worker_id,
+                            idx
+                        ));
                         if fs::write(&cur_ir_tmp, canon_json.as_bytes()).is_ok() {
                             let mut cands: Vec<String> = Vec::new();
                             if let Ok(rd) = fs::read_dir(&bucket_dir) {
@@ -1984,7 +1988,12 @@ where
         let (staged, digest) = if let Some((bdir, ehash, cjson)) = proof_publish_info {
             let (st, dig) =
                 publish_cached_elf_obj(&bdir, &ehash, &rbytes, &staging_dir, worker_id, idx)?;
-            let ir_tmp = bdir.join(format!(".tmp_{}_{}_{}.ir.json", std::process::id(), worker_id, idx));
+            let ir_tmp = bdir.join(format!(
+                ".tmp_{}_{}_{}.ir.json",
+                std::process::id(),
+                worker_id,
+                idx
+            ));
             let ir_fin = bdir.join(format!("{ehash}.ir.json"));
             if fs::write(&ir_tmp, cjson.as_bytes()).is_ok() {
                 let _ = fs::rename(&ir_tmp, &ir_fin);

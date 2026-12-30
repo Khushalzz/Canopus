@@ -139,6 +139,9 @@ fn main() {
         cache_dir: Some(cache_dir.clone()),
         guest_isa: Default::default(),
         jobs: 1,
+        proof_reuse_cache: None,
+        proof_reuse_timeout_ms: 2000,
+        proof_reuse_verifier: None,
     };
 
     // 1. Cold build (all regions compiled and spilled to disk)

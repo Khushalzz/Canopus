@@ -163,7 +163,7 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn emit_bool_xor(&mut self, a: Atom, b: Atom) -> Atom {
-        let nb = self.emit_bool_not(b.clone());
+        let nb = self.emit_bool_not(b);
         self.emit_select_bool(a, nb, b)
     }
 

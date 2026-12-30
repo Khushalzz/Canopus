@@ -1221,7 +1221,6 @@ pub fn alu_flag_allowed(op: &str, flag: &str) -> bool {
     }
 }
 
-
 /// Canonical ABI signature for a relocation-free pure leaf Chimera IR block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PureLeafAbi {

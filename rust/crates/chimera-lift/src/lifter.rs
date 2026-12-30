@@ -577,6 +577,7 @@ fn lift_x86_64(image: &LoadedImage, cfg: &LiftConfig) -> Result<LiftResult, Lift
         guest_imports: vec![],
         init_array: vec![],
         initial_fs_base: 0,
+        plugin_modules: vec![],
     };
 
     Ok(LiftResult {
@@ -1673,6 +1674,7 @@ pub fn build_program_shell(image: &LoadedImage, cfg: &LiftConfig) -> Program {
         guest_imports: vec![],
         init_array: vec![],
         initial_fs_base: 0,
+        plugin_modules: vec![],
     }
 }
 

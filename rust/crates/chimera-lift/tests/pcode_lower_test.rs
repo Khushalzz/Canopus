@@ -66,6 +66,7 @@ fn run_effects(setup: Vec<Effect>, lowered: Vec<Effect>, ret_reg: &str) -> u8 {
         guest_imports: vec![],
         init_array: vec![],
         initial_fs_base: 0,
+        plugin_modules: vec![],
     };
     let res = evaluate(&prog, &EvalOptions::default()).expect("evaluate lowered p-code");
     if res.fault.is_some() {

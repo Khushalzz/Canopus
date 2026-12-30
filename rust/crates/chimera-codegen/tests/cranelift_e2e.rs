@@ -332,6 +332,7 @@ fn cranelift_e2e_linux_syscall_write_and_exit() {
         guest_imports: vec![],
         init_array: vec![],
         initial_fs_base: 0,
+        plugin_modules: vec![],
     };
 
     let (native_status, stdout) = compile_link_and_run_aarch64("syscall_write", &prog);
@@ -626,6 +627,7 @@ fn cranelift_e2e_multi_region_modular_execution_matches_interpreter() {
         guest_imports: vec![],
         init_array: vec![],
         initial_fs_base: 0,
+        plugin_modules: vec![],
     };
 
     let oracle = evaluate(&prog, &EvalOptions::default()).expect("interp oracle");
@@ -718,6 +720,7 @@ fn cranelift_scalability_10k_blocks_modular_aot() {
         guest_imports: vec![],
         init_array: vec![],
         initial_fs_base: 0,
+        plugin_modules: vec![],
     };
 
     let t0 = std::time::Instant::now();
@@ -962,6 +965,7 @@ fn velocity_disk_spilled_cache_and_selective_invalidation_e2e() {
             guest_imports: vec![],
             init_array: vec![],
             initial_fs_base: 0,
+            plugin_modules: vec![],
         }
     };
 

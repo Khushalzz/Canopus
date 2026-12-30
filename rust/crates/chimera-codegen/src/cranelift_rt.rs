@@ -204,6 +204,111 @@ void chimera_rt_fault(int64_t code, uint64_t pc, const char *msg) {
         program.external_stubs.len()
     )
     .unwrap();
+    // Emit AOT-precompiled guest plugin module tables for ATLAS dlopen/dlsym/dlclose.
+    c.push_str(
+        r#"
+typedef struct {
+    const char *name;
+    const char *version;
+    uint64_t    va;
+} ChimeraPluginExport;
+
+typedef struct {
+    const char                *name;
+    uint64_t                   min_va;
+    uint64_t                   max_va;
+    uint64_t                   tls_modid;
+    uint64_t                   tls_va;
+    uint64_t                   tls_memsz;
+    const char *const         *aliases;
+    uint32_t                   alias_count;
+    const uint64_t            *init_array;
+    uint32_t                   init_count;
+    const uint64_t            *fini_array;
+    uint32_t                   fini_count;
+    const ChimeraPluginExport *exports;
+    uint32_t                   export_count;
+} ChimeraPluginModule;
+"#,
+    );
+    for (midx, pm) in program.plugin_modules.iter().enumerate() {
+        write!(
+            c,
+            "static const char *const chimera_pm_{midx}_aliases[] = {{"
+        )
+        .unwrap();
+        for a in &pm.aliases {
+            write!(c, "{a:?}, ").unwrap();
+        }
+        c.push_str(
+            "NULL};
+",
+        );
+        write!(c, "static const uint64_t chimera_pm_{midx}_inits[] = {{").unwrap();
+        for &va in &pm.init_array {
+            write!(c, "0x{va:016x}ULL, ").unwrap();
+        }
+        c.push_str(
+            "0ULL};
+",
+        );
+        write!(c, "static const uint64_t chimera_pm_{midx}_finis[] = {{").unwrap();
+        for &va in &pm.fini_array {
+            write!(c, "0x{va:016x}ULL, ").unwrap();
+        }
+        c.push_str(
+            "0ULL};
+",
+        );
+        writeln!(
+            c,
+            "static const ChimeraPluginExport chimera_pm_{midx}_exports[] = {{"
+        )
+        .unwrap();
+        for ex in &pm.exports {
+            writeln!(
+                c,
+                "    {{ {:?}, {:?}, 0x{:016x}ULL }},",
+                ex.name, ex.version, ex.va
+            )
+            .unwrap();
+        }
+        c.push_str(
+            "    { NULL, NULL, 0ULL }
+};
+",
+        );
+    }
+    writeln!(c, "const ChimeraPluginModule chimera_plugin_modules[] = {{").unwrap();
+    for (midx, pm) in program.plugin_modules.iter().enumerate() {
+        writeln!(
+            c,
+            "    {{ {:?}, 0x{:016x}ULL, 0x{:016x}ULL, 0x{:016x}ULL, 0x{:016x}ULL, 0x{:016x}ULL, chimera_pm_{midx}_aliases, {}, chimera_pm_{midx}_inits, {}, chimera_pm_{midx}_finis, {}, chimera_pm_{midx}_exports, {} }},",
+            pm.name,
+            pm.min_va,
+            pm.max_va,
+            pm.tls_modid,
+            pm.tls_va,
+            pm.tls_memsz,
+            pm.aliases.len(),
+            pm.init_array.len(),
+            pm.fini_array.len(),
+            pm.exports.len(),
+        )
+        .unwrap();
+    }
+    c.push_str(
+        "    { NULL, 0ULL, 0ULL, 0ULL, 0ULL, NULL, 0, NULL, 0, NULL, 0, NULL, 0 }
+};
+",
+    );
+    writeln!(
+        c,
+        "const uint32_t chimera_plugin_module_count = {}U;",
+        program.plugin_modules.len()
+    )
+    .unwrap();
+
     if program.external_stubs.is_empty() {
         c.push_str("static const ChimeraExtStub *const chimera_ext_stubs = NULL;\n");
     } else {
@@ -594,6 +699,59 @@ uint64_t chimera_rt_dispatch_stub(ChimeraVm *vm, uint64_t stub_va, uint64_t pc) 
     }
     chimera_rt_fault(124, pc, "unregistered external stub");
     return CHIMERA_CALLBACK_RET_PC;
+}
+
+void chimera_plugin_sync_writable(uint64_t min_va, uint64_t max_va, uint64_t tls_va, uint64_t tls_memsz, uint8_t **snap_ptr, size_t *snap_len, int restore) {
+    if (min_va >= max_va) return;
+    size_t total = 0;
+    for (uint32_t i = 0; i < CHIMERA_SEG_COUNT; i++) {
+        if ((chimera_segs[i].flags & 2U) == 0U) continue;
+        if (chimera_segs[i].vaddr >= min_va && chimera_segs[i].vaddr < max_va) {
+            total += (size_t)chimera_segs[i].memsz;
+        }
+    }
+    total += (size_t)tls_memsz;
+    if (total == 0) return;
+    if (!restore) {
+        if (*snap_ptr != NULL) return;
+        uint8_t *buf = (uint8_t *)malloc(total);
+        if (!buf) return;
+        size_t off = 0;
+        for (uint32_t i = 0; i < CHIMERA_SEG_COUNT; i++) {
+            if ((chimera_segs[i].flags & 2U) == 0U) continue;
+            if (chimera_segs[i].vaddr >= min_va && chimera_segs[i].vaddr < max_va) {
+                memcpy(buf + off, chimera_segs[i].data, (size_t)chimera_segs[i].memsz);
+                off += (size_t)chimera_segs[i].memsz;
+            }
+        }
+        if (tls_va != 0ULL && tls_memsz != 0ULL) {
+            for (uint32_t i = 0; i < CHIMERA_SEG_COUNT; i++) {
+                if (tls_va >= chimera_segs[i].vaddr && tls_va + tls_memsz <= chimera_segs[i].vaddr + chimera_segs[i].memsz) {
+                    memcpy(buf + off, chimera_segs[i].data + (tls_va - chimera_segs[i].vaddr), (size_t)tls_memsz);
+                    break;
+                }
+            }
+        }
+        *snap_ptr = buf;
+        *snap_len = total;
+    } else if (*snap_ptr != NULL && *snap_len == total) {
+        size_t off = 0;
+        for (uint32_t i = 0; i < CHIMERA_SEG_COUNT; i++) {
+            if ((chimera_segs[i].flags & 2U) == 0U) continue;
+            if (chimera_segs[i].vaddr >= min_va && chimera_segs[i].vaddr < max_va) {
+                memcpy(chimera_segs[i].data, *snap_ptr + off, (size_t)chimera_segs[i].memsz);
+                off += (size_t)chimera_segs[i].memsz;
+            }
+        }
+        if (tls_va != 0ULL && tls_memsz != 0ULL) {
+            for (uint32_t i = 0; i < CHIMERA_SEG_COUNT; i++) {
+                if (tls_va >= chimera_segs[i].vaddr && tls_va + tls_memsz <= chimera_segs[i].vaddr + chimera_segs[i].memsz) {
+                    memcpy(chimera_segs[i].data + (tls_va - chimera_segs[i].vaddr), *snap_ptr + off, (size_t)tls_memsz);
+                    break;
+                }
+            }
+        }
+    }
 }
 
 int64_t chimera_guest_call_sysv(ChimeraVm *vm, uint64_t fn_pc, int nargs, const uint64_t *args) {

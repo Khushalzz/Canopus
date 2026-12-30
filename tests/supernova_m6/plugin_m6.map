@@ -1,0 +1,7 @@
+PLUGIN_V1 {
+    global:
+        plugin_compute;
+        plugin_get_counts;
+    local:
+        *;
+};

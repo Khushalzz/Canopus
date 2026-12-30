@@ -1104,6 +1104,39 @@ pub struct GuestGlobalImport {
     pub size: u32,
 }
 
+/// An exported symbol in an AOT-precompiled guest plugin DSO (ATLAS `dlopen`/`dlsym`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestPluginExport {
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    pub va: u64,
+}
+
+/// An AOT-precompiled guest plugin DSO registered for runtime `dlopen`/`dlsym`/`dlclose`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestPluginModule {
+    pub name: String,
+    #[serde(default)]
+    pub min_va: u64,
+    #[serde(default)]
+    pub max_va: u64,
+    #[serde(default)]
+    pub tls_modid: u64,
+    #[serde(default)]
+    pub tls_va: u64,
+    #[serde(default)]
+    pub tls_memsz: u64,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub init_array: Vec<u64>,
+    #[serde(default)]
+    pub fini_array: Vec<u64>,
+    #[serde(default)]
+    pub exports: Vec<GuestPluginExport>,
+}
+
 /// A whole-guest IR program.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Program {
@@ -1153,6 +1186,9 @@ pub struct Program {
     /// Optional pre-allocated ELF Variant-II static TLS thread pointer (`fs_base`).
     #[serde(default)]
     pub initial_fs_base: u64,
+    /// AOT-precompiled guest plugin DSOs available to runtime `dlopen`/`dlsym`/`dlclose`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_modules: Vec<GuestPluginModule>,
 }
 
 impl Program {

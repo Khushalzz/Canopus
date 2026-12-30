@@ -89,6 +89,7 @@ fn optimizes_constants_dead_flags_and_unreachable_blocks_with_exact_equivalence(
         guest_imports: vec![],
         init_array: vec![],
         initial_fs_base: 0,
+        plugin_modules: vec![],
     };
 
     let (opt, stats) = optimize_program(&prog);

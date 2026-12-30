@@ -2559,11 +2559,11 @@ where
                         }
                         "ashr" => {
                             let sh = b.ins().band_imm(r, i64::from(w - 1));
-                            if w == 32 {
-                                let l32 = b.ins().ireduce(types::I32, l);
-                                let sh32 = b.ins().ireduce(types::I32, sh);
-                                let s32 = b.ins().sshr(l32, sh32);
-                                b.ins().uextend(types::I64, s32)
+                            if w < 64 {
+                                let sign_sh = i64::from(64 - w);
+                                let sext = b.ins().ishl_imm(l, sign_sh);
+                                let sext = b.ins().sshr_imm(sext, sign_sh);
+                                b.ins().sshr(sext, sh)
                             } else {
                                 b.ins().sshr(l, sh)
                             }

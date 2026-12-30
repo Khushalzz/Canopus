@@ -912,27 +912,9 @@ pub fn decode_one(pc: u64, bytes: &[u8]) -> Option<DecodedInsn> {
             let imm = *bytes.get(pos)?;
             pos += 1;
             let dst = Reg64::from_code((modrm & 7) | (rex_b << 3));
-            let op = match (modrm >> 3) & 7 {
-                4 => Op::ShiftRegImm {
-                    alu: "shl",
-                    dst,
-                    imm,
-                    width,
-                },
-                5 => Op::ShiftRegImm {
-                    alu: "lshr",
-                    dst,
-                    imm,
-                    width,
-                },
-                7 => Op::ShiftRegImm {
-                    alu: "ashr",
-                    dst,
-                    imm,
-                    width,
-                },
-                _ => Op::Unknown(bytes[..pos].to_vec()),
-            };
+            // Delegate 0xC1 shifts/rotates to iced_lower.rs for full architectural flag & count semantics.
+            let _ = (dst, imm, width);
+            let op = Op::Unknown(bytes[..pos].to_vec());
             Some(DecodedInsn { pc, len: pos, op })
         }
         // 0xFF /2 CALL r64 or CALL [rip+disp32] (Win64 IAT call)

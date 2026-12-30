@@ -629,7 +629,7 @@ fn read_dwarf_encoded(
     }
 }
 
-fn read_ro_slice<'a>(image: &'a LoadedImage, va: u64, len: usize) -> Option<&'a [u8]> {
+fn read_ro_slice(image: &LoadedImage, va: u64, len: usize) -> Option<&[u8]> {
     for seg in &image.segments {
         if va >= seg.vaddr && va < seg.vaddr.saturating_add(seg.data.len() as u64) {
             let off = (va - seg.vaddr) as usize;

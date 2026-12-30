@@ -1,8 +1,10 @@
-# Canopus 2.x — unified development roadmap
+# Canopus — development roadmap and release gates
 
-**Release integration:** `develop/v2.5-integration`. **Default release line:** `main`. **Next development line:** `develop/v2` after safe integration. Specialist branches remain available for research. Canopus was previously named Chimera.
+**Latest tagged release:** v2.5.0. **Default branch:** `main` (Eclipse checkpoint plus public documentation). **Active compiler development:** [`supernova/integration`](https://github.com/Khushalzz/Canopus/tree/supernova/integration), latest receipt-backed checkpoint M9. Specialist branches remain available for research. Canopus was previously named Chimera.
 
-## Release milestones
+See the [current Supernova tracker](SUPERNOVA-STATUS.md) for the evidence-based mapping of Generation II Ascension, III Equinox and IV Infinity, and the [Grand Roadmap](../../README.md#roadmap) for the version codenames. The table below preserves the original 2.x release gates; it is not the latest branch status or a new version assignment.
+
+## Original 2.x release gates
 
 | Version | Goal | Required evidence before release |
 |---|---|---|
@@ -19,7 +21,7 @@
 
 These are scope targets, not promised dates or a claim that all components are complete. Reserve 3.0 for a later independently justified architectural milestone.
 
-## Current v2.5 integration checkpoint
+## Historical v2.5 integration checkpoint
 
 See [v2.5 recovery](../v2/V25-RECOVERY.md) and [release notes](../releases/v2.5.0.md). Dynamic Linux ELF, Rust-only AOT compilation, Android SDL graphics/input and a translated Vulkan pixel shader have recorded hardware evidence. Windows application wiring, physical audio, translated vertex shader rendering, strict x87 and wider runtime compatibility remain open. Milestone numbers indicate shipped experimental scope, not completion of every original goal. Next priority: more independently sourced PC games and utilities, including Windows support, broader CPU coverage and verified audio.
 

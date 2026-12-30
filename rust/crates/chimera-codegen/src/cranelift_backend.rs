@@ -145,6 +145,10 @@ pub struct VelocityTelemetry {
     pub peak_rss_kib: u64,
     /// Current cgroup memory usage in bytes, or 0 if unavailable.
     pub cgroup_memory_bytes: u64,
+    /// Number of corrupted/truncated cached region `.o` files detected and rebuilt.
+    pub corrupt_cache_recoveries: usize,
+    /// Effective parallel worker count (`--jobs`, default 1).
+    pub jobs: usize,
 }
 
 /// Read process peak RSS (`VmHWM` in KiB) from `/proc/self/status`.
@@ -248,6 +252,134 @@ pub fn velocity_region_cache_key_for_isa(
     format!("vreg_{region_id:05}_{h1:016x}_{h2:016x}")
 }
 
+/// Streaming FNV-1a hasher over the program's semantic import & ABI metadata
+/// (register layout, external bridge stubs, global data imports, plugin DSOs, runtime mode).
+pub fn velocity_semantic_abi_hash(shell: &Program) -> u64 {
+    struct FnvWriter(u64);
+    impl std::fmt::Write for FnvWriter {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            for b in s.as_bytes() {
+                self.0 ^= *b as u64;
+                self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            Ok(())
+        }
+    }
+    let mut w = FnvWriter(0xcbf2_9ce4_8422_2325);
+    let _ = std::fmt::write(
+        &mut w,
+        format_args!(
+            "lr={};regs={:?};vregs={:?};stubs={:?};gimps={:?};plugs={:?};fs={:#x}",
+            shell.linux_runtime,
+            shell.registers,
+            shell.vector_registers,
+            shell.external_stubs,
+            shell.guest_imports,
+            shell.plugin_modules,
+            shell.initial_fs_base,
+        ),
+    );
+    w.0
+}
+
+/// Semantic per-region object cache key folding guest ISA profile, target triple, opt level,
+/// semantic import/ABI hash, IR schema version, runtime ABI version, region ID, and content hash.
+pub fn velocity_region_cache_key_semantic(
+    guest_isa: &crate::region::IsaProfile,
+    target_triple: &str,
+    opt_level: &str,
+    semantic_abi_hash: u64,
+    region_id: usize,
+    content_hash: u64,
+) -> String {
+    let fnv_mix = |seed: u64, parts: &[&[u8]]| -> u64 {
+        let mut h = seed;
+        for part in parts {
+            for &b in *part {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    };
+    let isa_tag = guest_isa.cache_tag();
+    let abi_bytes = semantic_abi_hash.to_le_bytes();
+    let id_bytes = (region_id as u64).to_le_bytes();
+    let hash_bytes = content_hash.to_le_bytes();
+    let h1 = fnv_mix(
+        0xcbf2_9ce4_8422_2325,
+        &[
+            isa_tag.as_bytes(),
+            target_triple.as_bytes(),
+            opt_level.as_bytes(),
+            &abi_bytes,
+            VELOCITY_IR_SCHEMA_VERSION.as_bytes(),
+            VELOCITY_RUNTIME_ABI_VERSION.as_bytes(),
+            &id_bytes,
+            &hash_bytes,
+        ],
+    );
+    let h2 = fnv_mix(
+        0x8422_2325_cbf2_9ce4,
+        &[
+            &hash_bytes,
+            &id_bytes,
+            &abi_bytes,
+            VELOCITY_RUNTIME_ABI_VERSION.as_bytes(),
+            VELOCITY_IR_SCHEMA_VERSION.as_bytes(),
+            opt_level.as_bytes(),
+            target_triple.as_bytes(),
+            isa_tag.as_bytes(),
+        ],
+    );
+    format!("vreg_{region_id:05}_{h1:016x}_{h2:016x}")
+}
+
+/// Validate a cached ELF64 relocatable `.o` file on disk before reusing it.
+/// Returns `Some(file_len)` if structurally valid, or `None` if missing, truncated, or corrupted.
+fn validate_cached_elf_obj(path: &Path) -> Option<u64> {
+    let bytes = fs::read(path).ok()?;
+    let len = bytes.len();
+    if len < 64 {
+        return None;
+    }
+    // ELF64 little-endian relocatable object (ET_REL = 1)
+    if &bytes[0..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
+        return None;
+    }
+    let e_type = u16::from_le_bytes([bytes[16], bytes[17]]);
+    if e_type != 1 {
+        return None;
+    }
+    let e_shoff = u64::from_le_bytes(bytes[40..48].try_into().ok()?) as usize;
+    let e_shentsize = u16::from_le_bytes([bytes[58], bytes[59]]) as usize;
+    let e_shnum = u16::from_le_bytes([bytes[60], bytes[61]]) as usize;
+    if e_shoff == 0 || e_shentsize < 64 || e_shnum == 0 {
+        return None;
+    }
+    let sh_total = e_shentsize.checked_mul(e_shnum)?;
+    let sh_end = e_shoff.checked_add(sh_total)?;
+    if sh_end > len {
+        return None;
+    }
+    for i in 0..e_shnum {
+        let off = e_shoff + i * e_shentsize;
+        let sh_type = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().ok()?);
+        let sh_offset = u64::from_le_bytes(bytes[off + 24..off + 32].try_into().ok()?) as usize;
+        let sh_size = u64::from_le_bytes(bytes[off + 32..off + 40].try_into().ok()?) as usize;
+        // SHT_NOBITS = 8 occupies no file bytes
+        if sh_type != 8 {
+            let sec_end = sh_offset.checked_add(sh_size)?;
+            if sec_end > len {
+                return None;
+            }
+        }
+    }
+    Some(len as u64)
+}
+
 /// Configuration for the native Cranelift AOT backend.
 #[derive(Debug, Clone)]
 pub struct CraneliftConfig {
@@ -268,6 +400,8 @@ pub struct CraneliftConfig {
     pub cache_dir: Option<PathBuf>,
     /// Guest ISA profile folded into per-region cache keys (ASCENSION ISA-neutral streaming).
     pub guest_isa: crate::region::IsaProfile,
+    /// Bounded parallel region compilation workers (`--jobs N`, default `1`, clamped to `1..=16`).
+    pub jobs: usize,
 }
 
 impl Default for CraneliftConfig {
@@ -279,6 +413,7 @@ impl Default for CraneliftConfig {
             region_budget: 256,
             cache_dir: None,
             guest_isa: crate::region::IsaProfile::default(),
+            jobs: 1,
         }
     }
 }
@@ -1217,6 +1352,8 @@ pub fn compile_native_object(
         spilled_object_bytes,
         peak_rss_kib: read_peak_rss_kib(),
         cgroup_memory_bytes: read_cgroup_memory_bytes(),
+        corrupt_cache_recoveries: 0,
+        jobs: 1,
     };
 
     let runtime_c = emit_runtime_c(program, &reg_map);
@@ -1243,10 +1380,10 @@ pub fn compile_streaming_native_object<F>(
     plan: &RegionPlan,
     all_keys: &[Key],
     cfg: &CraneliftConfig,
-    mut lift_region: F,
+    lift_region: F,
 ) -> Result<CraneliftArtifact, String>
 where
-    F: FnMut(&CompilationRegion) -> Result<Vec<chimera_ir::Block>, String>,
+    F: Fn(&CompilationRegion) -> Result<Vec<chimera_ir::Block>, String> + Sync,
 {
     if shell.registers.len() > MAX_REGS {
         return Err(format!(
@@ -1337,37 +1474,50 @@ where
     pc_to_region_fn.sort_by_key(|(pc, _)| *pc);
     pc_to_region_fn.dedup_by_key(|(pc, _)| *pc);
 
-    let mut fb_ctx = FunctionBuilderContext::new();
-    let mut region_hashes: Vec<u64> = Vec::with_capacity(plan.regions.len());
-    let mut extra_object_paths: Vec<PathBuf> = Vec::with_capacity(plan.regions.len());
-    let mut cache_hits = 0usize;
-    let mut cache_misses = 0usize;
-    let mut spilled_object_bytes = 0u64;
+    let semantic_abi_hash = velocity_semantic_abi_hash(shell);
+    let effective_jobs = cfg.jobs.clamp(1, 16);
     let pid = std::process::id();
 
-    for region in &plan.regions {
+    struct RegionOutcome {
+        idx: usize,
+        content_hash: u64,
+        obj_path: PathBuf,
+        obj_bytes: u64,
+        cache_hit: bool,
+        corrupt_recovered: bool,
+    }
+
+    let process_one_region = |idx: usize,
+                              worker_id: usize,
+                              fb_ctx: &mut FunctionBuilderContext|
+     -> Result<RegionOutcome, String> {
+        let region = &plan.regions[idx];
         // Lazily decode & lift ONLY this region's blocks from original binary bytes.
         let lifted_blocks = lift_region(region)?;
         let content_hash = hash_region_blocks(&lifted_blocks);
-        region_hashes.push(content_hash);
-        let key = velocity_region_cache_key_for_isa(
+        let key = velocity_region_cache_key_semantic(
             &cfg.guest_isa,
             triple_str,
             cfg.opt_level,
+            semantic_abi_hash,
             region.id,
             content_hash,
         );
         let obj_path = rdir.join(format!("{key}.o"));
-        if let Ok(meta) = fs::metadata(&obj_path) {
-            if meta.is_file() && meta.len() > 64 {
-                cache_hits += 1;
-                spilled_object_bytes += meta.len();
-                extra_object_paths.push(obj_path);
-                // `lifted_blocks` dropped here immediately!
-                continue;
+        let mut corrupt_recovered = false;
+        if obj_path.exists() {
+            if let Some(valid_len) = validate_cached_elf_obj(&obj_path) {
+                return Ok(RegionOutcome {
+                    idx,
+                    content_hash,
+                    obj_path,
+                    obj_bytes: valid_len,
+                    cache_hit: true,
+                    corrupt_recovered: false,
+                });
             }
+            corrupt_recovered = true;
         }
-        cache_misses += 1;
         let sym = format!("chimera_region_{}", region.id);
         let robj_builder = ObjectBuilder::new(
             Arc::clone(&isa),
@@ -1401,7 +1551,7 @@ where
         let mut local_block_map: BTreeMap<Key, ClBlock> = BTreeMap::new();
         let mut local_pc_list: Vec<(u64, ClBlock)> = Vec::new();
         {
-            let mut b = FunctionBuilder::new(&mut rctx.func, &mut fb_ctx);
+            let mut b = FunctionBuilder::new(&mut rctx.func, fb_ctx);
             let entry_cl = b.create_block();
             b.append_block_params_for_function_params(entry_cl);
 
@@ -1461,14 +1611,99 @@ where
             .finish()
             .emit()
             .map_err(|e| format!("Cranelift emit region_{}: {e}", region.id))?;
-        spilled_object_bytes += rbytes.len() as u64;
-        let tmp_path = rdir.join(format!("{key}.{pid}.tmp"));
+        let obj_bytes = rbytes.len() as u64;
+        let tmp_path = rdir.join(format!("{key}.{pid}.{worker_id}.{idx}.tmp"));
         fs::write(&tmp_path, &rbytes)
             .map_err(|e| format!("write region obj {}: {e}", tmp_path.display()))?;
-        fs::rename(&tmp_path, &obj_path)
-            .map_err(|e| format!("commit region obj {}: {e}", obj_path.display()))?;
-        extra_object_paths.push(obj_path);
-        // Both `rmod` and `lifted_blocks` are dropped immediately at end of loop iteration!
+        if let Err(e) = fs::rename(&tmp_path, &obj_path) {
+            let _ = fs::remove_file(&tmp_path);
+            if validate_cached_elf_obj(&obj_path).is_none() {
+                return Err(format!("commit region obj {}: {e}", obj_path.display()));
+            }
+        }
+        Ok(RegionOutcome {
+            idx,
+            content_hash,
+            obj_path,
+            obj_bytes,
+            cache_hit: false,
+            corrupt_recovered,
+        })
+    };
+
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let mut outcomes: Vec<RegionOutcome> = Vec::with_capacity(plan.regions.len());
+
+    if effective_jobs <= 1 || plan.regions.len() <= 1 {
+        for idx in 0..plan.regions.len() {
+            outcomes.push(process_one_region(idx, 0, &mut fb_ctx)?);
+        }
+    } else {
+        let worker_count = effective_jobs.min(plan.regions.len());
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let abort_flag = std::sync::atomic::AtomicBool::new(false);
+        let worker_results: Vec<Result<Vec<RegionOutcome>, String>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for wid in 0..worker_count {
+                let next_idx_ref = &next_idx;
+                let abort_ref = &abort_flag;
+                let process_ref = &process_one_region;
+                let total_regions = plan.regions.len();
+                handles.push(s.spawn(move || {
+                    let mut local_fb = FunctionBuilderContext::new();
+                    let mut local_out = Vec::new();
+                    loop {
+                        if abort_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next_idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= total_regions {
+                            break;
+                        }
+                        match process_ref(idx, wid, &mut local_fb) {
+                            Ok(o) => local_out.push(o),
+                            Err(e) => {
+                                abort_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    Ok(local_out)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("parallel region worker panicked".to_string()))
+                })
+                .collect()
+        });
+        for res in worker_results {
+            outcomes.extend(res?);
+        }
+        // Deterministic region index ordering regardless of worker completion order.
+        outcomes.sort_by_key(|o| o.idx);
+    }
+
+    let mut region_hashes: Vec<u64> = Vec::with_capacity(outcomes.len());
+    let mut extra_object_paths: Vec<PathBuf> = Vec::with_capacity(outcomes.len());
+    let mut cache_hits = 0usize;
+    let mut cache_misses = 0usize;
+    let mut corrupt_cache_recoveries = 0usize;
+    let mut spilled_object_bytes = 0u64;
+    for o in outcomes {
+        region_hashes.push(o.content_hash);
+        extra_object_paths.push(o.obj_path);
+        spilled_object_bytes += o.obj_bytes;
+        if o.cache_hit {
+            cache_hits += 1;
+        } else {
+            cache_misses += 1;
+        }
+        if o.corrupt_recovered {
+            corrupt_cache_recoveries += 1;
+        }
     }
 
     // Emit flat sorted `.data.rel.ro` PC->Region dispatch table.
@@ -1678,6 +1913,8 @@ where
         spilled_object_bytes,
         peak_rss_kib: read_peak_rss_kib(),
         cgroup_memory_bytes: read_cgroup_memory_bytes(),
+        corrupt_cache_recoveries,
+        jobs: effective_jobs,
     };
     let runtime_c = emit_runtime_c(shell, &reg_map);
     Ok(CraneliftArtifact {

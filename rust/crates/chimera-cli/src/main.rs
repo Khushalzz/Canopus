@@ -66,6 +66,7 @@ fn run() -> Result<(), String> {
     let mut recover_seeds = false;
     let mut lift_mode = LiftMode::Recursive;
     let mut region_budget: usize = 256;
+    let mut jobs: usize = 1;
     let mut max_blocks: usize = 131_072;
     let mut lib_paths: Vec<PathBuf> = Vec::new();
     let mut host_bridge_libs: Vec<String> = Vec::new();
@@ -106,6 +107,18 @@ fn run() -> Result<(), String> {
                         ))
                     }
                 };
+            }
+            "--jobs" | "-j" => {
+                let raw = args
+                    .next()
+                    .ok_or("--jobs requires a worker count (1..=16)")?;
+                let parsed: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --jobs value: {raw}"))?;
+                if parsed == 0 || parsed > 16 {
+                    return Err(format!("--jobs must be between 1 and 16, got {parsed}"));
+                }
+                jobs = parsed;
             }
             "--region-budget" => {
                 region_budget = args
@@ -469,6 +482,7 @@ fn run() -> Result<(), String> {
             region_budget,
             cache_dir: cache_dir.clone(),
             guest_isa: guest_isa_profile.clone(),
+            jobs,
         };
         let artifact =
             compile_streaming_native_object(&shell, &plan, &all_keys, &cl_cfg, |region| {
@@ -517,6 +531,8 @@ fn run() -> Result<(), String> {
                         "link_ms": link_ms,
                         "region_cache_hits": v.cache_hits,
                         "region_cache_misses": v.cache_misses,
+                        "corrupt_cache_recoveries": v.corrupt_cache_recoveries,
+                        "jobs": v.jobs,
                         "spilled_object_bytes": v.spilled_object_bytes,
                         "peak_rss_kib": chimera_codegen::read_peak_rss_kib(),
                         "cgroup_memory_bytes": chimera_codegen::read_cgroup_memory_bytes(),
@@ -592,6 +608,7 @@ fn run() -> Result<(), String> {
                 region_budget,
                 cache_dir: cache_dir.clone(),
                 guest_isa: guest_isa_profile.clone(),
+                jobs,
             };
             let lift_mode_str = match lift_mode {
                 LiftMode::Recursive => "recursive",

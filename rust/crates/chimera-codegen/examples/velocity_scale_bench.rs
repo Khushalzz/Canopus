@@ -138,6 +138,7 @@ fn main() {
         region_budget,
         cache_dir: Some(cache_dir.clone()),
         guest_isa: Default::default(),
+        jobs: 1,
     };
 
     // 1. Cold build (all regions compiled and spilled to disk)

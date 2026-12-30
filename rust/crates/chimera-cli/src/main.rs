@@ -491,6 +491,8 @@ fn run() -> Result<(), String> {
                     .map_err(|e| format!("streaming region {} lift error: {e}", region.id))
             })?;
         let mut link_ms = 0u64;
+        let mut exe_cache_hit = false;
+        let mut exe_corrupt_recovered = false;
         if let Some(obj_path) = &emit_obj {
             fs::write(obj_path, &artifact.object_bytes).map_err(|e| e.to_string())?;
         }
@@ -504,11 +506,73 @@ fn run() -> Result<(), String> {
                         .join(out_path)
                 };
                 let t_link = std::time::Instant::now();
-                link_native_binary_with_opts(&artifact, &abs_out, compiler, &link_opts)?;
+                let emit_ckpts =
+                    std::env::var("CHIMERA_EMIT_BLOCK_CHECKPOINTS").as_deref() == Ok("1");
+                let exe_key = cache_dir.as_ref().map(|_| {
+                    cache::compute_exe_cache_key(&cache::ExeCacheKeyInputs {
+                        raw_binary: &raw,
+                        target: &target,
+                        guest_isa: &guest_isa_profile.cache_tag(),
+                        android,
+                        do_opt,
+                        emit_block_checkpoints: emit_ckpts,
+                        region_budget,
+                        lift_mode: match lift_mode {
+                            LiftMode::Recursive => "recursive",
+                            LiftMode::Superset => "superset",
+                        },
+                        recover_seeds,
+                        dynamic_elf,
+                        allow_traps,
+                        max_blocks,
+                        extra_seeds: &extra_seeds,
+                        lib_paths: &lib_paths,
+                        dll_dirs: &dll_dirs,
+                        plugin_dsos: &plugin_dsos,
+                        host_bridge_libs: &host_bridge_libs,
+                        compiler,
+                        link_opts: &link_opts,
+                        artifact: &artifact,
+                    })
+                });
+                let mut linked_from_cache = false;
+                if let (Some(cdir), Some(ekey)) = (&cache_dir, &exe_key) {
+                    match cache::try_install_cached_exe(
+                        cdir,
+                        ekey,
+                        &abs_out,
+                        native_target,
+                        link_opts.shared_lib,
+                    ) {
+                        cache::ExeCacheLookup::Hit => {
+                            linked_from_cache = true;
+                            exe_cache_hit = true;
+                        }
+                        cache::ExeCacheLookup::CorruptRecovered => {
+                            exe_corrupt_recovered = true;
+                        }
+                        cache::ExeCacheLookup::Miss => {}
+                    }
+                }
+                if !linked_from_cache {
+                    link_native_binary_with_opts(&artifact, &abs_out, compiler, &link_opts)?;
+                    if let (Some(cdir), Some(ekey)) = (&cache_dir, &exe_key) {
+                        let _ = cache::publish_cached_exe(
+                            cdir,
+                            ekey,
+                            &abs_out,
+                            native_target,
+                            link_opts.shared_lib,
+                        );
+                    }
+                }
                 link_ms = t_link.elapsed().as_millis() as u64;
             } else {
                 fs::write(out_path, &artifact.object_bytes).map_err(|e| e.to_string())?;
             }
+        }
+        if let Some(sdir) = &artifact.staging_dir {
+            let _ = fs::remove_dir_all(sdir);
         }
         if json_out {
             let v = &artifact.telemetry;
@@ -524,7 +588,9 @@ fn run() -> Result<(), String> {
                     "target_triple": native_target.cranelift_triple(),
                     "blocks": all_keys.len(),
                     "regions": artifact.region_count,
-                    "cache_hit": v.cache_misses == 0 && v.cache_hits > 0,
+                    "cache_hit": (v.cache_misses == 0 && v.cache_hits > 0) || exe_cache_hit,
+                    "exe_cache_hit": exe_cache_hit,
+                    "exe_corrupt_recovered": exe_corrupt_recovered,
                     "velocity": {
                         "discover_ms": discover_ms,
                         "partition_ms": partition_ms,
@@ -532,7 +598,9 @@ fn run() -> Result<(), String> {
                         "link_ms": link_ms,
                         "region_cache_hits": v.cache_hits,
                         "region_cache_misses": v.cache_misses,
-                        "corrupt_cache_recoveries": v.corrupt_cache_recoveries,
+                        "corrupt_cache_recoveries": v.corrupt_cache_recoveries + usize::from(exe_corrupt_recovered),
+                        "exe_cache_hit": exe_cache_hit,
+                        "exe_corrupt_recovered": exe_corrupt_recovered,
                         "jobs": v.jobs,
                         "spilled_object_bytes": v.spilled_object_bytes,
                         "peak_rss_kib": chimera_codegen::read_peak_rss_kib(),
@@ -668,6 +736,9 @@ fn run() -> Result<(), String> {
                 } else {
                     fs::write(out_path, &artifact.object_bytes).map_err(|e| e.to_string())?;
                 }
+            }
+            if let Some(sdir) = &artifact.staging_dir {
+                let _ = fs::remove_dir_all(sdir);
             }
         }
         Backend::LegacyAsm => {

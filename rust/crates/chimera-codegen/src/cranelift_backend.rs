@@ -20,7 +20,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -293,92 +293,222 @@ pub fn velocity_region_cache_key_semantic(
     region_id: usize,
     content_hash: u64,
 ) -> String {
-    let fnv_mix = |seed: u64, parts: &[&[u8]]| -> u64 {
-        let mut h = seed;
-        for part in parts {
-            for &b in *part {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            h ^= 0xff;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        h
-    };
-    let isa_tag = guest_isa.cache_tag();
-    let abi_bytes = semantic_abi_hash.to_le_bytes();
-    let id_bytes = (region_id as u64).to_le_bytes();
-    let hash_bytes = content_hash.to_le_bytes();
-    let h1 = fnv_mix(
-        0xcbf2_9ce4_8422_2325,
-        &[
-            isa_tag.as_bytes(),
-            target_triple.as_bytes(),
-            opt_level.as_bytes(),
-            &abi_bytes,
-            VELOCITY_IR_SCHEMA_VERSION.as_bytes(),
-            VELOCITY_RUNTIME_ABI_VERSION.as_bytes(),
-            &id_bytes,
-            &hash_bytes,
-        ],
-    );
-    let h2 = fnv_mix(
-        0x8422_2325_cbf2_9ce4,
-        &[
-            &hash_bytes,
-            &id_bytes,
-            &abi_bytes,
-            VELOCITY_RUNTIME_ABI_VERSION.as_bytes(),
-            VELOCITY_IR_SCHEMA_VERSION.as_bytes(),
-            opt_level.as_bytes(),
-            target_triple.as_bytes(),
-            isa_tag.as_bytes(),
-        ],
-    );
-    format!("vreg_{region_id:05}_{h1:016x}_{h2:016x}")
+    let mut h = crate::sha256::Sha256::new();
+    h.update_len_prefixed("domain", b"canopus-velocity-region-v2");
+    h.update_len_prefixed("compiler_pkg_ver", env!("CARGO_PKG_VERSION").as_bytes());
+    h.update_len_prefixed("ir_schema", VELOCITY_IR_SCHEMA_VERSION.as_bytes());
+    h.update_len_prefixed("rt_abi", VELOCITY_RUNTIME_ABI_VERSION.as_bytes());
+    h.update_len_prefixed("guest_isa", guest_isa.cache_tag().as_bytes());
+    h.update_len_prefixed("target_triple", target_triple.as_bytes());
+    h.update_len_prefixed("opt_level", opt_level.as_bytes());
+    h.update_len_prefixed("semantic_abi_hash", &semantic_abi_hash.to_le_bytes());
+    h.update_len_prefixed("region_id", &(region_id as u64).to_le_bytes());
+    h.update_len_prefixed("content_hash", &content_hash.to_le_bytes());
+    let hex = h.finalize_hex();
+    format!("vreg_{region_id:05}_{}", &hex[..32])
 }
 
-/// Validate a cached ELF64 relocatable `.o` file on disk before reusing it.
-/// Returns `Some(file_len)` if structurally valid, or `None` if missing, truncated, or corrupted.
-fn validate_cached_elf_obj(path: &Path) -> Option<u64> {
-    let bytes = fs::read(path).ok()?;
+/// Expected ELF `e_machine` constant for a `NativeTarget`.
+pub fn expected_elf_machine(target: NativeTarget) -> u16 {
+    match target {
+        NativeTarget::Aarch64Linux | NativeTarget::Aarch64Android => 183, // EM_AARCH64
+        NativeTarget::Riscv64Linux => 243,                                // EM_RISCV
+        NativeTarget::X86_64Linux => 62,                                  // EM_X86_64
+    }
+}
+
+/// Validate ELF64 little-endian relocatable `.o` bytes including `e_machine` and section bounds.
+fn validate_elf_obj_bytes(bytes: &[u8], expected_e_machine: u16) -> bool {
     let len = bytes.len();
     if len < 64 {
-        return None;
+        return false;
     }
-    // ELF64 little-endian relocatable object (ET_REL = 1)
     if &bytes[0..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
-        return None;
+        return false;
     }
     let e_type = u16::from_le_bytes([bytes[16], bytes[17]]);
-    if e_type != 1 {
-        return None;
+    let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    if e_type != 1 || e_machine != expected_e_machine {
+        return false;
     }
-    let e_shoff = u64::from_le_bytes(bytes[40..48].try_into().ok()?) as usize;
+    let e_shoff = match bytes[40..48].try_into() {
+        Ok(b) => u64::from_le_bytes(b) as usize,
+        Err(_) => return false,
+    };
     let e_shentsize = u16::from_le_bytes([bytes[58], bytes[59]]) as usize;
     let e_shnum = u16::from_le_bytes([bytes[60], bytes[61]]) as usize;
     if e_shoff == 0 || e_shentsize < 64 || e_shnum == 0 {
-        return None;
+        return false;
     }
-    let sh_total = e_shentsize.checked_mul(e_shnum)?;
-    let sh_end = e_shoff.checked_add(sh_total)?;
+    let Some(sh_total) = e_shentsize.checked_mul(e_shnum) else {
+        return false;
+    };
+    let Some(sh_end) = e_shoff.checked_add(sh_total) else {
+        return false;
+    };
     if sh_end > len {
-        return None;
+        return false;
     }
     for i in 0..e_shnum {
         let off = e_shoff + i * e_shentsize;
-        let sh_type = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().ok()?);
-        let sh_offset = u64::from_le_bytes(bytes[off + 24..off + 32].try_into().ok()?) as usize;
-        let sh_size = u64::from_le_bytes(bytes[off + 32..off + 40].try_into().ok()?) as usize;
-        // SHT_NOBITS = 8 occupies no file bytes
+        let sh_type = u32::from_le_bytes([
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ]);
+        let sh_offset = match bytes[off + 24..off + 32].try_into() {
+            Ok(b) => u64::from_le_bytes(b) as usize,
+            Err(_) => return false,
+        };
+        let sh_size = match bytes[off + 32..off + 40].try_into() {
+            Ok(b) => u64::from_le_bytes(b) as usize,
+            Err(_) => return false,
+        };
         if sh_type != 8 {
-            let sec_end = sh_offset.checked_add(sh_size)?;
+            let Some(sec_end) = sh_offset.checked_add(sh_size) else {
+                return false;
+            };
             if sec_end > len {
-                return None;
+                return false;
             }
         }
     }
-    Some(len as u64)
+    true
+}
+
+/// Validate ELF64 little-endian executable or shared library bytes including `e_machine` and phdr bounds.
+pub fn validate_elf_exe_bytes(bytes: &[u8], expected_e_machine: u16, shared_lib: bool) -> bool {
+    let len = bytes.len();
+    if len < 64 {
+        return false;
+    }
+    if &bytes[0..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
+        return false;
+    }
+    let e_type = u16::from_le_bytes([bytes[16], bytes[17]]);
+    let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    let type_ok = if shared_lib {
+        e_type == 3 // ET_DYN
+    } else {
+        e_type == 2 || e_type == 3 // ET_EXEC or PIE ET_DYN
+    };
+    if !type_ok || e_machine != expected_e_machine {
+        return false;
+    }
+    let e_phoff = match bytes[32..40].try_into() {
+        Ok(b) => u64::from_le_bytes(b) as usize,
+        Err(_) => return false,
+    };
+    let e_phentsize = u16::from_le_bytes([bytes[54], bytes[55]]) as usize;
+    let e_phnum = u16::from_le_bytes([bytes[56], bytes[57]]) as usize;
+    if e_phoff == 0 || e_phentsize < 56 || e_phnum == 0 {
+        return false;
+    }
+    let Some(ph_total) = e_phentsize.checked_mul(e_phnum) else {
+        return false;
+    };
+    let Some(ph_end) = e_phoff.checked_add(ph_total) else {
+        return false;
+    };
+    ph_end <= len
+}
+
+fn set_private_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create dir {}: {e}", dir.display()))?;
+    set_private_mode(dir, 0o700);
+    Ok(())
+}
+
+fn make_private_staging_dir(cache_root: &Path) -> Result<PathBuf, String> {
+    let base = cache_root.join("staging");
+    ensure_private_dir(&base)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = base.join(format!("build_{}_{}", std::process::id(), nanos));
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+fn atomic_publish_private(final_path: &Path, tmp_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    fs::write(tmp_path, bytes)
+        .map_err(|e| format!("write temp cache {}: {e}", tmp_path.display()))?;
+    set_private_mode(tmp_path, 0o600);
+    fs::rename(tmp_path, final_path).map_err(|e| {
+        let _ = fs::remove_file(tmp_path);
+        format!("commit cache {}: {e}", final_path.display())
+    })
+}
+
+/// Read a cached region `.o` ONCE into memory, validate ELF64 + `e_machine` + full-file SHA-256
+/// against its `.o.sha256` sidecar, and materialize the exact verified bytes into a private
+/// per-build staging directory so downstream linking has zero verify-then-reopen TOCTOU race.
+fn read_verified_cached_elf_obj(
+    rdir: &Path,
+    key: &str,
+    expected_e_machine: u16,
+    staging_dir: &Path,
+) -> Option<(PathBuf, u64, String)> {
+    let obj_path = rdir.join(format!("{key}.o"));
+    let sha_path = rdir.join(format!("{key}.o.sha256"));
+    let bytes = fs::read(&obj_path).ok()?;
+    if !validate_elf_obj_bytes(&bytes, expected_e_machine) {
+        return None;
+    }
+    let expected_hex = fs::read_to_string(&sha_path).ok()?;
+    let expected_hex = expected_hex.trim();
+    if expected_hex.len() != 64 {
+        return None;
+    }
+    let actual_hex = crate::sha256::sha256_hex(&bytes);
+    if actual_hex != expected_hex {
+        return None;
+    }
+    let staged = staging_dir.join(format!("{key}.o"));
+    fs::write(&staged, &bytes).ok()?;
+    set_private_mode(&staged, 0o600);
+    Some((staged, bytes.len() as u64, actual_hex))
+}
+
+/// Atomically publish a newly compiled region `.o` + `.o.sha256` digest sidecar into `rdir`,
+/// and write the exact bytes into the private `staging_dir` for race-free linking.
+fn publish_cached_elf_obj(
+    rdir: &Path,
+    key: &str,
+    bytes: &[u8],
+    staging_dir: &Path,
+    worker_id: usize,
+    idx: usize,
+) -> Result<(PathBuf, String), String> {
+    let pid = std::process::id();
+    let digest = crate::sha256::sha256_hex(bytes);
+    let obj_path = rdir.join(format!("{key}.o"));
+    let sha_path = rdir.join(format!("{key}.o.sha256"));
+    let obj_tmp = rdir.join(format!("{key}.o.{pid}.{worker_id}.{idx}.tmp"));
+    let sha_tmp = rdir.join(format!("{key}.o.sha256.{pid}.{worker_id}.{idx}.tmp"));
+
+    let _ = atomic_publish_private(&obj_path, &obj_tmp, bytes);
+    let _ = atomic_publish_private(&sha_path, &sha_tmp, format!("{digest}\n").as_bytes());
+
+    let staged = staging_dir.join(format!("{key}.o"));
+    fs::write(&staged, bytes)
+        .map_err(|e| format!("write staged region obj {}: {e}", staged.display()))?;
+    set_private_mode(&staged, 0o600);
+    Ok((staged, digest))
 }
 
 /// Configuration for the native Cranelift AOT backend.
@@ -449,6 +579,10 @@ pub struct CraneliftArtifact {
     pub extra_object_paths: Vec<PathBuf>,
     /// Stage-level timing, cache, and memory telemetry.
     pub telemetry: VelocityTelemetry,
+    /// Ordered `(region_cache_key, obj_sha256_hex)` for every validated region object.
+    pub validated_region_digests: Vec<(String, String)>,
+    /// Private per-build staging directory holding verified `.o` copies (no TOCTOU reopen race).
+    pub staging_dir: Option<PathBuf>,
 }
 
 struct RtFuncs {
@@ -680,6 +814,30 @@ fn fop_code(fop: &str) -> Result<i32, String> {
     })
 }
 
+const MULTI_CTX_DISPATCH_TAG: u64 = 1u64 << 63;
+
+/// Builds a bijective cross-region dispatch ID for every IR block `Key`.
+/// - Empty-context blocks and unique-PC context blocks use their exact guest `pc`.
+/// - When multiple distinct non-empty contexts share the same `pc`, each clone gets a unique
+///   tagged synthetic dispatch ID `(1 << 63) | block_index` so cross-region dispatch never
+///   silently aliases or selects a semantically distinct clone.
+fn build_key_dispatch_ids(all_keys: &[Key]) -> HashMap<Key, u64> {
+    let mut pc_counts: HashMap<u64, usize> = HashMap::with_capacity(all_keys.len());
+    for k in all_keys {
+        *pc_counts.entry(k.pc).or_insert(0) += 1;
+    }
+    let mut map = HashMap::with_capacity(all_keys.len());
+    for (idx, k) in all_keys.iter().enumerate() {
+        let did = if k.context.is_empty() || pc_counts.get(&k.pc).copied().unwrap_or(0) == 1 {
+            k.pc
+        } else {
+            MULTI_CTX_DISPATCH_TAG | (idx as u64)
+        };
+        map.insert(k.clone(), did);
+    }
+    map
+}
+
 /// Compile a `chimera_ir::Program` into a native ELF object for the configured target via Cranelift.
 pub fn compile_native_object(
     program: &Program,
@@ -736,7 +894,8 @@ pub fn compile_native_object(
 
     let rt = declare_rt_funcs(&mut module)?;
 
-    let all_known_keys: HashSet<Key> = program.blocks.iter().map(|b| b.key.clone()).collect();
+    let all_program_keys: Vec<Key> = program.blocks.iter().map(|b| b.key.clone()).collect();
+    let key_dispatch_ids = build_key_dispatch_ids(&all_program_keys);
     let t_part = Instant::now();
     let plan = partition_program(program, cfg.region_budget);
     let partition_ms = t_part.elapsed().as_millis() as u64;
@@ -839,7 +998,7 @@ pub fn compile_native_object(
                 &mut alloc_msg,
                 &block_refs,
                 &block_map,
-                &all_known_keys,
+                &key_dispatch_ids,
                 &reg_map,
                 vm_ptr,
                 scratch_slot,
@@ -948,35 +1107,42 @@ pub fn compile_native_object(
                 .declare_function(&sym, region_linkage, &region_sig)
                 .map_err(|e| format!("declare {sym}: {e}"))?;
             region_func_ids.push(fid);
-            for &pc in &region.entry_pcs {
-                pc_to_region_fn.push((pc, fid));
+            for &bidx in &region.block_indices {
+                let k = &program.blocks[bidx].key;
+                if let Some(&did) = key_dispatch_ids.get(k) {
+                    pc_to_region_fn.push((did, fid));
+                }
             }
         }
         pc_to_region_fn.sort_by_key(|(pc, _)| *pc);
         pc_to_region_fn.dedup_by_key(|(pc, _)| *pc);
 
+        let expected_em = expected_elf_machine(cfg.target);
+        let nonstream_staging = if let Some(cdir) = &cfg.cache_dir {
+            Some(make_private_staging_dir(cdir)?)
+        } else {
+            None
+        };
         if let Some(rdir) = spill_dir {
-            // VELOCITY bounded-memory disk-spilled per-region compilation with selective invalidation:
-            // Each Tarjan-SCC region compiles inside a short-lived ObjectModule that is emitted to
-            // `<cache_dir>/velocity_regions/<key>.o` and immediately dropped, bounding Cranelift RAM
-            // to O(region_budget) regardless of total program basic-block count.
-            let pid = std::process::id();
+            ensure_private_dir(&rdir)?;
+            let semantic_abi_hash = velocity_semantic_abi_hash(program);
+            let sdir = nonstream_staging.as_ref().expect("staging dir");
             for region in &plan.regions {
-                let key = velocity_region_cache_key_for_isa(
+                let key = velocity_region_cache_key_semantic(
                     &cfg.guest_isa,
                     triple_str,
                     cfg.opt_level,
+                    semantic_abi_hash,
                     region.id,
                     region.content_hash,
                 );
-                let obj_path = rdir.join(format!("{key}.o"));
-                if let Ok(meta) = fs::metadata(&obj_path) {
-                    if meta.is_file() && meta.len() > 64 {
-                        cache_hits += 1;
-                        spilled_object_bytes += meta.len();
-                        extra_object_paths.push(obj_path);
-                        continue;
-                    }
+                if let Some((staged, valid_len, _digest)) =
+                    read_verified_cached_elf_obj(&rdir, &key, expected_em, sdir)
+                {
+                    cache_hits += 1;
+                    spilled_object_bytes += valid_len;
+                    extra_object_paths.push(staged);
+                    continue;
                 }
                 cache_misses += 1;
                 let sym = format!("chimera_region_{}", region.id);
@@ -1025,20 +1191,11 @@ pub fn compile_native_object(
                         if local_block_map.insert(ir_blk.key.clone(), clb).is_some() {
                             return Err(format!("duplicate IR block key {:?}", ir_blk.key));
                         }
-                        if ir_blk.key.context.is_empty() {
-                            local_pc_list.push((ir_blk.key.pc, clb));
+                        if let Some(&did) = key_dispatch_ids.get(&ir_blk.key) {
+                            local_pc_list.push((did, clb));
                         }
                         region_blocks.push(ir_blk);
                     }
-                    for ir_blk in &region_blocks {
-                        if !ir_blk.key.context.is_empty() {
-                            if let Some(&clb) = local_block_map.get(&ir_blk.key) {
-                                local_pc_list.push((ir_blk.key.pc, clb));
-                            }
-                        }
-                    }
-                    // Stable sort preserves empty-context entries before context-cloned fallbacks,
-                    // so dedup_by_key always prefers the context.is_empty() block when present.
                     local_pc_list.sort_by_key(|(pc, _)| *pc);
                     local_pc_list.dedup_by_key(|(pc, _)| *pc);
 
@@ -1069,7 +1226,7 @@ pub fn compile_native_object(
                         &mut r_alloc_msg,
                         &region_blocks,
                         &local_block_map,
-                        &all_known_keys,
+                        &key_dispatch_ids,
                         &reg_map,
                         vm_ptr,
                         scratch_slot,
@@ -1088,12 +1245,9 @@ pub fn compile_native_object(
                     .emit()
                     .map_err(|e| format!("Cranelift emit region_{}: {e}", region.id))?;
                 spilled_object_bytes += rbytes.len() as u64;
-                let tmp_path = rdir.join(format!("{key}.{pid}.tmp"));
-                fs::write(&tmp_path, &rbytes)
-                    .map_err(|e| format!("write region obj {}: {e}", tmp_path.display()))?;
-                fs::rename(&tmp_path, &obj_path)
-                    .map_err(|e| format!("commit region obj {}: {e}", obj_path.display()))?;
-                extra_object_paths.push(obj_path);
+                let (staged, _digest) =
+                    publish_cached_elf_obj(&rdir, &key, &rbytes, sdir, 0, region.id)?;
+                extra_object_paths.push(staged);
             }
         } else {
             // In-memory multi-region path: compile each region independently and clear context.
@@ -1115,20 +1269,11 @@ pub fn compile_native_object(
                         if local_block_map.insert(ir_blk.key.clone(), clb).is_some() {
                             return Err(format!("duplicate IR block key {:?}", ir_blk.key));
                         }
-                        if ir_blk.key.context.is_empty() {
-                            local_pc_list.push((ir_blk.key.pc, clb));
+                        if let Some(&did) = key_dispatch_ids.get(&ir_blk.key) {
+                            local_pc_list.push((did, clb));
                         }
                         region_blocks.push(ir_blk);
                     }
-                    for ir_blk in &region_blocks {
-                        if !ir_blk.key.context.is_empty() {
-                            if let Some(&clb) = local_block_map.get(&ir_blk.key) {
-                                local_pc_list.push((ir_blk.key.pc, clb));
-                            }
-                        }
-                    }
-                    // Stable sort preserves empty-context entries before context-cloned fallbacks,
-                    // so dedup_by_key always prefers the context.is_empty() block when present.
                     local_pc_list.sort_by_key(|(pc, _)| *pc);
                     local_pc_list.dedup_by_key(|(pc, _)| *pc);
 
@@ -1159,7 +1304,7 @@ pub fn compile_native_object(
                         &mut alloc_msg,
                         &region_blocks,
                         &local_block_map,
-                        &all_known_keys,
+                        &key_dispatch_ids,
                         &reg_map,
                         vm_ptr,
                         scratch_slot,
@@ -1387,6 +1532,8 @@ pub fn compile_native_object(
         region_hashes,
         extra_object_paths,
         telemetry,
+        validated_region_digests: Vec::new(),
+        staging_dir: None,
     })
 }
 
@@ -1451,16 +1598,18 @@ where
     let mut module = ObjectModule::new(obj_builder);
     let rt = declare_rt_funcs(&mut module)?;
 
-    let all_known_keys: HashSet<Key> = all_keys.iter().cloned().collect();
+    let key_dispatch_ids = build_key_dispatch_ids(all_keys);
     let region_count = plan.regions.len().max(1);
     let t_compile = Instant::now();
 
     let spill_root = cfg.cache_dir.clone().unwrap_or_else(|| {
         std::env::temp_dir().join(format!("canopus_stream_objs_{}", std::process::id()))
     });
+    ensure_private_dir(&spill_root)?;
     let rdir = spill_root.join("velocity_regions");
-    fs::create_dir_all(&rdir)
-        .map_err(|e| format!("create velocity_regions dir {}: {e}", rdir.display()))?;
+    ensure_private_dir(&rdir)?;
+    let staging_dir = make_private_staging_dir(&spill_root)?;
+    let expected_em = expected_elf_machine(cfg.target);
 
     let mut main_sig = module.make_signature();
     main_sig.params.push(AbiParam::new(types::I64));
@@ -1488,8 +1637,12 @@ where
         let fid = module
             .declare_function(&sym, Linkage::Import, &region_sig)
             .map_err(|e| format!("declare {sym}: {e}"))?;
-        for &pc in &region.entry_pcs {
-            pc_to_region_fn.push((pc, fid));
+        for &bidx in &region.block_indices {
+            if let Some(k) = all_keys.get(bidx) {
+                if let Some(&did) = key_dispatch_ids.get(k) {
+                    pc_to_region_fn.push((did, fid));
+                }
+            }
         }
     }
     pc_to_region_fn.sort_by_key(|(pc, _)| *pc);
@@ -1497,11 +1650,11 @@ where
 
     let semantic_abi_hash = velocity_semantic_abi_hash(shell);
     let effective_jobs = cfg.jobs.clamp(1, 16);
-    let pid = std::process::id();
-
     struct RegionOutcome {
         idx: usize,
         content_hash: u64,
+        region_key: String,
+        obj_sha256: String,
         obj_path: PathBuf,
         obj_bytes: u64,
         cache_hit: bool,
@@ -1527,11 +1680,15 @@ where
         let obj_path = rdir.join(format!("{key}.o"));
         let mut corrupt_recovered = false;
         if obj_path.exists() {
-            if let Some(valid_len) = validate_cached_elf_obj(&obj_path) {
+            if let Some((staged, valid_len, digest)) =
+                read_verified_cached_elf_obj(&rdir, &key, expected_em, &staging_dir)
+            {
                 return Ok(RegionOutcome {
                     idx,
                     content_hash,
-                    obj_path,
+                    region_key: key,
+                    obj_sha256: digest,
+                    obj_path: staged,
                     obj_bytes: valid_len,
                     cache_hit: true,
                     corrupt_recovered: false,
@@ -1582,17 +1739,10 @@ where
                 if local_block_map.insert(ir_blk.key.clone(), clb).is_some() {
                     return Err(format!("duplicate IR block key {:?}", ir_blk.key));
                 }
-                if ir_blk.key.context.is_empty() {
-                    local_pc_list.push((ir_blk.key.pc, clb));
+                if let Some(&did) = key_dispatch_ids.get(&ir_blk.key) {
+                    local_pc_list.push((did, clb));
                 }
                 region_refs.push(ir_blk);
-            }
-            for ir_blk in &region_refs {
-                if !ir_blk.key.context.is_empty() {
-                    if let Some(&clb) = local_block_map.get(&ir_blk.key) {
-                        local_pc_list.push((ir_blk.key.pc, clb));
-                    }
-                }
             }
             local_pc_list.sort_by_key(|(pc, _)| *pc);
             local_pc_list.dedup_by_key(|(pc, _)| *pc);
@@ -1621,7 +1771,7 @@ where
                 &mut r_alloc_msg,
                 &region_refs,
                 &local_block_map,
-                &all_known_keys,
+                &key_dispatch_ids,
                 &reg_map,
                 vm_ptr,
                 scratch_slot,
@@ -1640,19 +1790,14 @@ where
             .emit()
             .map_err(|e| format!("Cranelift emit region_{}: {e}", region.id))?;
         let obj_bytes = rbytes.len() as u64;
-        let tmp_path = rdir.join(format!("{key}.{pid}.{worker_id}.{idx}.tmp"));
-        fs::write(&tmp_path, &rbytes)
-            .map_err(|e| format!("write region obj {}: {e}", tmp_path.display()))?;
-        if let Err(e) = fs::rename(&tmp_path, &obj_path) {
-            let _ = fs::remove_file(&tmp_path);
-            if validate_cached_elf_obj(&obj_path).is_none() {
-                return Err(format!("commit region obj {}: {e}", obj_path.display()));
-            }
-        }
+        let (staged, digest) =
+            publish_cached_elf_obj(&rdir, &key, &rbytes, &staging_dir, worker_id, idx)?;
         Ok(RegionOutcome {
             idx,
             content_hash,
-            obj_path,
+            region_key: key,
+            obj_sha256: digest,
+            obj_path: staged,
             obj_bytes,
             cache_hit: false,
             corrupt_recovered,
@@ -1715,6 +1860,7 @@ where
     }
 
     let mut region_hashes: Vec<u64> = Vec::with_capacity(outcomes.len());
+    let mut validated_region_digests: Vec<(String, String)> = Vec::with_capacity(outcomes.len());
     let mut extra_object_paths: Vec<PathBuf> = Vec::with_capacity(outcomes.len());
     let mut cache_hits = 0usize;
     let mut cache_misses = 0usize;
@@ -1722,6 +1868,7 @@ where
     let mut spilled_object_bytes = 0u64;
     for o in outcomes {
         region_hashes.push(o.content_hash);
+        validated_region_digests.push((o.region_key, o.obj_sha256));
         extra_object_paths.push(o.obj_path);
         spilled_object_bytes += o.obj_bytes;
         if o.cache_hit {
@@ -1954,6 +2101,8 @@ where
         region_hashes,
         extra_object_paths,
         telemetry,
+        validated_region_digests,
+        staging_dir: Some(staging_dir),
     })
 }
 
@@ -2050,7 +2199,7 @@ fn lower_blocks_into_func<F>(
     alloc_msg: &mut F,
     blocks: &[&chimera_ir::Block],
     block_map: &BTreeMap<Key, ClBlock>,
-    all_known_keys: &HashSet<Key>,
+    key_dispatch_ids: &HashMap<Key, u64>,
     reg_map: &HashMap<String, usize>,
     vm_ptr: ClValue,
     scratch_slot: StackSlot,
@@ -2145,11 +2294,11 @@ where
             if let Some(&dst) = block_map.get(target) {
                 b.ins().jump(dst, &[]);
                 Ok(())
-            } else if all_known_keys.contains(target) {
+            } else if let Some(&did) = key_dispatch_ids.get(target) {
                 match mode {
                     LoweringMode::Monolithic { .. } => Err(format!("missing {label} {target:?}")),
                     LoweringMode::Modular { out_next_pc_ptr } => {
-                        let nxt = b.ins().iconst(types::I64, target.pc as i64);
+                        let nxt = b.ins().iconst(types::I64, did as i64);
                         b.ins().store(MemFlags::trusted(), nxt, out_next_pc_ptr, 0);
                         let c0 = b.ins().iconst(types::I64, 0);
                         b.ins().return_(&[c0]);
@@ -2167,12 +2316,12 @@ where
      -> Result<(ClBlock, Option<(ClBlock, u64)>), String> {
         if let Some(&dst) = block_map.get(target) {
             Ok((dst, None))
-        } else if all_known_keys.contains(target) {
+        } else if let Some(&did) = key_dispatch_ids.get(target) {
             match mode {
                 LoweringMode::Monolithic { .. } => Err(format!("missing {label} {target:?}")),
                 LoweringMode::Modular { .. } => {
                     let stub = b.create_block();
-                    Ok((stub, Some((stub, target.pc))))
+                    Ok((stub, Some((stub, did))))
                 }
             }
         } else {

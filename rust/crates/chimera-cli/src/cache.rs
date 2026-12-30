@@ -5,7 +5,7 @@
 //! revisions, target ABI, and optimization/security policies. Writes atomically via
 //! PID+timestamp-unique temp files and verifies SHA-256 integrity on every cache read.
 
-use chimera_codegen::CraneliftArtifact;
+use chimera_codegen::{CraneliftArtifact, LinkOptions, NativeTarget};
 use chimera_ir::Program;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,155 +16,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const RUNTIME_RT_SOURCE: &str = include_str!("../../chimera-codegen/src/cranelift_rt.rs");
 const BACKEND_SOURCE: &str = include_str!("../../chimera-codegen/src/cranelift_backend.rs");
 const RUNTIME_SPEC_SOURCE: &str = include_str!("../../chimera-codegen/src/runtime.rs");
-const CACHE_SCHEMA_VERSION: &str = "canopus-v4-program-cache-v4";
+const CACHE_SCHEMA_VERSION: &str = "canopus-v4-program-cache-v5";
 const IR_SCHEMA_VERSION: &str = "chimera-ir-v2.5";
 
-/// Minimal FIPS 180-4 SHA-256 implementation (zero external crate churn under `--locked`).
-pub struct Sha256 {
-    state: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_bits: u64,
-}
-
-impl Sha256 {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    pub fn new() -> Self {
-        Self {
-            state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-                0x5be0cd19,
-            ],
-            buf: [0u8; 64],
-            buf_len: 0,
-            total_bits: 0,
-        }
-    }
-
-    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[4 * i],
-                block[4 * i + 1],
-                block[4 * i + 2],
-                block[4 * i + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for (i, &wi) in w.iter().enumerate() {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(Self::K[i])
-                .wrapping_add(wi);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
-    }
-
-    pub fn update(&mut self, mut data: &[u8]) {
-        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                let block = self.buf;
-                Self::compress(&mut self.state, &block);
-                self.buf_len = 0;
-            }
-        }
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            Self::compress(&mut self.state, &block);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
-    }
-
-    pub fn update_len_prefixed(&mut self, tag: &str, bytes: &[u8]) {
-        self.update(tag.as_bytes());
-        self.update(&(bytes.len() as u64).to_le_bytes());
-        self.update(bytes);
-    }
-
-    pub fn finalize_hex(mut self) -> String {
-        let bit_len = self.total_bits;
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-        if self.buf_len > 56 {
-            for b in &mut self.buf[self.buf_len..64] {
-                *b = 0;
-            }
-            let block = self.buf;
-            Self::compress(&mut self.state, &block);
-            self.buf_len = 0;
-        }
-        for b in &mut self.buf[self.buf_len..56] {
-            *b = 0;
-        }
-        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let block = self.buf;
-        Self::compress(&mut self.state, &block);
-        let mut out = String::with_capacity(64);
-        for word in self.state {
-            use std::fmt::Write;
-            let _ = write!(&mut out, "{word:08x}");
-        }
-        out
-    }
-
-    pub fn digest_hex(bytes: &[u8]) -> String {
-        let mut h = Self::new();
-        h.update(bytes);
-        h.finalize_hex()
-    }
-}
+pub use chimera_codegen::sha256::Sha256;
 
 pub struct CacheKeyInputs<'a> {
     pub raw_binary: &'a [u8],
@@ -303,6 +158,8 @@ pub fn read_verified_cache(cache_dir: &Path, key: &str) -> Option<CraneliftArtif
         region_count,
         region_hashes,
         extra_object_paths,
+        validated_region_digests: Vec::new(),
+        staging_dir: None,
         telemetry: chimera_codegen::VelocityTelemetry::default(),
     })
 }
@@ -351,6 +208,300 @@ pub fn write_verified_cache(cache_dir: &Path, key: &str, art: &CraneliftArtifact
         let _ = fs::remove_file(&tmp_rt);
         let _ = fs::remove_file(&tmp_meta);
     }
+}
+
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    fs::write(path, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn query_compiler_identity(compiler: &str) -> String {
+    let ver = std::process::Command::new(compiler)
+        .arg("--version")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let sysroot = std::process::Command::new(compiler)
+        .arg("-print-sysroot")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    format!("cc={compiler}\nver={ver}\nsysroot={sysroot}")
+}
+
+/// Complete domain-separated inputs identifying a linked native executable in the VELOCITY cache.
+pub struct ExeCacheKeyInputs<'a> {
+    pub raw_binary: &'a [u8],
+    pub target: &'a str,
+    pub guest_isa: &'a str,
+    pub android: bool,
+    pub do_opt: bool,
+    pub emit_block_checkpoints: bool,
+    pub region_budget: usize,
+    pub lift_mode: &'a str,
+    pub recover_seeds: bool,
+    pub dynamic_elf: bool,
+    pub allow_traps: bool,
+    pub max_blocks: usize,
+    pub extra_seeds: &'a [u64],
+    pub lib_paths: &'a [PathBuf],
+    pub dll_dirs: &'a [PathBuf],
+    pub plugin_dsos: &'a [PathBuf],
+    pub host_bridge_libs: &'a [String],
+    pub compiler: &'a str,
+    pub link_opts: &'a LinkOptions,
+    pub artifact: &'a CraneliftArtifact,
+}
+
+/// Computes a domain-separated SHA-256 key for the final linked native executable.
+pub fn compute_exe_cache_key(inputs: &ExeCacheKeyInputs<'_>) -> String {
+    let mut h = Sha256::new();
+    h.update_len_prefixed("domain", b"canopus-velocity-exe-v1");
+    h.update_len_prefixed("schema", CACHE_SCHEMA_VERSION.as_bytes());
+    h.update_len_prefixed("compiler_ver", env!("CARGO_PKG_VERSION").as_bytes());
+    h.update_len_prefixed("ir_schema", IR_SCHEMA_VERSION.as_bytes());
+    h.update_len_prefixed("runtime_rt", RUNTIME_RT_SOURCE.as_bytes());
+    h.update_len_prefixed("backend_src", BACKEND_SOURCE.as_bytes());
+    h.update_len_prefixed("runtime_spec", RUNTIME_SPEC_SOURCE.as_bytes());
+    h.update_len_prefixed("target", inputs.target.as_bytes());
+    h.update_len_prefixed("target_triple", inputs.artifact.target_triple.as_bytes());
+    h.update_len_prefixed("guest_isa", inputs.guest_isa.as_bytes());
+
+    let flags = format!(
+        "android={}|opt={}|ckpt={}|rb={}|lm={}|rs={}|dyn={}|traps={}|maxb={}|shared={}",
+        inputs.android,
+        inputs.do_opt,
+        inputs.emit_block_checkpoints,
+        inputs.region_budget,
+        inputs.lift_mode,
+        inputs.recover_seeds,
+        inputs.dynamic_elf,
+        inputs.allow_traps,
+        inputs.max_blocks,
+        inputs.link_opts.shared_lib,
+    );
+    h.update_len_prefixed("flags", flags.as_bytes());
+
+    let mut seeds = inputs.extra_seeds.to_vec();
+    seeds.sort_unstable();
+    h.update_len_prefixed("seed_count", &(seeds.len() as u64).to_le_bytes());
+    for s in seeds {
+        h.update(&s.to_le_bytes());
+    }
+
+    // Guest binary & dependency contents
+    h.update_len_prefixed("guest_bin", inputs.raw_binary);
+    for dep in collect_sorted_dep_files(inputs.lib_paths, inputs.dll_dirs) {
+        if let Ok(bytes) = fs::read(&dep) {
+            let name = dep
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            h.update_len_prefixed(&format!("dep:{name}"), &bytes);
+        }
+    }
+    let mut plugins = inputs.plugin_dsos.to_vec();
+    plugins.sort();
+    for p in plugins {
+        if let Ok(bytes) = fs::read(&p) {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            h.update_len_prefixed(&format!("plugin:{name}"), &bytes);
+        }
+    }
+    for lib in inputs.host_bridge_libs {
+        h.update_len_prefixed("host_bridge_lib", lib.as_bytes());
+    }
+
+    // Ordered validated region SHA-256 digests + driver object + generated runtime C
+    h.update_len_prefixed(
+        "region_digest_count",
+        &(inputs.artifact.validated_region_digests.len() as u64).to_le_bytes(),
+    );
+    for (rkey, rsha) in &inputs.artifact.validated_region_digests {
+        h.update_len_prefixed("region_key", rkey.as_bytes());
+        h.update_len_prefixed("region_sha256", rsha.as_bytes());
+    }
+    h.update_len_prefixed("driver_obj", &inputs.artifact.object_bytes);
+    h.update_len_prefixed("runtime_c", inputs.artifact.runtime_c.as_bytes());
+
+    // Linker, toolchain, sysroot, runtime C sources, and flags
+    let cc_id = query_compiler_identity(inputs.compiler);
+    h.update_len_prefixed("toolchain", cc_id.as_bytes());
+    for env_key in [
+        "CFLAGS",
+        "LDFLAGS",
+        "CPATH",
+        "LIBRARY_PATH",
+        "COMPILER_PATH",
+    ] {
+        if let Ok(val) = std::env::var(env_key) {
+            h.update_len_prefixed(&format!("env:{env_key}"), val.as_bytes());
+        }
+    }
+    for c_file in &inputs.link_opts.extra_c_files {
+        let name = c_file.to_string_lossy();
+        h.update_len_prefixed("extra_c_path", name.as_bytes());
+        if let Ok(bytes) = fs::read(c_file) {
+            h.update_len_prefixed("extra_c_bytes", &bytes);
+        }
+    }
+    for inc in &inputs.link_opts.include_dirs {
+        h.update_len_prefixed("inc_dir", inc.to_string_lossy().as_bytes());
+    }
+    for ldir in &inputs.link_opts.lib_dirs {
+        h.update_len_prefixed("lib_dir", ldir.to_string_lossy().as_bytes());
+    }
+    for lib in &inputs.link_opts.extra_libs {
+        h.update_len_prefixed("extra_lib", lib.as_bytes());
+    }
+    for cflag in &inputs.link_opts.extra_cflags {
+        h.update_len_prefixed("extra_cflag", cflag.as_bytes());
+    }
+
+    h.finalize_hex()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExeCacheLookup {
+    Hit,
+    Miss,
+    CorruptRecovered,
+}
+
+/// Reads a cached executable once into memory, verifies full-bytes SHA-256 and ELF architecture,
+/// and atomically materializes the exact verified bytes to `out_path` (no verify-then-reopen TOCTOU).
+pub fn try_install_cached_exe(
+    cache_dir: &Path,
+    exe_key: &str,
+    out_path: &Path,
+    target: NativeTarget,
+    shared_lib: bool,
+) -> ExeCacheLookup {
+    let exe_dir = cache_dir.join("exe");
+    let bin_path = exe_dir.join(format!("{exe_key}.bin"));
+    let sha_path = exe_dir.join(format!("{exe_key}.sha256"));
+
+    let bin_exists = bin_path.exists();
+    let sha_exists = sha_path.exists();
+    if !bin_exists && !sha_exists {
+        return ExeCacheLookup::Miss;
+    }
+
+    let verified = (|| -> Option<Vec<u8>> {
+        let expected_sha = fs::read_to_string(&sha_path).ok()?;
+        let expected_sha = expected_sha.trim();
+        if expected_sha.len() != 64 {
+            return None;
+        }
+        let bytes = fs::read(&bin_path).ok()?;
+        if !chimera_codegen::validate_elf_exe_bytes(
+            &bytes,
+            chimera_codegen::expected_elf_machine(target),
+            shared_lib,
+        ) {
+            return None;
+        }
+        if Sha256::digest_hex(&bytes) != expected_sha {
+            return None;
+        }
+        Some(bytes)
+    })();
+
+    let Some(bytes) = verified else {
+        let _ = fs::remove_file(&bin_path);
+        let _ = fs::remove_file(&sha_path);
+        return ExeCacheLookup::CorruptRecovered;
+    };
+
+    if let Some(parent) = out_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_out = out_path.with_extension(format!("canopus.{pid}.{nanos}.tmp"));
+    if fs::write(&tmp_out, &bytes).is_err() {
+        let _ = fs::remove_file(&tmp_out);
+        return ExeCacheLookup::Miss;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_out, fs::Permissions::from_mode(0o755));
+    }
+    if fs::rename(&tmp_out, out_path).is_err() {
+        let _ = fs::remove_file(&tmp_out);
+        return ExeCacheLookup::Miss;
+    }
+    ExeCacheLookup::Hit
+}
+
+/// Atomically publishes a newly linked native executable and its full-bytes SHA-256 digest
+/// into the private (`0700`/`0600`) executable cache.
+pub fn publish_cached_exe(
+    cache_dir: &Path,
+    exe_key: &str,
+    out_path: &Path,
+    target: NativeTarget,
+    shared_lib: bool,
+) -> bool {
+    let exe_dir = cache_dir.join("exe");
+    if ensure_private_dir(cache_dir).is_err() || ensure_private_dir(&exe_dir).is_err() {
+        return false;
+    }
+    let Ok(bytes) = fs::read(out_path) else {
+        return false;
+    };
+    if !chimera_codegen::validate_elf_exe_bytes(
+        &bytes,
+        chimera_codegen::expected_elf_machine(target),
+        shared_lib,
+    ) {
+        return false;
+    }
+    let digest = Sha256::digest_hex(&bytes);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_bin = exe_dir.join(format!("{exe_key}.{pid}.{nanos}.bin.tmp"));
+    let tmp_sha = exe_dir.join(format!("{exe_key}.{pid}.{nanos}.sha256.tmp"));
+    let final_bin = exe_dir.join(format!("{exe_key}.bin"));
+    let final_sha = exe_dir.join(format!("{exe_key}.sha256"));
+
+    if write_private_file(&tmp_bin, &bytes).is_ok()
+        && write_private_file(&tmp_sha, digest.as_bytes()).is_ok()
+        && fs::rename(&tmp_bin, &final_bin).is_ok()
+        && fs::rename(&tmp_sha, &final_sha).is_ok()
+    {
+        return true;
+    }
+    let _ = fs::remove_file(&tmp_bin);
+    let _ = fs::remove_file(&tmp_sha);
+    false
 }
 
 #[cfg(test)]
@@ -453,6 +604,8 @@ mod tests {
             region_count: 2,
             region_hashes: vec![0x1111, 0x2222],
             extra_object_paths: Vec::new(),
+            validated_region_digests: Vec::new(),
+            staging_dir: None,
             telemetry: chimera_codegen::VelocityTelemetry::default(),
         };
         let key = "deadbeef01";

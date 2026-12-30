@@ -296,14 +296,21 @@ impl BlockBuilder {
         let out = self.fresh(Ty::Bits(width));
         let zf = self.fresh(Ty::Bool);
         let sf = self.fresh(Ty::Bool);
-        let mut flags = vec![("zero".to_string(), zf), ("sign".to_string(), sf)];
-        let cf_of = if matches!(alu, "add" | "sub") {
+        let pf = self.fresh(Ty::Bool);
+        let mut flags = vec![
+            ("zero".to_string(), zf),
+            ("sign".to_string(), sf),
+            ("parity".to_string(), pf),
+        ];
+        let cf_of_af = if matches!(alu, "add" | "sub") {
             let cf_name = if alu == "sub" { "borrow" } else { "carry" };
             let cf = self.fresh(Ty::Bool);
             let of = self.fresh(Ty::Bool);
+            let af = self.fresh(Ty::Bool);
             flags.push((cf_name.to_string(), cf));
             flags.push(("overflow".to_string(), of));
-            Some((cf, of))
+            flags.push(("aux".to_string(), af));
+            Some((cf, of, af))
         } else {
             None
         };
@@ -322,7 +329,11 @@ impl BlockBuilder {
             name: "SF".into(),
             src: Some(Self::atom(sf)),
         });
-        if let Some((cf, of)) = cf_of {
+        self.effects.push(Effect::WriteFlag {
+            name: "PF".into(),
+            src: Some(Self::atom(pf)),
+        });
+        if let Some((cf, of, af)) = cf_of_af {
             self.effects.push(Effect::WriteFlag {
                 name: "CF".into(),
                 src: Some(Self::atom(cf)),
@@ -330,6 +341,10 @@ impl BlockBuilder {
             self.effects.push(Effect::WriteFlag {
                 name: "OF".into(),
                 src: Some(Self::atom(of)),
+            });
+            self.effects.push(Effect::WriteFlag {
+                name: "AF".into(),
+                src: Some(Self::atom(af)),
             });
         } else {
             self.effects.push(Effect::WriteFlag {
@@ -339,6 +354,11 @@ impl BlockBuilder {
             self.effects.push(Effect::WriteFlag {
                 name: "OF".into(),
                 src: Some(Atom::bool(false)),
+            });
+            // AF is architecturally undefined after AND/OR/XOR/TEST on x86-64.
+            self.effects.push(Effect::WriteFlag {
+                name: "AF".into(),
+                src: None,
             });
         }
         Self::atom(out)
